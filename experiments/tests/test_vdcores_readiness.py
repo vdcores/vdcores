@@ -5,9 +5,10 @@ import sys
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
-from dae.vdcores_readiness import HardwareSnapshot, REQUIRED_OPS, assess, experiment_plan
+sys.path.insert(0, str(ROOT / "experiments" / "python"))
+from dae_experiments.vdcores_readiness import HardwareSnapshot, REQUIRED_OPS, assess, experiment_plan
 
 
 def hopper(**overrides):
@@ -76,7 +77,7 @@ def test_plan_contains_no_fake_timings_or_hardware_execution():
 
 
 def test_plan_cli_does_not_import_torch_or_cuda():
-    script = ROOT / "tests/script/run_vdcores_feedback.py"
+    script = ROOT / "experiments/scripts/run_vdcores_feedback.py"
     code = f'''import importlib.abc,runpy,sys
 class Block(importlib.abc.MetaPathFinder):
  def find_spec(self, fullname, *args):
@@ -95,7 +96,7 @@ def test_saved_snapshot_cli_does_not_report_real_execution(tmp_path):
     from dataclasses import asdict
     snapshot = tmp_path / "snapshot.json"
     snapshot.write_text(json.dumps(asdict(hopper())))
-    command = [sys.executable, str(ROOT / "tests/script/run_vdcores_feedback.py"), "--preflight", "--snapshot", str(snapshot)]
+    command = [sys.executable, str(ROOT / "experiments/scripts/run_vdcores_feedback.py"), "--preflight", "--snapshot", str(snapshot)]
     run = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     report = json.loads(run.stdout)
@@ -108,7 +109,59 @@ def test_saved_snapshot_cli_does_not_report_real_execution(tmp_path):
 def test_existing_output_is_preserved(tmp_path):
     output = tmp_path / "result.json"
     output.write_text("keep me")
-    run = subprocess.run([sys.executable, str(ROOT / "tests/script/run_vdcores_feedback.py"),
+    run = subprocess.run([sys.executable, str(ROOT / "experiments/scripts/run_vdcores_feedback.py"),
                           "--plan-only", "--output", str(output)], cwd=ROOT, capture_output=True, text=True)
     assert run.returncode != 0
     assert output.read_text() == "keep me"
+
+
+def test_execution_cannot_use_a_supplied_snapshot(tmp_path):
+    run = subprocess.run([sys.executable, str(ROOT / "experiments/scripts/run_vdcores_feedback.py"),
+                          "--execute", "--snapshot", str(tmp_path / "fake.json"),
+                          "--output", str(tmp_path / "results.json")], cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "only valid with --preflight" in run.stderr
+    assert not (tmp_path / "results.json").exists()
+
+
+def test_execute_with_missing_hardware_writes_blocked_record_not_timings(tmp_path):
+    output = tmp_path / "blocked.json"
+    script = ROOT / "experiments/scripts/run_vdcores_feedback.py"
+    code = f'''import runpy,sys
+sys.path.insert(0, {str(ROOT / "python")!r})
+sys.path.insert(0, {str(ROOT / "experiments" / "python")!r})
+import dae_experiments.vdcores_readiness as r
+r.probe_local = lambda device: r.HardwareSnapshot(cuda_available=False)
+sys.argv = [{str(script)!r}, "--execute", "--output", {str(output)!r}]
+runpy.run_path({str(script)!r}, run_name="__main__")
+'''
+    run = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    assert run.returncode == 2, run.stderr
+    result = json.loads(output.read_text())
+    assert result["mode"] == "execution_blocked"
+    assert not result["hardware_execution_performed"] and not result["experiment_completed"]
+    assert "runs" not in result and "measurements" not in result
+
+
+def test_live_probe_only_queries_properties_and_imports_exports(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import dae_experiments.vdcores_readiness as module
+    calls = []
+    fake_torch = SimpleNamespace(version=SimpleNamespace(cuda="13.0"), cuda=SimpleNamespace(
+        is_available=lambda: True, device=lambda n: nullcontext(),
+        get_device_properties=lambda n: SimpleNamespace(name="CPU test double", major=9, minor=0,
+            multi_processor_count=132, shared_memory_per_block_optin=227328)))
+    def imported(name):
+        calls.append(name)
+        if name == "torch":
+            return fake_torch
+        if name == "dae.runtime":
+            return SimpleNamespace(supported_compute_ops=REQUIRED_OPS)
+        raise ImportError("optional handoff extension absent")
+    monkeypatch.setattr(module.importlib, "import_module", imported)
+    report = assess(module.probe_local())
+    assert report["stream_feedback_eligible"]
+    assert not report["existing_coherent_chain_eligible"]
+    assert calls == ["torch", "dae.runtime", "dae.handoff_runtime"]
+    assert report["snapshot"]["probe_errors"]
