@@ -2,12 +2,10 @@
 
 Start here for the VDCores runtime and VM model.
 
-For the separate native CPU/event-based feedback-loop prototype, see
-[embedded-loop-native.md](embedded-loop-native.md). It is not an extension of the
-Hopper instruction encoding yet.
-
-For the Python-led general task-graph layer and distinct Torch/original-Launcher
-adapters, see [python-task-graphs.md](python-task-graphs.md).
+Experiment-only prototypes and their adapters are now kept in
+[experiments/docs/knowledge/embedded-loop-native.md](../../../experiments/docs/knowledge/embedded-loop-native.md)
+and [experiments/docs/knowledge/python-task-graphs.md](../../../experiments/docs/knowledge/python-task-graphs.md).
+They are separate from the Hopper instruction encoding and core runtime.
 
 ## Recommended Load Order
 

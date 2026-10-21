@@ -47,8 +47,8 @@ wheelhouse/
 *.png
 *.dot
 !docs/**/*.png
-!results/embedded_loop/figures/*.png
-!results/camera_control/figures/*.png
+!experiments/results/embedded_loop/figures/*.png
+!experiments/results/camera_control/figures/*.png
 
 # Triton transpiler
 demo/mirage_search_checkpoint.json
