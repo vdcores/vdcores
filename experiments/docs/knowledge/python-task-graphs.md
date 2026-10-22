@@ -27,6 +27,14 @@ must bind workload-specific buffers/barriers and clean up if preparation fails.
 This contract has fake-Launcher unit coverage, NOT Hopper hardware validation.
 There is no automatic Torch fallback for a task marked `gpu_executor="vdcores"`.
 
+`experiments/python/dae_experiments/attention_feedback.py` now supplies a concrete
+binding to the existing split-attention app: CPU query -> original Launcher ->
+owned CPU readback -> output-dependent CPU control -> next query. Both blocking
+and stream-completion modes are prepared and CPU-tested with doubles. Actual
+Hopper execution remains pending; this binding is not the coherent counter
+transport. See [the component map](../SYSTEM_MAP.md) and
+[benchmark plan](../BENCHMARK_PLAN.md) before treating it as a measured baseline.
+
 This graph layer is not MInst/CInst lowering, the coherent counter protocol,
 arbitrary GPU VCore-pool sharing, or proof of VDCores performance benefits.
 The user explicitly wants A100 work kept as reference/data collection, not a
