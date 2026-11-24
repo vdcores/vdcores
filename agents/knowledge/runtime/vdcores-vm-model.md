@@ -28,6 +28,10 @@ This note distills the checked-in runtime into a VM-style model. It is based on:
   - `1024` TMA descriptors max
   - `1024` global barrier ids max
 
+## Resident grid lifetime
+
+The separately owned `dae2_resident` entry point copies each CTA's static instruction image once and boots at the memory program's `BarrierThenJumpTo`. At each execution boundary all compute and memory warps rendezvous. One CTA observes the mapped host request generation and relays it through device memory. Every CTA reports its own completion generation. Restart rebuilds per-execution queues and loop counters and jumps to the requested program entries. The resident row runner allocates six descriptor slots and a private tile workspace per CTA. [Kernel](../../../include/dae/dae2.cuh) · [Owner protocol](../../../python/dae/resident.py)
+
 ## Per-SM State
 
 Each SM/block owns:

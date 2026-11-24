@@ -35,3 +35,8 @@ Use this when a task asks for VDCores runtime semantics rather than a feature ch
 - What do `gpr[0]` and `gpr[1]` do?
 - How do `REPEAT`, `JUMP`, `LOOP`, and `GROUP` interact?
 - Which operators are source-defined versus actually selected in the current build?
+
+
+## Checking resident execution
+
+Build the UMA opcode selection with `make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt`. Run `tests/script/check_resident.py` to check distinct owner and client PIDs, new operands and shapes, and a single launch across multiple restarts. For the released model, start `app.python.uma.worker` in an independent process and point the client at its Unix socket. Run `app.python.uma.bench_flow --count-launches` with the recorded sample to check zero DAE2 launches in the client and one new owner generation. Run upstream and CUDA Graph timing controls with the owner stopped. Use `app.python.uma.profile_solve` separately for instrumentation. [Commands and environment](../../app/python/uma/README.md)

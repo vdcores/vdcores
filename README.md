@@ -51,7 +51,7 @@ Notes:
 
 ## UMA flow-matching inference
 
-The [UMA port](app/python/uma/README.md) runs the released robot policy's ten masked-DiT flow steps in one dependency-driven Hopper kernel. It accepts the original motion-prompt and language inputs. The [inference study](agents/knowledge/uma/inference.md) covers the attention masks, per-layer context cache and comparisons with the released predictor and a cached PyTorch CUDA graph.
+The [UMA port](app/python/uma/README.md) submits the released robot policy’s ten masked-DiT flow steps to a separately owned Hopper grid. The owner installs the instructions and launches once. Each prediction signals the parked grid and retrieves the result. It accepts the original motion-prompt and language inputs. The [inference study](agents/knowledge/uma/inference.md) covers the attention masks, per-layer context cache and comparisons with the released predictor and a cached PyTorch CUDA graph.
 
 ## Getting Started
 

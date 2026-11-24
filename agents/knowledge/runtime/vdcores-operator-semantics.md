@@ -502,7 +502,7 @@ Operators:
 
 ## Cooperatively launched row operations
 
-`OP_TILED_LINEAR_TF32`, `OP_ROW_LAYERNORM_AFFINE_F32`, `OP_MASKED_AXPY_F32` and `OP_MASKED_ATTENTION_D32_F32` each consume one memory-to-compute slot token. The slot contains a 160-byte descriptor with GPU pointers, shapes, strides and dependency counts. Compute writes output matrices directly to global memory, publishes completion, and frees the slot. One incoming dependency names its producer count directly. A join names a list of offsets relative to the task's own count. Reinitialize the counts for each launch. The cooperative grid keeps every producer resident. [Task implementation](../../../include/task/row_tasks.cuh) · [Schedule builder](../../../python/dae/row_tasks.py)
+`OP_TILED_LINEAR_TF32`, `OP_ROW_LAYERNORM_AFFINE_F32`, `OP_MASKED_AXPY_F32` and `OP_MASKED_ATTENTION_D32_F32` each consume one memory-to-compute slot token. The slot contains a 160-byte descriptor with GPU pointers, shapes, strides and dependency counts. Compute writes output matrices directly to global memory, publishes completion, and frees the slot. One incoming dependency names its producer count directly. A join names a list of offsets relative to the task's own count. Initialize the counts on each execution, including a resident restart. The cooperative grid keeps every producer resident. [Task implementation](../../../include/task/row_tasks.cuh) · [Schedule builder](../../../python/dae/row_tasks.py)
 
 ## Coverage Mismatches Worth Knowing
 
@@ -557,6 +557,6 @@ Treat the dynamic `GEMV_MMA` family as the current declared MMA GEMV path unless
 
 ### Resident row tasks on Hopper
 
-The UMA owner reserves six descriptor slots and a private nine-slot tile workspace per CTA. One CTA polls the system-scope request generation and publishes it to the others with a device-scope release. Every CTA acknowledges completion before the next generation. The optional row profiler records global timer values before dependencies, after acquisition and after compute. The production path leaves profiling disabled.
+The UMA owner reserves six descriptor slots and a private nine-slot tile workspace per CTA. One CTA polls the system-scope request generation and publishes it to the others with a device-scope release. Every CTA acknowledges completion before the next generation. The optional row profiler records global timer values before dependencies, after acquisition and after compute. The production path leaves profiling disabled. The low 16 bits of descriptor argument 15 hold the predecessor count and the high bits hold the number of CTAs with tiles. CTA zero accounts for idle CTAs when decrementing the grid-sized count. A zero-extent task retains one participant to relay dependencies.
 
 Aligned linear projections use four stages of TMA FP32-to-TF32 conversion and WGMMA with FP32 accumulation. Smaller tile grids use 32-column output tiles to expose more parallel work. A packed QKV destination uses swizzled 64-row, 32-channel panels and transposed V. Attention loads them directly for warpgroup QK and PV, with FP32 online softmax. Optional gated residuals run in the projection epilogue. Shapes, strides, mask operands and activation choices are carried by the descriptor. [Row operators](../../../include/task/row_tasks.cuh) and [descriptor preparation](../../../python/dae/row_tasks.py)
