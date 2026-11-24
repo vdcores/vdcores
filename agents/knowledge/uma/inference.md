@@ -14,13 +14,15 @@ Source revision [b847c188](https://github.com/realquantumcookie/UMA/tree/b847c18
 `python/dae/row_tasks.py` builds a prefix plus a compute-loop body. The memory VM streams 160-byte task descriptors with a single repeated TMA load. Each CTA owns grid-strided work. It reserves five shared slots when using double-buffered projections and two for a program of smaller operations. Each task publishes its global writes through a device-scope counted release. Consumers acquire producer counts. The scheduler derives read-after-write, write-after-read and write-after-write dependencies from backing storage and removes transitive waits. The cooperative launch provides simultaneous grid residency and orders with producer kernels on the calling stream. `include/task/row_tasks.cuh` contains the four general operators. Aligned projections overlap the next pair of TMA input/weight loads with TF32 WGMMA on the current tile. Narrow or unaligned dimensions use predicated WMMA. Both accumulate in FP32. The FP32 attention operator packs 16-query by 64-key tiles. The fast path uses TF32 tensor cores for QK and PV and FP32 softmax, matching the released FlexAttention precision mode. The SIMT path visits set key bits for full FP32 dot products.
 
 
+The same program serves the actor's `get_output_and_task_latent` entry point. This path supplies all-valid learned or caller-provided specification tokens and clamps the flow and action velocities to ±2 before scaling by dt. The generic masked AXPY descriptor accepts optional bounds on its value operand. The recorded sample passed for both the learned non-EMA latent and a supplied motion latent with EMA, with identical returned latents and at most 0.37 mm component error across the full action and flow tensors.
+
 ## H100 measurements
 
 One NVIDIA H100 80 GB HBM3 (132 SMs), CUDA Toolkit 13.0, PyTorch 2.14.1+cu130. Tests used [UMA's recorded insertion episode](https://github.com/realquantumcookie/UMA/blob/b847c1887226cdc4232eb831cb26db83d6895a8d/examples/forward_pass.py), the [released EMA checkpoint](https://huggingface.co/quantumcookie/UMA/tree/9cc9b51d03228d27ed3af9e1cfac45461e2c1881), and SigLIP2 revision `75de2d55`. Timings were collected sequentially on one allocated GPU.
 
 | Public prediction, warm wall-clock median | Upstream | VDCores | VDCores recomputing context |
 | --- | ---: | ---: | ---: |
-| Motion prompt, B=1, seed 0, seven repeats | 354.85 ms | 163.62 ms | 175.77 ms |
+| Motion prompt, B=1, seed 0, seven repeats | 330.94 ms | 148.39 ms | 170.33 ms |
 | Language, B=2, seed 7, five repeats | 360.53 ms | 217.88 ms | — |
 | Motion prompt, missing wrist, B=1, seed 11, three repeats | 371.04 ms | 172.49 ms | — |
 
@@ -28,13 +30,13 @@ These timings include original preprocessing, plan creation and coordinate conve
 
 | Normalized solve on one prepared observation, B=1 | Median GPU stream time, seven repeats |
 | --- | ---: |
-| Released PyTorch decoder and Euler loop | 282.99 ms |
-| VDCores, one launch for the prefix and ten steps | 80.65 ms |
-| VDCores, one launch per step (prefix in first launch) | 85.89 ms |
-| VDCores, one launch recomputing context each step | 82.72 ms |
-| PyTorch, same row pruning, masks, context cache and precomputed modulation | 83.33 ms |
-| Same PyTorch solve, CUDA graph replay | 14.55 ms |
+| Released PyTorch decoder and Euler loop | 281.15 ms |
+| VDCores, one launch for the prefix and ten steps | 77.50 ms |
+| VDCores, one launch per step (prefix in first launch) | 85.90 ms |
+| VDCores, one launch recomputing context each step | 82.77 ms |
+| PyTorch, same row pruning, masks, context cache and precomputed modulation | 71.28 ms |
+| Same PyTorch solve, CUDA graph replay | 14.56 ms |
 
 `bench_flow` restores identical initial action and flow tensors before each timing. The whole-loop and stepwise VM schedules produced identical normalized outputs. CUPTI counted one DAE2 kernel and one counter initialization for the whole solve, and ten of each for the split solve. The cached PyTorch control uses cuBLAS projections, FlexAttention and compiled row operations. The table excludes graph capture, preparation and input restoration. CUDA event intervals include any GPU idle time while waiting for host submission.
 
-The released loop is a substantial part of inference. Its 340 isolated context rows can be evaluated once per layer. In the recorded motion sample, dropping seven history steps for 24 invalid, unpredicted flow points leaves 534 decoder rows per step. The VDCores program runs a 101-task context prefix followed by a 120-task body ten times. Holding the work fixed, keeping the recurrence resident saved 5.24 ms over ten launches. Hoisting context saved 2.07 ms in the prepared solve. Most of the difference from upstream is shared with the PyTorch control that also hoists masks and timestep work and prunes unused rows. A prepared, fixed-input-address CUDA graph is the fastest measured solve. The end-to-end speedup over the release includes work that PyTorch can also eliminate. A new observation rebuilds the masks and context prefix. Mask construction temporarily materializes a dense boolean matrix for each axis before packing bits.
+The released loop is a substantial part of inference. Its 340 isolated context rows can be evaluated once per layer. In the recorded motion sample, dropping seven history steps for 24 invalid, unpredicted flow points leaves 534 decoder rows per step. The VDCores program runs a 101-task context prefix followed by a 120-task body ten times. Holding the work fixed, keeping the recurrence resident saved 8.40 ms over ten launches. Hoisting context saved 5.27 ms in the prepared solve. Most of the difference from upstream is shared with the PyTorch control that also hoists masks and timestep work and prunes unused rows. In an earlier seven-repeat run the whole-loop VM took 80.65 ms, the matched eager PyTorch control took 83.33 ms and its graph took 14.55 ms. The small ordering difference between eager PyTorch and the VM varies by run. The prepared, fixed-input-address CUDA graph is the fastest measured solve. The end-to-end speedup over the release includes work that PyTorch can also eliminate. A new observation rebuilds the masks and context prefix. Mask construction temporarily materializes a dense boolean matrix for each axis before packing bits.

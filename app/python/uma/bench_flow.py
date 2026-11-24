@@ -60,13 +60,13 @@ class TorchTasks:
         )
         out.copy_(layer(x) * (1 + scale) + shift)
 
-    def combine(self, base, value, out, mask=None, selected=1.0, other=0.0):
+    def combine(self, base, value, out, mask=None, selected=1.0, other=0.0, *, value_clip=None):
         if base is None:
             self.tasks.append(partial(out.copy_, value))
         elif isinstance(selected, torch.Tensor):
             self.tasks.append(partial(gated_residual, base, value, out, mask, selected, other))
         else:
-            self.tasks.append(partial(masked_euler, base, value, out, mask, selected))
+            self.tasks.append(partial(masked_euler, base, value, out, mask, selected, value_clip))
 
     @record
     def attention(q, k, v, out, mask, scale=None, tf32=False):
@@ -83,7 +83,9 @@ def gated_residual(base, value, out, mask, selected, other):
 
 
 @torch.compile(dynamic=True)
-def masked_euler(base, value, out, mask, dt):
+def masked_euler(base, value, out, mask, dt, value_clip):
+    if value_clip is not None:
+        value = value.clamp(*value_clip)
     out.copy_(torch.where(mask[..., None], base + dt * value, base))
 
 

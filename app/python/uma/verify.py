@@ -7,7 +7,13 @@ from time import perf_counter
 
 import numpy as np
 import torch
-from uma.inference import UMAObservation, load_model, predict, proprioception_from_pose
+from uma.inference import (
+    UMAObservation,
+    build_inputs,
+    load_model,
+    predict,
+    proprioception_from_pose,
+)
 
 from .backend import VDCoresActor
 
@@ -33,6 +39,48 @@ def inputs(path, batch, language):
     return observation, {k: batched(a[k]) for k in ("motion_prompt", "prompt_rgb", "prompt_depth")}
 
 
+def check_channels(actual, reference):
+    # Inputs have XYZ in metres followed by unitless channels.
+    torch.testing.assert_close(actual[..., :3], reference[..., :3], atol=0.001, rtol=0)
+    torch.testing.assert_close(actual[..., 3:], reference[..., 3:], atol=0.01, rtol=0)
+
+
+@torch.no_grad()
+def check_latent(actor, observation, prompts, seed):
+    context, tokens = build_inputs(actor, observation, **prompts)
+    device = observation.rgb.device
+    # Use the actual conditioning network to produce a supplied latent distinct
+    # from the learned prompt. Language inputs can also supply specification tokens.
+    converted, _, _ = actor.convert_image_to_inputs(context, tokens)
+    features = actor.nets["feature_extractor"]
+    _, (spec, _) = features.context_encoder(converted, features.missing_gripper_embedding)
+    vm = VDCoresActor(actor)
+    for name, supplied, ema in (("learned", None, False), ("supplied", spec[:, 0], True)):
+        results = []
+        for runner in (actor, vm):
+            torch.manual_seed(seed)
+            actor.rng.manual_seed(seed)
+            rng = torch.Generator(device=device).manual_seed(seed)
+            results.append(
+                runner.get_output_and_task_latent(
+                    context, tokens, rng=rng, latent=supplied, use_ema=ema
+                )
+            )
+        (reference, ref_spec), (actual, actual_spec) = results
+        torch.testing.assert_close(actual_spec, ref_spec, atol=0, rtol=0)
+        for bank in ("action", "flow"):
+            expected = reference[bank]["token_data"]
+            found = actual[bank]["token_data"]
+            check_channels(found, expected)
+            xyz_error = (found[..., :3] - expected[..., :3]).abs().max().item()
+            print(
+                f"{name} latent {bank} max position error {1000 * xyz_error:.3f} mm",
+                flush=True,
+            )
+        for key in ("executable_action", "future_flows", "future_task_flows"):
+            check_channels(actual[key], reference[key])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("sample", type=Path)
@@ -45,6 +93,11 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument(
+        "--check-latent",
+        action="store_true",
+        help="check learned and supplied task latents",
+    )
+    p.add_argument(
         "--uncached", action="store_true", help="also time the VM with context recomputed"
     )
     args = p.parse_args()
@@ -54,7 +107,6 @@ def main():
     obs, kwargs = inputs(args.sample, args.batch, args.language)
     if args.no_wrist:
         obs.wrist_rgb = None
-    kwargs["seed"] = args.seed
     runners = [("upstream", actor), ("vdcores", VDCoresActor(actor))]
     if args.uncached:
         runners.append(("vdcores-recompute", VDCoresActor(actor, cache_context=False)))
@@ -63,7 +115,7 @@ def main():
         for rep in range(args.repeats + 1):
             torch.cuda.synchronize()
             begin = perf_counter()
-            out = predict(runner, obs, **kwargs)
+            out = predict(runner, obs, seed=args.seed, **kwargs)
             torch.cuda.synchronize()
             elapsed = (perf_counter() - begin) * 1000
             print(f"{name} pass {rep} {elapsed:.2f} ms", flush=True)
@@ -81,16 +133,12 @@ def main():
                     f"mean_abs={diff.mean().item():.7f}",
                     flush=True,
                 )
-            # Physical coordinates in metres. Remaining action channels are rotation-6D and gripper.
             torch.testing.assert_close(
                 out["future_points"], reference["future_points"], atol=0.001, rtol=0
             )
-            torch.testing.assert_close(
-                out["actions"][..., :3], reference["actions"][..., :3], atol=0.001, rtol=0
-            )
-            torch.testing.assert_close(
-                out["actions"][..., 3:], reference["actions"][..., 3:], atol=0.01, rtol=0
-            )
+            check_channels(out["actions"], reference["actions"])
+    if args.check_latent:
+        check_latent(actor, obs, kwargs, args.seed)
 
 
 if __name__ == "__main__":

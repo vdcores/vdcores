@@ -174,6 +174,7 @@ def lower_flow(
     count,
     *,
     cache_context=True,
+    velocity_clip=None,
     task_factory=RowTasks,
     mask_factory=TileMask,
 ):
@@ -276,16 +277,29 @@ def lower_flow(
                 inner[:, : bank.state.shape[1]],
                 velocity[name],
             )
-            tasks.combine(bank.state, velocity[name], bank.state, bank.pred, dt)
+            tasks.combine(
+                bank.state,
+                velocity[name],
+                bank.state,
+                bank.pred,
+                dt,
+                value_clip=velocity_clip,
+            )
     out = dict(obs)
     for name, bank in banks.items():
         out[name] = dict(obs[name], token_data=bank.full_state)
     return out, tasks.tasks, prefix, len(times)
 
 
-def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
+def prepare_flow(dec, context, obs, start, count, *, cache_context=True, velocity_clip=None):
     out, tasks, prefix, steps = lower_flow(
-        dec, context, obs, start, count, cache_context=cache_context
+        dec,
+        context,
+        obs,
+        start,
+        count,
+        cache_context=cache_context,
+        velocity_clip=velocity_clip,
     )
     return out, RowProgram(tasks, prefix, steps) if steps else None
 

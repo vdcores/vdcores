@@ -94,7 +94,7 @@ class RowTasks:
             (b, r, d, *x.stride()[:2], *out.stride()[:2], _bits(layer.eps)),
         )
 
-    def combine(self, base, value, out, mask=None, selected=1.0, other=0.0):
+    def combine(self, base, value, out, mask=None, selected=1.0, other=0.0, *, value_clip=None):
         b, r, d = value.shape
         self._matrix(value, (b, r, d))
         self._matrix(out, (b, r, d))
@@ -102,6 +102,9 @@ class RowTasks:
             self._matrix(base, (b, r, d))
         if mask is not None:
             self._packed(mask, b * r, torch.bool)
+        low, high = (0.0, 0.0) if value_clip is None else value_clip
+        if not low <= high:
+            raise ValueError("value_clip requires an ordered lower and upper bound")
         vectors, scalars = [], []
         for scale in (selected, other):
             if isinstance(scale, torch.Tensor):
@@ -122,6 +125,9 @@ class RowTasks:
                 *value.stride()[:2],
                 *out.stride()[:2],
                 *scalars,
+                int(value_clip is not None),
+                _bits(low),
+                _bits(high),
             ),
         )
 

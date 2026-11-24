@@ -198,8 +198,8 @@ __device__ inline void norm(const Task &t, float *) {
   }
 }
 
-// out = base + scale * value. Optional row mask selects the channel scale
-// (or immediate scalar). A zero scalar preserves base, including masked NaNs.
+// Optionally clamp value before the scaled addition. A zero immediate scale
+// preserves base without propagating NaNs from an unselected value.
 __device__ inline void combine(const Task &t, float *) {
   int rows = t.a[1], width = t.a[2];
   for (int i = blockIdx.x * 128 + threadIdx.x; i < t.a[0] * rows * width; i += gridDim.x * 128) {
@@ -208,8 +208,15 @@ __device__ inline void combine(const Task &t, float *) {
     int sel = selected ? 0 : 1;
     float base = t.p[0] ? t.ptr(0)[b * t.a[3] + r * t.a[4] + c] : 0;
     float s = t.p[4 + sel] ? t.ptr(4 + sel)[c] : __int_as_float(t.a[9 + sel]);
-    float v = (s == 0.f && !t.p[4 + sel]) ? base : base + s * t.ptr(1)[b * t.a[5] + r * t.a[6] + c];
-    t.ptr(2)[b * t.a[7] + r * t.a[8] + c] = v;
+    if (s != 0.f || t.p[4 + sel]) {
+      float v = t.ptr(1)[b * t.a[5] + r * t.a[6] + c];
+      if (t.a[11]) {
+        float low = __int_as_float(t.a[12]), high = __int_as_float(t.a[13]);
+        v = v < low ? low : (v > high ? high : v);
+      }
+      base += s * v;
+    }
+    t.ptr(2)[b * t.a[7] + r * t.a[8] + c] = base;
   }
 }
 

@@ -78,6 +78,13 @@ def main():
     )
     torch.testing.assert_close(att, ref.transpose(1, 2).flatten(2), atol=0.002, rtol=0.002)
     assert torch.count_nonzero(att[0, 0]).item() == 0
+
+    velocity = 4 * rand(b, n, d)
+    velocity[~mask] = torch.nan
+    clipped = RowTasks()
+    clipped.combine(x, velocity, y, mask, 0.25, value_clip=(-2.0, 2.0))
+    RowProgram(clipped.tasks).launch()
+    torch.testing.assert_close(y, torch.where(mask[..., None], x + 0.25 * velocity.clamp(-2, 2), x))
     print("Row VM matches PyTorch over two launches, three steps and two batch elements.")
 
 
