@@ -115,6 +115,11 @@ __device__ inline void linear_tma(const Task &t, float *scratch) {
   int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 63) / 64, nt = (n + 63) / 64;
   int phase[2] = {};
   if (threadIdx.x == 0) {
+    if (t.p[9]) {
+      // A persistent grid can see a new tensor map at the same mailbox address.
+      asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(t.p[4]) : "memory");
+      asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(t.p[5]) : "memory");
+    }
     initialize_barrier(bar[0]);
     initialize_barrier(bar[1]);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

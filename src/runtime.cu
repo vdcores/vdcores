@@ -48,6 +48,15 @@ cudaError_t launch_dae(
   return cudaGetLastError();
 }
 
+cudaError_t launch_resident(int sms, size_t shared, CInst *c, MInst *m, CUtensorMap *t,
+                            int *bars, uint64_t *events, int *control, int gate, int64_t stream) {
+  auto status = cudaFuncSetAttribute(dae2_resident, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+  if (status != cudaSuccess) return status;
+  void *args[] = {&c, &m, &t, &bars, &events, &control, &gate};
+  return cudaLaunchCooperativeKernel(reinterpret_cast<void *>(dae2_resident), sms, numThreads,
+                                     args, shared, reinterpret_cast<cudaStream_t>(stream));
+}
+
 CUtensorMap create_tma_descriptor(
   CUtensorMapDataType data_type,
   int dims,

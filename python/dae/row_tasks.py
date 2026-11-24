@@ -156,20 +156,23 @@ class RowTasks:
         )
 
 
+OUTPUT = {
+    "OP_TILED_LINEAR_TF32": 3,
+    "OP_ROW_LAYERNORM_AFFINE_F32": 1,
+    "OP_MASKED_AXPY_F32": 2,
+    "OP_MASKED_ATTENTION_D32_F32": 3,
+}
+RECORD = np.dtype([("before", "<u8"), ("after", "<u8"), ("p", "<u8", 10), ("a", "<i4", 16)])
+
+
 def _dependencies(tasks, tensors):
     """Find RAW, WAR and WAW edges, conservatively grouping views by backing storage."""
-    outputs = {
-        "OP_TILED_LINEAR_TF32": 3,
-        "OP_ROW_LAYERNORM_AFFINE_F32": 1,
-        "OP_MASKED_AXPY_F32": 2,
-        "OP_MASKED_ATTENTION_D32_F32": 3,
-    }
     storage = {id(x): x.untyped_storage().data_ptr() for x in tensors}
-    written = {storage[id(t.tensors[outputs[t.op]])] for t in tasks}
+    written = {storage[id(t.tensors[OUTPUT[t.op]])] for t in tasks}
     readers = {s: set() for s in written}
     writer, ancestors, edges = {}, [], []
     for i, t in enumerate(tasks):
-        output = outputs[t.op]
+        output = OUTPUT[t.op]
         dst = storage[id(t.tensors[output])]
         inputs = {storage[id(x)] for j, x in enumerate(t.tensors) if x is not None and j != output}
         prior = readers[dst].copy()
@@ -189,14 +192,14 @@ def _dependencies(tasks, tensors):
     return edges
 
 
-def _linear_maps(tasks, device, records):
+def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=None):
     descs, by_layout, operands = [], {}, []
 
     def descriptor(x, dims, strides, box):
         key = (x.data_ptr(), tuple(dims), tuple(strides))
         if key not in by_layout:
             by_layout[key] = len(descs)
-            descs.append(runtime.build_tma_desc(x, dims, strides, box, [1] * len(dims), 128, 0))
+            descs.append(runtime.build_tma_desc(x, dims, strides, box, [1] * len(dims), 128, 0, pointer(x)))
         return by_layout[key]
 
     for i, t in enumerate(tasks):
@@ -216,10 +219,36 @@ def _linear_maps(tasks, device, records):
         operands.append((i, a, weight))
     if not descs:
         return torch.empty((1, 128), dtype=torch.uint8, device=device), 2
-    table = torch.stack(descs).to(device)
+    packed = torch.stack(descs)
+    table = packed.to(device) if upload is None else upload(packed)
     for i, a, weight in operands:
-        records["p"][i, 4:6] = [table.data_ptr() + 128 * j for j in (a, weight)]
+        records["p"][i, 4:6] = [pointer(table) + 128 * j for j in (a, weight)]
     return table, 5
+
+
+def _pack_records(tasks, tensors, pending, pointer, upload):
+    records = np.zeros(len(tasks), dtype=RECORD)
+    after = pointer(pending) + np.arange(len(tasks), dtype=np.uint64) * 4
+    records["after"] = after
+    edges = _dependencies(tasks, tensors)
+    # A single edge points straight to the producer's count. Joins use a
+    # compact list of signed counter offsets, relative to this task.
+    joins = [pred - i for i, deps in enumerate(edges) if len(deps) > 1 for pred in deps]
+    joins = upload(torch.tensor(joins, dtype=torch.int32))
+    cursor = 0
+    for i, deps in enumerate(edges):
+        if len(deps) == 1:
+            records["before"][i] = after[deps[0]]
+        elif deps:
+            records["before"][i] = pointer(joins) + 4 * cursor
+            cursor += len(deps)
+        records["a"][i, 15] = len(deps)
+    for i, t in enumerate(tasks):
+        records["p"][i, : len(t.tensors)] = [
+            pointer(x) if x is not None else 0 for x in t.tensors
+        ]
+        records["a"][i, : len(t.args)] = t.args
+    return records, joins
 
 
 class RowProgram:
@@ -243,31 +272,10 @@ class RowProgram:
         with torch.cuda.device(self.device):
             sms = min(132, torch.cuda.get_device_properties(self.device).multi_processor_count)
             self.pending = torch.empty(len(tasks), dtype=torch.int32, device=self.device)
-            # ABI matches row_tasks::Task. Different executions get independent counters.
-            records = np.zeros(
-                len(tasks),
-                dtype=[("before", "<u8"), ("after", "<u8"), ("p", "<u8", 10), ("a", "<i4", 16)],
+            records, self.joins = _pack_records(
+                tasks, self.tensors.values(), self.pending, torch.Tensor.data_ptr,
+                lambda cpu: cpu.to(self.device),
             )
-            after = self.pending.data_ptr() + np.arange(len(tasks), dtype=np.uint64) * 4
-            records["after"] = after
-            edges = _dependencies(tasks, self.tensors.values())
-            # A single edge points straight to the producer's count. Joins use a
-            # compact list of signed counter offsets, relative to this task.
-            joins = [pred - i for i, deps in enumerate(edges) if len(deps) > 1 for pred in deps]
-            self.joins = torch.tensor(joins, dtype=torch.int32, device=self.device)
-            cursor = 0
-            for i, deps in enumerate(edges):
-                if len(deps) == 1:
-                    records["before"][i] = after[deps[0]]
-                elif deps:
-                    records["before"][i] = self.joins.data_ptr() + 4 * cursor
-                    cursor += len(deps)
-                records["a"][i, 15] = len(deps)
-            for i, t in enumerate(tasks):
-                records["p"][i, : len(t.tensors)] = [
-                    x.data_ptr() if x is not None else 0 for x in t.tensors
-                ]
-                records["a"][i, : len(t.args)] = t.args
             self.tma, slots = _linear_maps(tasks, self.device, records)
             self.records = torch.from_numpy(records.view(np.uint8)).to(self.device)
             # All CTAs execute the same instruction stream, taking grid-strided tiles.

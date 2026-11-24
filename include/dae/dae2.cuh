@@ -24,13 +24,13 @@ static __device__ __forceinline__ void * align_to(void *ptr, size_t align) {
 
 // TODO(zhiyuang): decide this maxnreg size.
 // Also with setnreg for computation and memory separately?
-static __global__
-void dae2(
+template<bool Resident>
+static __device__ __forceinline__ void run_dae2(
   const CInst* __restrict__ compute_instructions,
   const MInst* __restrict__ memory_instructions,
   const CUtensorMap* __restrict__ tma_descs,
   int * __restrict__ bars,
-  uint64_t *  __restrict__ g_events
+  uint64_t *  __restrict__ g_events, int *control, int first_gate
 ) {
 
   int sm_id = blockIdx.x;
@@ -62,6 +62,38 @@ void dae2(
     minsts = memory_instructions + sm_id * numInsts;
   }
 
+  // A resident grid boots at the same gate it reaches after every execution.
+  // Static instruction fetch is outside the epoch loop.
+  __shared__ int gate, command;
+  int epoch = 0, compute_entry = 0, memory_entry = 0, loop_seed = 0, records = 0;
+  if constexpr (Resident) {
+    if (thread_id == 0) gate = first_gate;
+    __syncthreads();
+  }
+  do {
+    if constexpr (Resident) {
+      const MInst restart = minsts[gate];
+      if (thread_id == 0) {
+        cuda::atomic_ref<int, cuda::thread_scope_system> ack(control[4 + sm_id]);
+        cuda::atomic_ref<int, cuda::thread_scope_system> request(control[0]);
+        ack.store(epoch, cuda::memory_order_release);
+        int next;
+        do {
+          next = request.load(cuda::memory_order_acquire);
+          if (next == epoch) __nanosleep(512);
+        } while (next == epoch);
+        command = next;
+      }
+      __syncthreads();
+      epoch = command;
+      if (epoch < 0) return;
+      memory_entry = restart.coords[0];
+      compute_entry = restart.coords[1] + control[1];
+      loop_seed = control[2];
+      records = control[3];
+      if (thread_id == 0) gate = -1;
+      __syncthreads();
+    }
   // intermidate insts
   constexpr int numQueueElements = 32;
   __shared__ MInst st_insts[numSlots + numSpecialSlots]; // we can have some special slots that don't go through the allocator, for special purposes like reduction output, argmax output, etc. these are indexed from numSlots and above.
@@ -116,8 +148,9 @@ void dae2(
   // start memory and computation execution
   if (threadIdx.x < numComputeWarps * 32) {
     CInst inst;
-    uint32_t pc = 0;
+    uint32_t pc = compute_entry;
     uint32_t count[numComputeLoopCounters] = {};
+    count[0] = loop_seed;
     bool finish = false;
 
     while (!finish) {
@@ -152,7 +185,7 @@ void dae2(
       allocwarp_execute(
         lane_id,
         m2c, m2ld, minsts, &slot_avail,
-        st_insts, smem_base, tma_descs, bars
+        st_insts, smem_base, tma_descs, bars, memory_entry, records, Resident ? &gate : nullptr
       );
     } else if (warp_id == 1) {
       if (lane_id == 0) {
@@ -173,5 +206,26 @@ void dae2(
     } // End of warps
   } // End of memory warp group
 
-  // end of megakernel
+    if constexpr (Resident) {
+      // The compute terminator drains the store warp and the gate drains both
+      // load ports. Every global writer participates before publishing completion.
+      __threadfence_system();
+      __syncthreads();
+      if (gate < 0) return;
+      if (thread_id < numQueueElements) {
+        for (int q = 0; q < 4; ++q) barriers[q][thread_id].~barrier();
+      }
+      __syncthreads();
+    }
+  } while (Resident);
+}
+
+static __global__ void dae2(const CInst *c, const MInst *m, const CUtensorMap *t,
+                            int *bars, uint64_t *events) {
+  run_dae2<false>(c, m, t, bars, events, nullptr, -1);
+}
+
+static __global__ void dae2_resident(const CInst *c, const MInst *m, const CUtensorMap *t,
+                                     int *bars, uint64_t *events, int *control, int gate) {
+  run_dae2<true>(c, m, t, bars, events, control, gate);
 }

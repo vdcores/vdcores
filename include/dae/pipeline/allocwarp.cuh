@@ -19,18 +19,20 @@ template<typename M2C_Type, typename M2LD_Type>
 __device__ __forceinline__ void allocwarp_execute(
     const int lane_id,
     M2C_Type &m2c, M2LD_Type m2ld[2], const MInst* smem_minsts, int *flags,
-    MInst *st_insts, const void *smem_base, const CUtensorMap *tma_descs, int *bars
+    MInst *st_insts, const void *smem_base, const CUtensorMap *tma_descs, int *bars,
+    unsigned entry = 0, int repeat_seed = 0, int *restart_gate = nullptr
 ) {
   static_assert(numSlots < 32, "Too many slots for single warp");
 
   // register flags
   MInst inst;
-  uint32_t pc = 0, next_pc = 0;
+  uint32_t pc = 0, next_pc = entry;
   // parameter shift
   uint32_t shift = 0;
 
   MemoryVirtualCore di;
   di.init();
+  di.jmp_cnt = lane_id == 0 ? repeat_seed : 0;
   SharedMemoryAllocator<numSlots> alloc;
 
   __syncwarp();
@@ -130,6 +132,9 @@ __device__ __forceinline__ void allocwarp_execute(
     } else { // Executing the non-allocation instructions (control flow instructions)
       switch (op(inst.opcode)) {
         // memory barrier ops
+        case op(OP_BARRIER_THEN_JUMP_TO):
+          if (lane_id == 0 && restart_gate) *restart_gate = pc;
+          [[fallthrough]];
         case op(OP_TERMINATE): {
           di.pred_continue = false;
           if (lane_id == 0) {

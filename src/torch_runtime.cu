@@ -7,6 +7,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <cstdlib>
 #include <optional>
 #include <cstdint>
@@ -218,7 +220,7 @@ torch::Tensor py_build_tma_desc(
     std::vector<int64_t> box_dim,          // length R
     std::vector<int64_t> elem_strides,     // length R
     int64_t swizzle_bytes,
-    int64_t interleave_bytes
+    int64_t interleave_bytes, int64_t global_address = 0
 ) {
   TORCH_CHECK(base.defined(), "base must be defined");
   TORCH_CHECK(base.is_cuda(), "base must be a CUDA tensor");
@@ -269,7 +271,7 @@ torch::Tensor py_build_tma_desc(
       tma,
       dtype,
       (cuuint32_t)R,
-      (void*)base.data_ptr(),
+      global_address ? reinterpret_cast<void *>(global_address) : base.data_ptr(),
       gdim.data(),
       gstride.data(),
       bdim.data(),
@@ -283,6 +285,78 @@ torch::Tensor py_build_tma_desc(
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed with error code ", r);
 
   return desc;
+}
+
+// Each client maps one dedicated allocation. CUDA IPC mapping addresses can
+// differ between processes. Task pointers and tensor maps use the owner's VA.
+static void cuda_check(cudaError_t err) {
+  TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
+}
+
+static py::tuple ipc_arena(int64_t bytes) {
+  TORCH_CHECK(bytes > 0, "empty IPC arena");
+  int device;
+  cuda_check(cudaGetDevice(&device));
+  void *ptr;
+  cuda_check(cudaMalloc(&ptr, bytes));
+  auto options = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device);
+  auto tensor = torch::from_blob(ptr, {bytes}, [](void *p){ cudaFree(p); }, options);
+  cudaIpcMemHandle_t handle;
+  cuda_check(cudaIpcGetMemHandle(&handle, ptr));
+  return py::make_tuple(tensor, py::bytes(reinterpret_cast<char *>(&handle), sizeof(handle)));
+}
+
+static torch::Tensor map_ipc_arena(py::bytes encoded, int64_t bytes) {
+  std::string data = encoded;
+  cudaIpcMemHandle_t handle;
+  TORCH_CHECK(bytes > 0 && data.size() == sizeof(handle), "invalid IPC arena handle");
+  std::memcpy(&handle, data.data(), sizeof(handle));
+  int device;
+  cuda_check(cudaGetDevice(&device));
+  void *ptr;
+  cuda_check(cudaIpcOpenMemHandle(&ptr, handle, cudaIpcMemLazyEnablePeerAccess));
+  return torch::from_blob(ptr, {bytes}, [](void *p){ cudaIpcCloseMemHandle(p); },
+                          torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device));
+}
+
+static int *host_control(torch::Tensor t) {
+  TORCH_CHECK(t.device().is_cpu() && t.is_pinned() && t.is_contiguous() &&
+              t.scalar_type() == torch::kInt32 && t.dim() == 1 && t.numel() > 4,
+              "expected a pinned contiguous CPU int32 mailbox");
+  return t.data_ptr<int>();
+}
+
+static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tensor m,
+                           torch::Tensor t, torch::Tensor bars, torch::Tensor events,
+                           torch::Tensor mailbox, int gate, int64_t stream) {
+  TORCH_CHECK(sms > 0 && mailbox.numel() == 4 + sms && gate >= 0 && gate < numInsts,
+              "invalid resident grid or gate");
+  int *mapped;
+  cuda_check(cudaHostGetDevicePointer(&mapped, host_control(mailbox), 0));
+  TORCH_CHECK(events.device().is_cpu() && events.is_pinned() && events.is_contiguous() &&
+              events.scalar_type() == torch::kInt64 && events.numel() == sms * numProfileEvents,
+              "expected one pinned timestamp array per CTA");
+  uint64_t *mapped_events;
+  cuda_check(cudaHostGetDevicePointer(&mapped_events, events.data_ptr(), 0));
+  cuda_check(launch_resident(sms, shared, check_tensor_ptr<CInst>(c, "compute"),
+                             check_tensor_ptr<MInst>(m, "memory"), check_tensor_ptr<CUtensorMap>(t, "tma"),
+                             check_tensor_ptr<int>(bars, "bars"), mapped_events,
+                             mapped, gate, stream));
+}
+
+static void signal_resident(torch::Tensor mailbox, int epoch, int entry, int seed, int records) {
+  int *p = host_control(mailbox);
+  p[1] = entry;
+  p[2] = seed;
+  p[3] = records;
+  std::atomic_ref<int>(p[0]).store(epoch, std::memory_order_release);
+}
+
+static bool resident_parked(torch::Tensor mailbox, int epoch) {
+  int *p = host_control(mailbox);
+  for (int i = 4; i < mailbox.numel(); ++i)
+    if (std::atomic_ref<int>(p[i]).load(std::memory_order_acquire) != epoch) return false;
+  return true;
 }
 
 enum CachePolicy : int {
@@ -395,7 +469,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             "Launch DAE2 kernel with given parameters");
   m.def("launch_dae_cooperative", &py_launch_dae<true>,
         "Launch a co-resident DAE2 grid asynchronously on the given stream");
+  m.def("ipc_arena", &ipc_arena);
+  m.def("map_ipc_arena", &map_ipc_arena);
+  m.def("start_resident", &start_resident);
+  m.def("signal_resident", &signal_resident);
+  m.def("resident_parked", &resident_parked);
   m.def("build_tma_desc", &py_build_tma_desc,
+            py::arg("base"), py::arg("shape"), py::arg("strides_bytes"), py::arg("box_dim"),
+            py::arg("elem_strides"), py::arg("swizzle_bytes"), py::arg("interleave_bytes"),
+            py::arg("global_address") = 0,
             "Build CUtensorMap descriptor for given tensor and layout");
   m.def("reset_cache_policy", &py_reset_cache_policy,
             py::arg("stream"),

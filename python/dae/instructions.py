@@ -539,6 +539,13 @@ class TerminateM(MemoryInstruction):
         super().__init__(opcode=opcode.OP_TERMINATE, num_slots=0, arg=0, size=0, address=0)
 
 
+class BarrierThenJumpTo(MemoryInstruction):
+    """Drain this execution, park the grid, then restart at the specified PCs."""
+
+    def __init__(self, memory_pc, compute_pc):
+        super().__init__(opcode.OP_BARRIER_THEN_JUMP_TO, 0, 0, 0, [memory_pc, compute_pc])
+
+
 class LoopM(MemoryInstruction):
     """
     This is a combond operation, will take care of loop registers and information to

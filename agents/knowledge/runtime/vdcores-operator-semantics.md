@@ -549,3 +549,7 @@ There is also one handler declaration that is not declared in the checked-in opc
 - `OP_GEMV_M64N8_MMA`
 
 Treat the dynamic `GEMV_MMA` family as the current declared MMA GEMV path unless `OP_GEMV_M64N8_MMA` is reintroduced into [include/dae/opcode.cuh.inc](/home1/11362/depctg/vdcores/include/dae/opcode.cuh.inc).
+
+## Persistent execution boundary
+
+`BarrierThenJumpTo(memory_pc, compute_pc)` is a memory instruction. The allocation warp drains both load ports. The matching compute terminator drains the store port. After all warps rendezvous, each CTA publishes its epoch to a mapped host mailbox and waits for a new generation. Restart resets queues, allocation state and loop counters and resumes the static instruction image at the gate targets. The row runner supplies a compute entry offset and initial repeat counts, permitting a context prefix to be bypassed and the same flow body to run a different number of times. A stop generation retires the parked grid. One IPC allocation holds row operands and output, with addresses relocated to the owner's CUDA mapping. [Owner and client](../../../python/dae/resident.py)
