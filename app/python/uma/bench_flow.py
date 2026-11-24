@@ -94,6 +94,30 @@ def run_torch(tasks):
         op()
 
 
+def measure_preparation(inputs_flow, repetitions):
+    lowering, assembly = [], []
+    for rep in range(repetitions + 1):
+        torch.cuda.synchronize()
+        begin = perf_counter()
+        outputs, tasks, prefix, steps = lower_flow(*inputs_flow)
+        torch.cuda.synchronize()
+        lowered = perf_counter()
+        program = RowProgram(tasks, prefix, steps)
+        torch.cuda.synchronize()
+        built = perf_counter()
+        if rep:
+            lowering.append(1000 * (lowered - begin))
+            assembly.append(1000 * (built - lowered))
+        if rep < repetitions:
+            del outputs, tasks, program
+    print(
+        f"preparation from encoded inputs: lower_flow {median(lowering):.2f} ms, "
+        f"RowProgram {median(assembly):.2f} ms (synchronized wall medians)",
+        flush=True,
+    )
+    return outputs, tasks, prefix, steps, program
+
+
 def measure(label, run, restore, outputs, repetitions):
     device_ms, wall_ms = [], []
     for rep in range(repetitions + 1):
@@ -141,7 +165,7 @@ def main():
     )
     encoded = UMAContextEncoder.stack_spec_tokens(spec[:, 0], valid[:, 0], encoded)
     inputs_flow = (net.decoder, encoded, normalized, 0.001, actor.timesteps_test)
-    outputs, tasks, prefix, steps = lower_flow(*inputs_flow)
+    outputs, tasks, prefix, steps, full = measure_preparation(inputs_flow, args.repeats)
 
     def restore(target):
         for key in ("action", "flow"):
@@ -167,7 +191,6 @@ def main():
     raw = measure(
         "released decoder loop", upstream_solve, partial(restore, upstream), upstream, args.repeats
     )
-    full = RowProgram(tasks, prefix, steps)
     ref = measure(
         "one VDCores launch", full.launch, partial(restore, outputs), outputs, args.repeats
     )
