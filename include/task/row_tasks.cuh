@@ -37,24 +37,35 @@ __device__ inline float projection_output(const Task &t, float value, int col) {
   return value;
 }
 
-// A packed projection writes each head as 64-by-32 swizzled panels. The V
-// panels are transposed for the second TF32 WGMMA in attention.
-__device__ inline void store_projection(const Task &t, int batch, int row, int col, float acc) {
+__device__ inline float projection_value(const Task &t, int batch, int row, int col, float acc) {
   float value = projection_output(t, acc, col);
   if (t.p[6]) {
     int select = t.ptr<bool>(7)[batch * t.a[1] + row];
     value = fmaf(t.ptr(8)[select * t.a[3] + col], value,
                  t.ptr(6)[batch * t.a[10] + row * t.a[11] + col]);
   }
-  if (!t.a[9]) {
-    t.ptr(3)[batch * t.a[6] + row * t.a[7] + col] = value;
-    return;
-  }
+  return value;
+}
+
+// A head occupies one SW128 64-by-32 panel. Transpose V within each 32-row half.
+__device__ inline int panel_offset(int row, int col, int width) {
   int r = row % 64, c = col % 32;
-  int index = col < 2 * (t.a[3] / 3) ? r * 32 + c : (r / 32) * 1024 + c * 32 + r % 32;
-  index ^= (index >> 3) & 28; // SW128, in 32-bit elements
-  t.ptr(3)[batch * t.a[6] + (col / 32) * t.a[7] + (row / 64) * 2048 + index] =
-      __uint_as_float(__float_as_uint(value) & 0xffffe000u);
+  int index = col < 2 * (width / 3) ? r * 32 + c : (r / 32) * 1024 + c * 32 + r % 32;
+  return index ^ ((index >> 3) & 28);
+}
+
+__device__ inline float tf32_truncate(float x) {
+  return __uint_as_float(__float_as_uint(x) & 0xffffe000u);
+}
+
+__device__ inline void store_projection(const Task &t, int batch, int row, int col, float acc) {
+  float value = projection_value(t, batch, row, col, acc);
+  if (t.a[9]) {
+    int panel = (col / 32) * t.a[7] + (row / 64) * 2048;
+    t.ptr(3)[batch * t.a[6] + panel + panel_offset(row, col, t.a[3])] = tf32_truncate(value);
+  } else {
+    t.ptr(3)[batch * t.a[6] + row * t.a[7] + col] = value;
+  }
 }
 
 __device__ inline void linear_unaligned(const Task &t, float *shared) {
@@ -118,6 +129,96 @@ __device__ inline void load_operand_pair(const Task &t, float *tile, uint64_t *b
   cute::SM90_TMA_LOAD_2D::copy(t.p[5], barrier, hint, tile + values, depth, col);
 }
 
+// GMMA owns two adjacent columns in each of two rows per lane, repeated
+// every eight columns. Reuse the row predicate and load/store channel pairs.
+template <int N, class Fragment>
+__device__ inline void write_tile(const Task &t, Fragment &acc, int b, int row, int col) {
+  const int sub = threadIdx.x % 4;
+  const int first_row = row + threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    int r = first_row + 8 * j;
+    if (r >= t.a[1])
+      continue;
+    if (!t.a[13]) {
+#pragma unroll
+      for (int i = 0; i < N / 8; ++i) {
+        int c = col + 8 * i + 2 * sub;
+        if (c < t.a[3])
+          store_projection(t, b, r, c, acc(4 * i + 2 * j));
+        if (c + 1 < t.a[3])
+          store_projection(t, b, r, c + 1, acc(4 * i + 2 * j + 1));
+      }
+    } else {
+      const float *gate = nullptr, *base = nullptr;
+      if (t.p[6]) {
+        int select = t.ptr<bool>(7)[b * t.a[1] + r];
+        gate = t.ptr(8) + select * t.a[3];
+        base = t.ptr(6) + b * t.a[10] + r * t.a[11];
+      }
+      float *dest = t.ptr(3) + b * t.a[6] + r * t.a[7];
+#pragma unroll
+      for (int i = 0; i < N / 8; ++i) {
+        int c = col + 8 * i + 2 * sub;
+        if (c >= t.a[3])
+          continue;
+        float2 bias = t.p[2] ? *reinterpret_cast<const float2 *>(t.ptr(2) + c) : float2{};
+        float2 v = make_float2(acc(4 * i + 2 * j) + bias.x, acc(4 * i + 2 * j + 1) + bias.y);
+        if (t.a[8] == 1) {
+          v = make_float2(fmaxf(0.f, v.x), fmaxf(0.f, v.y));
+        } else if (t.a[8] == 2) {
+          v = make_float2(0.5f * v.x * (1.f + erff(v.x * 0.7071067811865475f)),
+                          0.5f * v.y * (1.f + erff(v.y * 0.7071067811865475f)));
+        }
+        if (base) {
+          auto g = *reinterpret_cast<const float2 *>(gate + c);
+          auto x = *reinterpret_cast<const float2 *>(base + c);
+          v = make_float2(fmaf(g.x, v.x, x.x), fmaf(g.y, v.y, x.y));
+        }
+        *reinterpret_cast<float2 *>(dest + c) = v;
+      }
+    }
+  }
+}
+
+// Gather the accumulator into whole panels and publish each with one bulk store.
+// Initialize masked tail rows here so every invocation can reuse arbitrary IPC storage.
+template <int N, class Fragment>
+__device__ inline void write_panels(const Task &t, Fragment &acc, int b, int row, int col,
+                                    float *tile) {
+  int sub = threadIdx.x % 4;
+  int first = row + threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    int r = first + 8 * j;
+#pragma unroll
+    for (int i = 0; i < N / 8; ++i) {
+#pragma unroll
+      for (int l = 0; l < 2; ++l) {
+        int c = col + 8 * i + 2 * sub + l;
+        if (c < t.a[3]) {
+          float v = r < t.a[1] ? projection_value(t, b, r, c, acc(4 * i + 2 * j + l)) : 0.f;
+          tile[(i / 4) * 2048 + panel_offset(r, c, t.a[3])] = tf32_truncate(v);
+        }
+      }
+    }
+  }
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+  group_sync();
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int j = 0; j < N / 32; ++j) {
+      if (col + j * 32 < t.a[3]) {
+        float *panel = t.ptr(3) + b * t.a[6] + (col / 32 + j) * t.a[7] + (row / 64) * 2048;
+        cute::SM90_BULK_COPY_S2G::copy(tile + j * 2048, panel, 8192);
+      }
+    }
+    cuda::ptx::cp_async_bulk_commit_group();
+    cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
+  }
+  group_sync();
+}
+
 // Four stages overlap TMA conversion and TF32 WGMMA on 64-row tiles.
 template <int N> __device__ inline void linear_tma(const Task &t, float *scratch) {
   using namespace cute;
@@ -129,7 +230,6 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
   auto mma = make_tiled_mma(MMA_Atom<Atom>{});
   auto thr = mma.get_slice(threadIdx.x);
   auto coords = make_identity_tensor(Shape<_64, Int<N>>{});
-  auto coords_c = thr.partition_C(coords);
   auto accum = thr.partition_fragment_C(coords);
   auto *bar = reinterpret_cast<uint64_t *>(scratch);
   // Allocation starts on an 8 KiB boundary. SW128 requires a known swizzle origin.
@@ -161,35 +261,39 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
     clear(accum);
     warpgroup_fence_operand(accum);
     warpgroup_arrive();
-    for (int j = 0; j < chunks; ++j) {
-      int current = j % stages;
-      float *tile = tiles + current * panel;
-      wait_barrier(bar[current], (phases >> current) & 1);
-      phases ^= 1U << current;
-      // TMA performs the FP32-to-TF32 conversion when it fills the swizzled tile.
-      auto a = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile)), layout);
-      auto w =
-          make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile + values)), weight_layout);
-      gemm(mma, accum, thr.partition_fragment_A(a), thr.partition_fragment_B(w), accum);
-      warpgroup_commit_batch();
-      if (j >= 1 && j + stages - 1 < chunks) {
-        warpgroup_wait<1>();
-        int refill = (j - 1) % stages;
-        if (threadIdx.x == 0)
-          load_operand_pair<N>(t, tiles + refill * panel, bar + refill, b, row, col,
-                               (j + stages - 1) * depth);
-      }
-    }
-    warpgroup_wait<0>();
-    warpgroup_fence_operand(accum);
+    for (int pair = 0; pair < chunks; pair += 2) {
 #pragma unroll
-    for (int i = 0; i < size(accum); ++i) {
-      auto rc = coords_c(i);
-      int r = row + get<0>(rc), c = col + get<1>(rc);
-      if (r < rows && c < n) {
-        store_projection(t, b, r, c, accum(i));
+      for (int lane = 0; lane < 2; ++lane) {
+        int j = pair + lane;
+        if (j == chunks)
+          break;
+        int current = j % stages;
+        float *tile = tiles + current * panel;
+        wait_barrier(bar[current], (phases >> current) & 1);
+        phases ^= 1U << current;
+        auto a = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile)), layout);
+        auto w = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile + values)),
+                             weight_layout);
+        gemm(mma, accum, thr.partition_fragment_A(a), thr.partition_fragment_B(w), accum);
+      }
+      warpgroup_commit_batch();
+      warpgroup_wait<0>();
+      if (threadIdx.x == 0) {
+#pragma unroll
+        for (int lane = 0; lane < 2; ++lane) {
+          int next = pair + stages + lane;
+          if (next < chunks) {
+            int stage = next % stages;
+            load_operand_pair<N>(t, tiles + stage * panel, bar + stage, b, row, col, next * depth);
+          }
+        }
       }
     }
+    warpgroup_fence_operand(accum);
+    if (t.a[9])
+      write_panels<N>(t, accum, b, row, col, tiles);
+    else
+      write_tile<N>(t, accum, b, row, col);
   }
   if (threadIdx.x == 0) {
     for (int i = 0; i < stages; ++i)
@@ -251,6 +355,14 @@ __device__ inline void linear_warp(const Task &t) {
 }
 
 __device__ inline void linear(const Task &t, float *scratch) {
+  if (t.a[9] && !t.p[4] && t.a[1] % 64 && blockIdx.x == 0) {
+    int pad = 64 - t.a[1] % 64, width = t.a[3];
+    for (int i = threadIdx.x; i < t.a[0] * pad * width; i += 128) {
+      int r = t.a[1] + (i / width) % pad, c = i % width;
+      t.ptr(3)[(i / (pad * width)) * t.a[6] + (c / 32) * t.a[7] + (r / 64) * 2048 +
+               panel_offset(r, c, width)] = 0.f;
+    }
+  }
   if (t.a[3] <= 16)
     linear_skinny(t);
   else if (t.a[1] < 32)
@@ -375,10 +487,6 @@ __device__ inline void attention_simt(const Task &t) {
     }
     t.ptr(3)[b * t.a[9] + r * t.a[10] + h] = denom ? out / denom : 0.f;
   }
-}
-
-__device__ inline float tf32_truncate(float x) {
-  return __uint_as_float(__float_as_uint(x) & 0xffffe000u);
 }
 
 __device__ inline float warp_max(float x) {
@@ -700,11 +808,24 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free) {
   bool trace = reinterpret_cast<uintptr_t>(timeline) > 1 && threadIdx.x == 0;
   if (trace)
     timeline[3 * blockIdx.x] = cuda::ptx::get_sreg_globaltimer();
+  // Only CTAs that own tiles acquire and publish. CTA zero accounts for the
+  // idle CTAs in the original grid-sized completion counter.
+  int active = min(int(gridDim.x), int(unsigned(t->a[15]) >> 16));
+  if (active && blockIdx.x >= active) {
+    if (trace) {
+      auto now = cuda::ptx::get_sreg_globaltimer();
+      timeline[3 * blockIdx.x + 1] = timeline[3 * blockIdx.x + 2] = now;
+    }
+    group_sync();
+    free.push(threadIdx.x, mask);
+    return;
+  }
+  int dependencies = t->a[15] & 65535;
   if (threadIdx.x == 0 && t->before) {
-    if (t->a[15] == 1)
+    if (dependencies == 1)
       await_counter(t->before);
     else {
-      for (int i = 0; i < t->a[15]; ++i)
+      for (int i = 0; i < dependencies; ++i)
         await_counter(t->after + t->before[i]);
     }
   }
@@ -720,7 +841,8 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free) {
     if (trace)
       timeline[3 * blockIdx.x + 2] = cuda::ptx::get_sreg_globaltimer();
     cuda::atomic_ref<int, cuda::thread_scope_device> pending(*t->after);
-    pending.fetch_sub(1, cuda::memory_order_acq_rel);
+    pending.fetch_sub(active && blockIdx.x == 0 ? gridDim.x - active + 1 : 1,
+                      cuda::memory_order_acq_rel);
   }
   free.push(threadIdx.x, mask);
 }

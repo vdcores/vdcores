@@ -74,6 +74,8 @@ class RowTasks:
                 out.dtype != torch.float32
                 or n % 96
                 or out.shape != (b, n // 32, (r + 63) // 64, 2048)
+                or out.data_ptr() % 16
+                or any(s % 4 for s in out.stride()[:2])
                 or out.stride(3) != 1
                 or out.stride(2) != 2048
             ):
@@ -167,10 +169,14 @@ class RowTasks:
             for x, rows in ((q, r), (k, keys), (v, keys)):
                 if (
                     x.dtype != torch.float32
+                    or x.data_ptr() % 16
+                    or any(s % 4 for s in x.stride()[:2])
                     or x.shape != (b, d // 32, (rows + 63) // 64, 2048)
                     or x.stride()[2:] != (2048, 1)
                 ):
                     raise ValueError("invalid packed attention tile layout")
+            if out.data_ptr() % 8 or any(s % 2 for s in out.stride()[:2]):
+                raise ValueError("packed attention output requires aligned channel pairs")
             if not tf32:
                 raise ValueError("packed attention uses TF32 operands")
             mode = 3
@@ -237,6 +243,32 @@ def _dependencies(tasks, tensors):
     return edges
 
 
+def _tile_count(task, tma_width):
+    """Number of CTAs with output tiles, before clamping to the actual grid."""
+    b, r, d = task.args[:3]
+
+    def blocks(size, tile):
+        return (size + tile - 1) // tile
+
+    if task.op == "OP_TILED_LINEAR_TF32":
+        n = task.args[3]
+        if n <= 16:
+            return blocks(b * r * n, 4)
+        if r < 32:
+            return blocks(b * blocks(r, 16) * blocks(n, 8), 4)
+        if tma_width:
+            return b * blocks(r, 64) * blocks(n, tma_width)
+        return b * blocks(r, 32) * blocks(n, 64)
+    if task.op == "OP_MASKED_ATTENTION_D32_F32":
+        mode = task.args[12]
+        if mode:
+            return b * blocks(r, 16 if mode == 1 else 64) * d
+        return blocks(b * r * d, 4)
+    if task.op == "OP_ROW_LAYERNORM_AFFINE_F32":
+        return blocks(b * r, 4)
+    return blocks(b * r * d, 128)
+
+
 def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=None):
     descs, by_layout, operands = [], {}, []
 
@@ -267,8 +299,21 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
         tiles = b * ((rows + 63) // 64) * ((w.shape[0] + 63) // 64)
         width = 32 if tiles < 80 and k >= 384 else 64
         records["a"][i, 12] = width
+        # A contiguous channel pair permits vector loads and stores in the epilogue.
+        bias, out = t.tensors[2:4]
+        pair = not t.args[9] and w.shape[0] % 2 == 0
+        for tensor in (out, bias, *t.tensors[6::2]):
+            if tensor is not None:
+                pair &= tensor.data_ptr() % 8 == 0
+                if tensor.ndim == 3:
+                    pair &= all(stride % 2 == 0 for stride in tensor.stride()[:2])
+        records["a"][i, 13] = int(pair)
         weight = descriptor(w, [k, w.shape[0]], [4 * k], [32, width])
         operands.append((i, a, weight))
+    for i, task in enumerate(tasks):
+        # Even a zero-extent writer must relay its transitive dependencies.
+        active = max(1, min(32767, _tile_count(task, int(records["a"][i, 12]))))
+        records["a"][i, 15] |= active << 16
     if not descs:
         slots = (
             8

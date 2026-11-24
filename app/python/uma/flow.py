@@ -47,6 +47,7 @@ class TokenBank:
     inputs: torch.Tensor
     data_start: int
     encoder: nn.Sequential
+    encoder_weight: torch.Tensor
     decoder: nn.Sequential
     rows: slice
 
@@ -56,7 +57,7 @@ def flow_skip(item):
     return int((~(valid | pred).any(dim=0)).int().cumprod(0).sum().item())
 
 
-def token_bank(dec, obs, name, embeddings, offset, skip=None):
+def token_bank(dec, obs, name, embeddings, offset, skip=None, align_projection=False):
     item = obs[name]
     data = item["token_data"]
     b, t = data.shape[:2]
@@ -109,6 +110,13 @@ def token_bank(dec, obs, name, embeddings, offset, skip=None):
         ),
         dim=-1,
     )
+    encoder = getattr(dec, name + "_encoder")
+    encoder_weight = encoder[0].weight
+    # TMA accepts 16-byte row strides. A zero feature and a zero weight leave the dot unchanged.
+    pad = -inputs.shape[-1] % 4
+    if align_projection and r >= 32 and pad:
+        inputs = nn.functional.pad(inputs, (0, pad))
+        encoder_weight = nn.functional.pad(encoder_weight, (0, pad))
     return TokenBank(
         full_state,
         state,
@@ -118,7 +126,8 @@ def token_bank(dec, obs, name, embeddings, offset, skip=None):
         key,
         inputs,
         clock.shape[-1] + anchor.shape[-1],
-        getattr(dec, name + "_encoder"),
+        encoder,
+        encoder_weight,
         getattr(dec, name + "_decoder"),
         slice(offset, offset + r),
     )
@@ -215,7 +224,7 @@ def lower_flow(
     live = cls.shape[1]
     banks = {}
     for name in ("flow", "action"):
-        bank = token_bank(dec, obs, name, embeddings, live, skip)
+        bank = token_bank(dec, obs, name, embeddings, live, skip, task_factory is RowTasks)
         banks[name] = bank
         live = bank.rows.stop
     rows = list(banks.values())
@@ -256,7 +265,7 @@ def lower_flow(
         if packed:
             # Tail keys have zero V and a false mask bit. The context prefix starts
             # at a tile boundary and the logical decoder keeps its original rows.
-            return features.new_zeros(b, 3 * (d // 32), (total + gap + 63) // 64, 2048)
+            return features.new_empty(b, 3 * (d // 32), (total + gap + 63) // 64, 2048)
         return empty(total, 3 * d)
 
     blocks = []
@@ -298,7 +307,14 @@ def lower_flow(
             n, width = bank.state.shape[1:]
             inputs = bank.inputs[step]
             tasks.combine(None, bank.state, inputs[:, :, bank.data_start : bank.data_start + width])
-            mlp(tasks, bank.encoder, inputs, inner[:, :n], initial[:, bank.rows])
+            mlp(
+                tasks,
+                bank.encoder,
+                inputs,
+                inner[:, :n],
+                initial[:, bank.rows],
+                bank.encoder_weight,
+            )
         x = initial
         for i, block in enumerate(blocks):
             x = block.emit(
@@ -329,8 +345,6 @@ def lower_flow(
             )
     if initialized is not None:
         # Parts of these storages are both initialized by the caller and written by the VM.
-        if packed:
-            initialized.extend(block.qkv for block in blocks)
         initialized.extend(
             [initial, *(bank.full_state for bank in rows), *(bank.inputs for bank in rows)]
         )
@@ -340,9 +354,11 @@ def lower_flow(
     return out, tasks.tasks, prefix, len(times)
 
 
-def mlp(tasks, layers, x, inner, out):
+def mlp(tasks, layers, x, inner, out, first_weight=None):
     first, act, second = layers
     if not isinstance(act, nn.ReLU):
         raise TypeError("expected a ReLU token encoder/decoder")
-    tasks.linear(x, first.weight, first.bias, inner, "relu")
+    tasks.linear(
+        x, first.weight if first_weight is None else first_weight, first.bias, inner, "relu"
+    )
     tasks.linear(inner, second.weight, second.bias, out)

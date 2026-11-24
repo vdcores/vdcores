@@ -80,11 +80,11 @@ def main():
     assert torch.count_nonzero(att[0, 0]).item() == 0
 
     # The producer stores Q/K and transposed V in the panel layout read by WGMMA.
-    for batches, rows, heads in ((2, 35, 2), (1, 141, 12)):
+    for batches, rows, heads in ((2, 35, 2), (1, 141, 12), (1, 7, 2)):
         width = 32 * heads
         source = rand(batches, rows, width) * 0.13
         projection = rand(3 * width, width) * 0.08
-        panels = source.new_zeros(batches, 3 * heads, (rows + 63) // 64, 2048)
+        panels = source.new_full((batches, 3 * heads, (rows + 63) // 64, 2048), torch.nan)
         result = torch.empty_like(source)
         selected = rand(batches, rows, rows) > 0
         selected[:, 0] = False
