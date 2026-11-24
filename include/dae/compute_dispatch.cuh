@@ -49,7 +49,7 @@ DAE_COMPUTE_OP_HANDLER(OP_MASKED_AXPY_F32) {
   row_tasks::execute<row_tasks::combine>(smem_base, m2c, c2m);
 }
 
-DAE_COMPUTE_OP_HANDLER(OP_CSR_ATTENTION_D32_F32) {
+DAE_COMPUTE_OP_HANDLER(OP_MASKED_ATTENTION_D32_F32) {
   row_tasks::execute<row_tasks::attention>(smem_base, m2c, c2m);
 }
 

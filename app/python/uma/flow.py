@@ -7,7 +7,7 @@ import torch
 from torch import nn
 from uma.policy.masked_policy import PLACEHOLDER_KEYPOINT_ID, PLACEHOLDER_TIME_ID, PRED_T_KNOWN
 
-from dae.row_tasks import IndexedMask, RowTasks, RowProgram
+from dae.row_tasks import TileMask, RowTasks, RowProgram
 
 
 def flow_times(start, count, device):
@@ -59,10 +59,19 @@ def token_bank(dec, obs, name, embeddings, offset):
     state = full_state.view(b, r, c)
     pred = item["pred_mask"].reshape(b, r).contiguous()
     valid = item["valid_mask"].reshape(b, r)
-    anchor = obs[name + "_mean"].reshape(b, 1, points, -1).expand(-1, t, -1, -1).reshape(b, r, -1)
+    mean = obs[name + "_mean"]
+    anchor = (
+        mean.reshape(b, 1, points, mean.shape[-1])
+        .expand(-1, t, -1, -1)
+        .reshape(b, r, mean.shape[-1])
+    )
     if name == "action" and dec.hide_current_pose:
         anchor = torch.zeros_like(anchor)
-    pos = dec.absolute_times_full_embedding[:, None].expand(-1, points, -1).reshape(r, -1)
+    pos = (
+        dec.absolute_times_full_embedding[:, None]
+        .expand(-1, points, -1)
+        .reshape(r, dec.absolute_times_full_embedding.shape[-1])
+    )
     time = dec.absolute_times_full[:, None].expand(-1, points).reshape(1, r).expand(b, -1)
     if name == "flow":
         key = torch.arange(points, device=data.device).repeat(t).expand(b, -1)
@@ -154,15 +163,25 @@ class Block:
 
 
 @torch.no_grad()
-def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
-    """Return normalized output views and a one-launch schedule for this observation."""
+def lower_flow(
+    dec,
+    context,
+    obs,
+    start,
+    count,
+    *,
+    cache_context=True,
+    task_factory=RowTasks,
+    mask_factory=TileMask,
+):
+    """Lower one solve. The reference benchmark supplies equivalent PyTorch tasks."""
     features, context_ids, context_valid = context
     if dec.training or not dec.is_flow_matching:
         raise ValueError("prepare_flow expects an evaluation-mode flow-matching decoder")
     b, c, d = features.shape
     times, dt = flow_times(start, count, features.device)
     if not len(times):
-        return obs, None
+        return obs, [], 0, 0
     embeddings = dec.pred_t_encoding.compute_embedding_with_position(times.clamp(1e-5, 1.0 - 1e-5))
     condition = dec.pred_t_condition_net(embeddings)
     cls, cls_time, cls_key, cls_pred, cls_valid = dec.tokenize_cls(b)
@@ -187,9 +206,9 @@ def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
     live_masks, context_masks = [], []
     for ids, wildcard in ((key, PLACEHOLDER_KEYPOINT_ID), (time, PLACEHOLDER_TIME_ID)):
         allowed = mask_pair(ids, valid, live, dec.isolate_context, wildcard)
-        live_masks.append(IndexedMask(allowed[:, :dynamic]))
+        live_masks.append(mask_factory(allowed[:, :dynamic]))
         if use_cache:
-            context_masks.append(IndexedMask(allowed[:, live:, live:]))
+            context_masks.append(mask_factory(allowed[:, live:, live:]))
 
     def empty(r, width):
         return features.new_empty(b, r, width)
@@ -206,7 +225,7 @@ def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
         empty(length, d),
         empty(length, blocks[0].block.mlp.fc1.out_features),
     )
-    tasks = RowTasks()
+    tasks = task_factory()
     if use_cache:
         x = features
         for i, block in enumerate(blocks):
@@ -258,7 +277,14 @@ def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
     out = dict(obs)
     for name, bank in banks.items():
         out[name] = dict(obs[name], token_data=bank.full_state)
-    return out, RowProgram(tasks.tasks, prefix, len(times))
+    return out, tasks.tasks, prefix, len(times)
+
+
+def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
+    out, tasks, prefix, steps = lower_flow(
+        dec, context, obs, start, count, cache_context=cache_context
+    )
+    return out, RowProgram(tasks, prefix, steps) if steps else None
 
 
 def mlp(tasks, layers, x, inner, out):

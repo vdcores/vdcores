@@ -1,8 +1,8 @@
-"""Hopper regression for tail tiles, row strides, CSR masks, and loop-carried reuse."""
+"""Hopper regression for tail tiles, row strides, packed attention masks, and loop-carried reuse."""
 
 import torch
 from torch.nn import functional as F
-from dae.row_tasks import IndexedMask, RowTasks, RowProgram
+from dae.row_tasks import TileMask, RowTasks, RowProgram
 
 
 @torch.no_grad()
@@ -24,7 +24,7 @@ def main():
     mask = rand(b, n) > 0.0
     edges = rand(b, n, n) > 0
     edges[0, 2] = False
-    index = IndexedMask(edges)
+    index = TileMask(edges)
     att = torch.empty_like(x)
     y = torch.empty_like(x)
     w_tail = rand(13, 23) * 0.03

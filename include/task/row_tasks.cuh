@@ -118,56 +118,143 @@ __device__ inline void combine(const Task& t, float*) {
   }
 }
 
-// Query-dependent CSR of legal local key indices, shared by all heads. Each
-// warp computes one row/head with an FP32, online softmax over exactly its keys.
-template<bool Tf32>
-__device__ inline float attention_operand(float value) {
-  // TF32 MMA ignores the low 13 mantissa bits of an FP32 payload when
-  // the producer supplies the original bits (as in Triton FlexAttention).
-  if constexpr (Tf32) return __uint_as_float(__float_as_uint(value) & 0xffffe000u);
-  return value;
-}
-
-template<bool Tf32>
-__device__ inline void attention_impl(const Task& t) {
-  int rows = t.a[1], heads = t.a[2], lane = threadIdx.x%32;
+// Bit masks are shared across heads, with one word per 32 keys and a
+// nonempty flag per 16-query x 64-key tile. Tail bits are cleared by the packer.
+__device__ inline void attention_simt(const Task& t) {
+  int rows = t.a[1], heads = t.a[2], words = 2*t.a[14], lane = threadIdx.x%32;
+  int padded_rows = (rows+15)/16*16;
   for (int i = blockIdx.x*4+threadIdx.x/32; i < t.a[0]*rows*heads; i += gridDim.x*4) {
-    int row = i/heads, b = row/rows, h = i%heads*32+lane;
-    float q = t.ptr(0)[b*t.a[3]+(row%rows)*t.a[4]+h];
-    q = attention_operand<Tf32>(q);
+    int row = i/heads, b = row/rows, r = row%rows, h = i%heads*32+lane;
+    float q = t.ptr(0)[b*t.a[3]+r*t.a[4]+h];
     float mx = -CUDART_INF_F, denom = 0.f, out = 0.f;
-    int start = t.ptr<int>(4)[row], end = t.ptr<int>(4)[row+1];
-    constexpr int keys_per_group = 8;
-    for (int j = start; j < end; j += keys_per_group) {
-      float scores[keys_per_group], values[keys_per_group];
-      float next = mx;
-      #pragma unroll
-      for (int tkey = 0; tkey < keys_per_group; ++tkey) {
-        bool active = j+tkey < end;
-        int key = active ? t.ptr<int>(5)[j+tkey] : 0;
+    for (int w = 0; w < words; ++w) {
+      unsigned bits = t.ptr<unsigned>(4)[(b*padded_rows+r)*words+w];
+      while (bits) {
+        int key = 32*w + __ffs(bits)-1;
+        bits &= bits-1;
         float k = t.ptr(1)[b*t.a[5]+key*t.a[6]+h];
-        scores[tkey] = active ? warp_sum(q*attention_operand<Tf32>(k)) * __int_as_float(t.a[11]) : -CUDART_INF_F;
-        values[tkey] = active ? t.ptr(2)[b*t.a[7]+key*t.a[8]+h] : 0.f;
-        next = fmaxf(next, scores[tkey]);
+        float score = warp_sum(q*k) * __int_as_float(t.a[11]);
+        float next = fmaxf(mx, score);
+        float a = expf(mx-next), p = expf(score-next);
+        out = out*a+p*t.ptr(2)[b*t.a[7]+key*t.a[8]+h];
+        denom = denom*a+p;
+        mx = next;
       }
-      float factor = expf(mx-next);
-      out *= factor;
-      denom *= factor;
-      #pragma unroll
-      for (int tkey = 0; tkey < keys_per_group; ++tkey) {
-        float p = expf(scores[tkey]-next);
-        denom += p;
-        out += attention_operand<Tf32>(p)*attention_operand<Tf32>(values[tkey]);
-      }
-      mx = next;
     }
-    t.ptr(3)[b*t.a[9]+(row%rows)*t.a[10]+h] = denom ? out/denom : 0.f;
+    t.ptr(3)[b*t.a[9]+r*t.a[10]+h] = denom ? out/denom : 0.f;
   }
 }
 
-__device__ inline void attention(const Task& t, float*) {
-  if (t.a[12]) attention_impl<true>(t);
-  else attention_impl<false>(t);
+__device__ inline float tf32_truncate(float x) {
+  return __uint_as_float(__float_as_uint(x) & 0xffffe000u);
+}
+
+__device__ inline float warp_max(float x) {
+  #pragma unroll
+  for (int delta = 16; delta; delta >>= 1)
+    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, delta));
+  return x;
+}
+
+__device__ inline void attention_tiled(const Task& t, float *tile) {
+  using namespace nvcuda::wmma;
+  using A = fragment<matrix_a,16,16,8,precision::tf32,row_major>;
+  using Bcol = fragment<matrix_b,16,16,8,precision::tf32,col_major>;
+  using Brow = fragment<matrix_b,16,16,8,precision::tf32,row_major>;
+  using Acc = fragment<accumulator,16,16,8,float>;
+  const int tid = threadIdx.x, warp = tid/32, lane = tid%32;
+  const int rows = t.a[1], heads = t.a[2], keys = t.a[13], kt = t.a[14], qt = (rows+15)/16;
+  float *scores = tile + 64*32;
+  for (int work = blockIdx.x; work < t.a[0]*qt*heads; work += gridDim.x) {
+    int b = work/(qt*heads), qtile = work/heads%qt, h = (work%heads)*32;
+    int q0 = qtile*16;
+    for (int i = tid; i < 16*32; i += 128) {
+      int r = q0+i/32;
+      tile[i] = r < rows ? tf32_truncate(t.ptr(0)[b*t.a[3]+r*t.a[4]+h+lane]) : 0.f;
+    }
+    group_sync();
+    A query[4];
+    #pragma unroll
+    for (int j=0; j<4; ++j) load_matrix_sync(query[j],tile+j*8,32);
+    group_sync();
+    // Each warp owns four softmax rows, one output channel per lane.
+    float mx[4], denom[4] = {}, out[4] = {};
+    for (auto& m : mx) m = -CUDART_INF_F;
+    for (int col = 0; col < kt; ++col) {
+      if (!t.ptr<bool>(5)[(b*qt+qtile)*kt+col]) continue;
+      int k0 = col*64;
+      for (int i = tid; i < 64*32; i += 128) {
+        int k = k0+i/32;
+        tile[i] = k < keys ? tf32_truncate(t.ptr(1)[b*t.a[5]+k*t.a[6]+h+lane]) : 0.f;
+      }
+      group_sync();
+      Acc dot;
+      fill_fragment(dot, 0.f);
+      #pragma unroll
+      for (int j=0; j<4; ++j) {
+        Bcol k;
+        load_matrix_sync(k,tile+warp*16*32+j*8,32);
+        mma_sync(dot,query[j],k,dot);
+      }
+      store_matrix_sync(scores+warp*16,dot,64,mem_row_major);
+      group_sync();
+      for (int i = tid; i < 64*32; i += 128) {
+        int k = k0+i/32;
+        tile[i] = k < keys ? tf32_truncate(t.ptr(2)[b*t.a[7]+k*t.a[8]+h+lane]) : 0.f;
+      }
+      #pragma unroll
+      for (int j=0; j<4; ++j) {
+        int r = warp*4+j;
+        const unsigned *bits = t.ptr<unsigned>(4)+((b*qt*16+q0+r)*kt+col)*2;
+        float s0 = ((bits[0]>>lane)&1) ? scores[r*64+lane] * __int_as_float(t.a[11]) : -CUDART_INF_F;
+        float s1 = ((bits[1]>>lane)&1) ? scores[r*64+32+lane] * __int_as_float(t.a[11]) : -CUDART_INF_F;
+        float next = fmaxf(mx[j], warp_max(fmaxf(s0,s1)));
+        float safe = next == -CUDART_INF_F ? 0.f : next;
+        float alpha = expf(mx[j]-safe), p0 = expf(s0-safe), p1 = expf(s1-safe);
+        mx[j] = next;
+        denom[j] = denom[j]*alpha+warp_sum(p0+p1);
+        out[j] *= alpha;
+        scores[r*64+lane] = tf32_truncate(p0);
+        scores[r*64+32+lane] = tf32_truncate(p1);
+      }
+      group_sync();
+      Acc pv;
+      fill_fragment(pv,0.f);
+      #pragma unroll
+      for (int j=0; j<4; ++j) {
+        int k = (warp/2)*32+j*8;
+        A prob;
+        Brow value;
+        load_matrix_sync(prob,scores+k,64);
+        load_matrix_sync(value,tile+k*32+(warp%2)*16,32);
+        mma_sync(pv,prob,value,pv);
+      }
+      group_sync();
+      store_matrix_sync(tile+(warp/2)*16*32+(warp%2)*16,pv,32,mem_row_major);
+      group_sync();
+      #pragma unroll
+      for (int j=0; j<4; ++j) {
+        int i = (warp*4+j)*32+lane;
+        out[j] += tile[i]+tile[16*32+i];
+      }
+      group_sync();
+    }
+    #pragma unroll
+    for (int j=0; j<4; ++j) {
+      int r = q0+warp*4+j;
+      if (r < rows) t.ptr(3)[b*t.a[9]+r*t.a[10]+h+lane] = denom[j] ? out[j]/denom[j] : 0.f;
+    }
+  }
+}
+
+__device__ inline void attention(const Task& t, float* tile) {
+  if (t.a[12]) attention_tiled(t,tile);
+  else attention_simt(t);
+}
+
+__device__ inline void await_counter(int *address) {
+  cuda::atomic_ref<int, cuda::thread_scope_device> count(*address);
+  while (count.load(cuda::memory_order_acquire) != 0) __nanosleep(32);
 }
 
 template<auto work, class M2C, class C2M>
@@ -175,8 +262,10 @@ __device__ inline void execute(void *smem, M2C& in, C2M& free) {
   int mask = in.pop();
   auto *t = static_cast<Task*>(get_slot_address(smem, extract(mask)));
   if (threadIdx.x == 0 && t->before) {
-    cuda::atomic_ref<int, cuda::thread_scope_device> pending(*t->before);
-    while (pending.load(cuda::memory_order_acquire) != 0) __nanosleep(32);
+    if (t->a[15] == 1) await_counter(t->before);
+    else {
+      for (int i = 0; i < t->a[15]; ++i) await_counter(t->after + t->before[i]);
+    }
   }
   group_sync();
   work(*t, reinterpret_cast<float*>(t+1));

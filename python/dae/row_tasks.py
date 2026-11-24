@@ -2,7 +2,7 @@
 
 A task reads or writes views of FP32 (batch, row, channel) matrices. A TMA
 descriptor load supplies its operands while compute is working on earlier tasks.
-Each count is single-use during a launch. The acquire/release chain covers
+Each count is single-use during a launch. The counted acquire/release edges cover
 global output stores as well as consumers reusing the same scratch matrices.
 """
 
@@ -29,16 +29,20 @@ class _Task:
     args: tuple
 
 
-class IndexedMask:
-    """Local key indices in CSR order for each (batch, query) row."""
+class TileMask:
+    """Pack membership bits and an occupancy map for 16-query by 64-key tiles."""
 
     def __init__(self, allowed):
         if allowed.ndim != 3 or allowed.dtype != torch.bool:
             raise ValueError("expected a boolean (batch, queries, keys) mask")
         self.shape = allowed.shape
-        counts = allowed.sum(-1, dtype=torch.int32).flatten()
-        self.offset = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
-        self.key = allowed.nonzero(as_tuple=True)[2].to(torch.int32).contiguous()
+        b, rows, keys = self.shape
+        qt, kt = (rows + 15) // 16, (keys + 63) // 64
+        padded = torch.nn.functional.pad(allowed, (0, kt * 64 - keys, 0, qt * 16 - rows))
+        shifts = torch.arange(32, dtype=torch.int32, device=allowed.device)
+        bits = padded.view(b, qt * 16, kt * 2, 32).int() << shifts
+        self.words = bits.sum(-1, dtype=torch.int32)
+        self.nonempty = self.words.view(b, qt, 16, kt, 2).any(4).any(2).contiguous()
 
 
 class RowTasks:
@@ -124,8 +128,8 @@ class RowTasks:
         for x, shape in ((q, q.shape), (k, (b, k.shape[1], d)), (v, k.shape), (out, q.shape)):
             self._matrix(x, shape)
         self._add(
-            "OP_CSR_ATTENTION_D32_F32",
-            (q, k, v, out, mask.offset, mask.key),
+            "OP_MASKED_ATTENTION_D32_F32",
+            (q, k, v, out, mask.words, mask.nonempty),
             (
                 b,
                 r,
@@ -136,8 +140,46 @@ class RowTasks:
                 *out.stride()[:2],
                 _bits(1 / math.sqrt(32) if scale is None else scale),
                 int(tf32),
+                k.shape[1],
+                mask.nonempty.shape[-1],
             ),
         )
+
+
+def dependencies(tasks):
+    """Find RAW, WAR and WAW edges, conservatively grouping views by backing storage."""
+    outputs = {
+        "OP_TILED_LINEAR_TF32": 3,
+        "OP_ROW_LAYERNORM_AFFINE_F32": 1,
+        "OP_MASKED_AXPY_F32": 2,
+        "OP_MASKED_ATTENTION_D32_F32": 3,
+    }
+    storage = {
+        id(x): x.untyped_storage().data_ptr()
+        for x in {id(x): x for task in tasks for x in task.tensors if x is not None}.values()
+    }
+    written = {storage[id(t.tensors[outputs[t.op]])] for t in tasks}
+    readers = {s: set() for s in written}
+    writer, ancestors, edges = {}, [], []
+    for i, t in enumerate(tasks):
+        output = outputs[t.op]
+        dst = storage[id(t.tensors[output])]
+        inputs = {storage[id(x)] for j, x in enumerate(t.tensors) if x is not None and j != output}
+        prior = readers[dst].copy()
+        prior.update(writer[s] for s in inputs | {dst} if s in writer)
+        # A release on a downstream task also publishes its acquired ancestors.
+        covered, direct = 0, []
+        for pred in sorted(prior, reverse=True):
+            if not (covered >> pred) & 1:
+                direct.append(pred)
+                covered |= ancestors[pred] | (1 << pred)
+        edges.append(direct)
+        ancestors.append(covered)
+        for s in (inputs & written) - {dst}:
+            readers[s].add(i)
+        readers[dst].clear()
+        writer[dst] = i
+    return edges
 
 
 class RowProgram:
@@ -168,7 +210,19 @@ class RowProgram:
             )
             after = self.pending.data_ptr() + np.arange(len(tasks), dtype=np.uint64) * 4
             records["after"] = after
-            records["before"][1:] = after[:-1]
+            edges = dependencies(tasks)
+            # A single edge points straight to the producer's count. Joins use a
+            # compact list of signed counter offsets, relative to this task.
+            joins = [pred - i for i, deps in enumerate(edges) if len(deps) > 1 for pred in deps]
+            self.joins = torch.tensor(joins, dtype=torch.int32, device=self.device)
+            cursor = 0
+            for i, deps in enumerate(edges):
+                if len(deps) == 1:
+                    records["before"][i] = after[deps[0]]
+                elif deps:
+                    records["before"][i] = self.joins.data_ptr() + 4 * cursor
+                    cursor += len(deps)
+                records["a"][i, 15] = len(deps)
             for i, t in enumerate(tasks):
                 records["p"][i, : len(t.tensors)] = [
                     x.data_ptr() if x is not None else 0 for x in t.tensors
@@ -177,24 +231,30 @@ class RowProgram:
             self.records = torch.from_numpy(records.view(np.uint8)).to(self.device)
             # All CTAs execute the same instruction stream, taking grid-strided tiles.
             # Serialize it once, then broadcast its bytes to the resident blocks.
-            l = Launcher(1, device=self.device)
-            if prefix + body + 2 > l.max_insts:
+            launcher = Launcher(1, device=self.device)
+            if prefix + body + 2 > launcher.max_insts:
                 raise ValueError("row program exceeds compute instruction capacity")
             for op in ops[: prefix + body]:
-                l.i(ComputeInstruction(getattr(runtime.opcode, op), []))
+                launcher.i(ComputeInstruction(getattr(runtime.opcode, op), []))
             if steps > 1:
-                l.i(LoopC(steps, prefix))
+                launcher.i(LoopC(steps, prefix))
             size = records.dtype.itemsize
-            l.s(RepeatM.on(len(tasks), (TmaLoad1D(self.records, bytes=size, numSlots=2), size)))
-            l.build_instructions()
-            self.compute = l.cinsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 8)
-            self.memory = l.minsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 16)
+            launcher.s(
+                RepeatM.on(len(tasks), (TmaLoad1D(self.records, bytes=size, numSlots=2), size))
+            )
+            launcher.build_instructions()
+            self.compute = (
+                launcher.cinsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 8)
+            )
+            self.memory = (
+                launcher.minsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 16)
+            )
             self.tma = torch.empty((1, 128), dtype=torch.uint8, device=self.device)
-            self.bars = l.bars
+            self.bars = launcher.bars
             self.profile = torch.empty(
                 (sms * runtime.config.num_profile_events, 8), dtype=torch.uint8, device=self.device
             )
-            self.sms, self.shared = sms, l.smem_size
+            self.sms, self.shared = sms, launcher.smem_size
             self.stream = torch.cuda.current_stream(self.device)
             for x in self.tensors.values():
                 x.record_stream(self.stream)
