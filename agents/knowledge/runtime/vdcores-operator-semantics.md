@@ -553,3 +553,10 @@ Treat the dynamic `GEMV_MMA` family as the current declared MMA GEMV path unless
 ## Persistent execution boundary
 
 `BarrierThenJumpTo(memory_pc, compute_pc)` is a memory instruction. The allocation warp drains both load ports. The matching compute terminator drains the store port. After all warps rendezvous, each CTA publishes its epoch to a mapped host mailbox and waits for a new generation. Restart resets queues, allocation state and loop counters and resumes the static instruction image at the gate targets. The row runner supplies a compute entry offset and initial repeat counts, permitting a context prefix to be bypassed and the same flow body to run a different number of times. A stop generation retires the parked grid. One IPC allocation holds row operands and output, with addresses relocated to the owner's CUDA mapping. [Owner and client](../../../python/dae/resident.py)
+
+
+### Resident row tasks on Hopper
+
+The UMA owner reserves six descriptor slots and a private nine-slot tile workspace per CTA. One CTA polls the system-scope request generation and publishes it to the others with a device-scope release. Every CTA acknowledges completion before the next generation. The optional row profiler records global timer values before dependencies, after acquisition and after compute. The production path leaves profiling disabled.
+
+Aligned linear projections use four stages of TMA FP32-to-TF32 conversion and WGMMA with FP32 accumulation. Smaller tile grids use 32-column output tiles to expose more parallel work. A packed QKV destination uses swizzled 64-row, 32-channel panels and transposed V. Attention loads them directly for warpgroup QK and PV, with FP32 online softmax. Optional gated residuals run in the projection epilogue. Shapes, strides, mask operands and activation choices are carried by the descriptor. [Row operators](../../../include/task/row_tasks.cuh) and [descriptor preparation](../../../python/dae/row_tasks.py)

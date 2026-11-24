@@ -13,6 +13,8 @@ constexpr bool dae2LoadInstructions = true;
 
 static constexpr int slotSizeKb = 8;
 static constexpr int numSlots = 24;
+static constexpr int rowDescriptorSlots = 6;
+static constexpr int rowScratchSlots = 9;
 static constexpr int numInsts = dae2LoadInstructions ? 512 : 4096;
 static constexpr int numTmas = 1024;
 static constexpr int numBars = 1024;

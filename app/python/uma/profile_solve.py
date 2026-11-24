@@ -1,0 +1,85 @@
+"""Attribute resident elapsed time and CUDA graph device activities on the same normalized solve."""
+
+import argparse
+import os
+from collections import defaultdict
+
+import torch
+from uma.inference import build_inputs, load_model
+from uma.policy.masked_policy import UMAContextEncoder
+
+from .execution import FlowExecutor
+from .verify import inputs
+
+
+def show_resident(plan):
+    clocks = plan.binding.timeline.cpu().numpy()
+    groups = defaultdict(lambda: [0, 0.0, 0.0, 0.0])
+    last = clocks[0, :, 0].min()
+    for task, samples in zip(plan.tasks, clocks, strict=True):
+        group = task.op.removeprefix("OP_")
+        if task.op == "OP_TILED_LINEAR_TF32":
+            group += f" K{task.args[2]} N{task.args[3]}"
+        elif task.op == "OP_MASKED_ATTENTION_D32_F32":
+            group += f" Q{task.args[1]} K{task.args[13]}"
+        finish = max(last, samples[:, 2].max())
+        values = groups[group]
+        values[0] += 1
+        values[1] += (finish - last) / 1e6
+        values[2] += (samples[:, 2] - samples[:, 1]).mean() / 1e6
+        values[3] += (samples[:, 1] - samples[:, 0]).mean() / 1e6
+        last = finish
+    print("tasks  critical_ms  mean_work_ms  mean_wait_ms  operator")
+    for name, (count, critical, work, wait) in sorted(groups.items(), key=lambda pair: -pair[1][1]):
+        print(f"{count:5} {critical:12.3f} {work:13.3f} {wait:13.3f}  {name}")
+
+
+@torch.no_grad()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sample")
+    parser.add_argument("backend", choices=("cudagraph", "vdcores"))
+    args = parser.parse_args()
+    graph = args.backend == "cudagraph"
+    if not graph:
+        os.environ["VDCORES_PROFILE_ROWS"] = "1"
+    actor = load_model()
+    obs, prompts = inputs(args.sample, 1, None)
+    ctx, tokens = build_inputs(actor, obs, **prompts)
+    actor._sync_emanet()
+    net = (actor.ema_nets if actor.ema_model is not None else actor.nets)["feature_extractor"]
+    torch.manual_seed(0)
+    actor.rng.manual_seed(0)
+    converted, tokens, _ = actor.convert_image_to_inputs(ctx, tokens)
+    norm = actor.generate_inference_action_noise(actor.normalize(tokens), pred_t=0.001)
+    hidden, (spec, valid) = net.context_encoder(
+        converted, actor.feature_extractor.missing_gripper_embedding
+    )
+    hidden = UMAContextEncoder.stack_spec_tokens(spec[:, 0], valid[:, 0], hidden)
+    executor = FlowExecutor(cuda_graph=graph)
+    for _ in range(4):
+        executor.run(net.decoder, hidden, norm, 0.001, actor.timesteps_test, True, None)
+    plan = executor.plan
+    if not graph:
+        show_resident(plan)
+        print(executor.stats)
+        return
+    plan.prepare.replay()
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as trace:
+        plan.graph.replay()
+        torch.cuda.synchronize()
+    groups = defaultdict(lambda: [0, 0.0])
+    for event in trace.events():
+        if event.device_type == torch.autograd.DeviceType.CUDA:
+            groups[event.name][0] += 1
+            groups[event.name][1] += event.device_time_total / 1000
+    print("calls  device_ms  kernel")
+    for name, (count, ms) in sorted(groups.items(), key=lambda pair: -pair[1][1]):
+        print(f"{count:5} {ms:10.3f}  {name[:220]}")
+
+
+if __name__ == "__main__":
+    main()

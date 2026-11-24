@@ -9,6 +9,7 @@ import uuid
 from multiprocessing.connection import Client, Listener
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from . import runtime
@@ -61,7 +62,7 @@ class ResidentGrid:
         builder.i(
             RepeatM.on(
                 0,
-                (TmaLoad1D(self.arena, bytes=RECORD.itemsize, numSlots=5), RECORD.itemsize),
+                (TmaLoad1D(self.arena, bytes=RECORD.itemsize, numSlots=1), RECORD.itemsize),
                 count_counter_reg=0,
             ),
             BarrierThenJumpTo(0, 0),
@@ -79,6 +80,7 @@ class ResidentGrid:
         )
         self.mailbox = torch.full((4 + self.sms,), -1, dtype=torch.int32, pin_memory=True)
         self.mailbox[0] = 0
+        self.device_epoch = torch.zeros(1, dtype=torch.int32, device=device)
         self.epoch = 0
         self.info = {
             "prefix": self.prefix,
@@ -95,7 +97,9 @@ class ResidentGrid:
         torch.cuda.synchronize()
         runtime.start_resident(
             self.sms,
-            builder.smem_size,
+            1024
+            + (runtime.config.row_descriptor_slots + runtime.config.row_scratch_slots)
+            * runtime.config.slot_size,
             self.compute,
             self.memory,
             self.maps,
@@ -103,6 +107,8 @@ class ResidentGrid:
             self.events,
             self.mailbox,
             2,
+            self.device_epoch,
+            runtime.config.row_descriptor_slots,
             self.stream.cuda_stream,
         )
         self.wait()
@@ -298,6 +304,15 @@ class RowBinding:
         records, _ = _pack_records(tasks, tensors.values(), self.pending, pointer, upload)
         _linear_maps(tasks, arena.device, records, pointer, upload)
         records["p"][:, 9] = 1
+        self.timeline = None
+        if os.getenv("VDCORES_PROFILE_ROWS") == "1":
+            size = len(tasks) * info["sms"] * 3
+            timeline = reserve(size * 8).view(torch.int64).reshape(len(tasks), info["sms"], 3)
+            records["p"][:, 9] = (
+                pointer(timeline) + np.arange(len(tasks), dtype=np.uint64) * info["sms"] * 24
+            )
+            self.timeline = torch.empty_like(timeline)
+            self.outputs.append((self.timeline, timeline))
         self.inputs.append((records_dst, torch.from_numpy(records.view("u1")).to(arena.device)))
         self.sms = info["sms"]
 

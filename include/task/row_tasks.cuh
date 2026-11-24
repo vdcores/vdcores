@@ -37,11 +37,31 @@ __device__ inline float projection_output(const Task &t, float value, int col) {
   return value;
 }
 
+// A packed projection writes each head as 64-by-32 swizzled panels. The V
+// panels are transposed for the second TF32 WGMMA in attention.
+__device__ inline void store_projection(const Task &t, int batch, int row, int col, float acc) {
+  float value = projection_output(t, acc, col);
+  if (t.p[6]) {
+    int select = t.ptr<bool>(7)[batch * t.a[1] + row];
+    value = fmaf(t.ptr(8)[select * t.a[3] + col], value,
+                 t.ptr(6)[batch * t.a[10] + row * t.a[11] + col]);
+  }
+  if (!t.a[9]) {
+    t.ptr(3)[batch * t.a[6] + row * t.a[7] + col] = value;
+    return;
+  }
+  int r = row % 64, c = col % 32;
+  int index = col < 2 * (t.a[3] / 3) ? r * 32 + c : (r / 32) * 1024 + c * 32 + r % 32;
+  index ^= (index >> 3) & 28; // SW128, in 32-bit elements
+  t.ptr(3)[batch * t.a[6] + (col / 32) * t.a[7] + (row / 64) * 2048 + index] =
+      __uint_as_float(__float_as_uint(value) & 0xffffe000u);
+}
+
 __device__ inline void linear_unaligned(const Task &t, float *shared) {
   using namespace nvcuda;
   using namespace wmma;
   int batches = t.a[0], rows = t.a[1], k = t.a[2], n = t.a[3];
-  int xb = t.a[4], xr = t.a[5], yb = t.a[6], yr = t.a[7];
+  int xb = t.a[4], xr = t.a[5];
   constexpr int M = 32, N = 64, K = 32;
   const int tid = threadIdx.x, warp = tid / 32;
   float *sa = shared, *sw = sa + M * K;
@@ -81,108 +101,213 @@ __device__ inline void linear_unaligned(const Task &t, float *shared) {
     for (int i = tid; i < M * N; i += 128) {
       int row = m0 + i / N, col = n0 + i % N;
       if (row < rows && col < n) {
-        t.ptr(3)[b * yb + row * yr + col] = projection_output(t, shared[i], col);
+        store_projection(t, b, row, col, shared[i]);
       }
     }
     group_sync();
   }
 }
 
+template <int N>
 __device__ inline void load_operand_pair(const Task &t, float *tile, uint64_t *barrier, int batch,
                                          int row, int col, int depth) {
   constexpr int values = 64 * 32;
-  cute::set_barrier_transaction_bytes(*barrier, 2 * values * sizeof(float));
+  cute::set_barrier_transaction_bytes(*barrier, (64 + N) * 32 * sizeof(float));
   constexpr uint64_t hint = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_NORMAL);
   cute::SM90_TMA_LOAD_3D::copy(t.p[4], barrier, hint, tile, depth, row, batch);
   cute::SM90_TMA_LOAD_2D::copy(t.p[5], barrier, hint, tile + values, depth, col);
 }
 
-// Each pair of 128-byte swizzled TMA tiles feeds a 64 x 64 TF32 WGMMA.
-// Load the next pair into the other buffer before consuming the current one.
-__device__ inline void linear_tma(const Task &t, float *scratch) {
+// Four stages overlap TMA conversion and TF32 WGMMA on 64-row tiles.
+template <int N> __device__ inline void linear_tma(const Task &t, float *scratch) {
   using namespace cute;
-  using Atom = SM90_64x64x8_F32TF32TF32_SS_TN<>;
-  constexpr int width = 64, depth = 32, values = width * depth;
+  using Atom =
+      conditional_t<N == 32, SM90_64x32x8_F32TF32TF32_SS_TN<>, SM90_64x64x8_F32TF32TF32_SS_TN<>>;
+  constexpr int width = 64, depth = 32, values = width * depth, panel = (width + N) * depth;
   auto layout = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _32>{});
+  auto weight_layout = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<Int<N>, _32>{});
   auto mma = make_tiled_mma(MMA_Atom<Atom>{});
   auto thr = mma.get_slice(threadIdx.x);
-  auto coords = make_identity_tensor(Shape<_64, _64>{});
+  auto coords = make_identity_tensor(Shape<_64, Int<N>>{});
   auto coords_c = thr.partition_C(coords);
   auto accum = thr.partition_fragment_C(coords);
   auto *bar = reinterpret_cast<uint64_t *>(scratch);
   // Allocation starts on an 8 KiB boundary. SW128 requires a known swizzle origin.
   float *tiles = reinterpret_cast<float *>(reinterpret_cast<char *>(scratch) + 1024 - sizeof(Task));
-  int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 63) / 64, nt = (n + 63) / 64;
-  int phase[2] = {};
+  int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 63) / 64, nt = (n + N - 1) / N;
+  if (blockIdx.x >= t.a[0] * mt * nt)
+    return;
+  constexpr int stages = 4;
+  unsigned phases = 0;
   if (threadIdx.x == 0) {
     if (t.p[9]) {
       // A persistent grid can see a new tensor map at the same mailbox address.
-      asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(t.p[4]) : "memory");
-      asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" :: "l"(t.p[5]) : "memory");
+      asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(t.p[4])
+                   : "memory");
+      asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(t.p[5])
+                   : "memory");
     }
-    initialize_barrier(bar[0]);
-    initialize_barrier(bar[1]);
+    for (int i = 0; i < stages; ++i)
+      initialize_barrier(bar[i]);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   group_sync();
   for (int work = blockIdx.x; work < t.a[0] * mt * nt; work += gridDim.x) {
-    int b = work / (mt * nt), row = work / nt % mt * 64, col = work % nt * 64;
+    int b = work / (mt * nt), row = work / nt % mt * 64, col = work % nt * N;
+    const int chunks = (k + depth - 1) / depth;
     if (threadIdx.x == 0)
-      load_operand_pair(t, tiles, bar, b, row, col, 0);
+      for (int j = 0; j < stages && j < chunks; ++j)
+        load_operand_pair<N>(t, tiles + j * panel, bar + j, b, row, col, j * depth);
     clear(accum);
-    for (int k0 = 0; k0 < k; k0 += depth) {
-      int current = k0 / depth % 2, next = 1 - current;
-      float *tile = tiles + current * (2 * values);
-      if (threadIdx.x == 0 && k0 + depth < k)
-        load_operand_pair(t, tiles + next * (2 * values), bar + next, b, row, col, k0 + depth);
-      wait_barrier(bar[current], phase[current]);
-      phase[current] ^= 1;
-      // TMA copies the checkpoint's FP32 values. Convert both operands before MMA.
-      for (int i = threadIdx.x; i < 2 * values / 4; i += 128) {
-        auto *vectors = reinterpret_cast<float4 *>(tile);
-        float4 v = vectors[i];
-        vectors[i] =
-            make_float4(nvcuda::wmma::__float_to_tf32(v.x), nvcuda::wmma::__float_to_tf32(v.y),
-                        nvcuda::wmma::__float_to_tf32(v.z), nvcuda::wmma::__float_to_tf32(v.w));
-      }
-      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-      group_sync();
+    warpgroup_fence_operand(accum);
+    warpgroup_arrive();
+    for (int j = 0; j < chunks; ++j) {
+      int current = j % stages;
+      float *tile = tiles + current * panel;
+      wait_barrier(bar[current], (phases >> current) & 1);
+      phases ^= 1U << current;
+      // TMA performs the FP32-to-TF32 conversion when it fills the swizzled tile.
       auto a = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile)), layout);
-      auto w = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile + values)), layout);
-      warpgroup_fence_operand(accum);
-      warpgroup_arrive();
+      auto w =
+          make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile + values)), weight_layout);
       gemm(mma, accum, thr.partition_fragment_A(a), thr.partition_fragment_B(w), accum);
       warpgroup_commit_batch();
-      warpgroup_wait<0>();
-      warpgroup_fence_operand(accum);
-      group_sync();
+      if (j >= 1 && j + stages - 1 < chunks) {
+        warpgroup_wait<1>();
+        int refill = (j - 1) % stages;
+        if (threadIdx.x == 0)
+          load_operand_pair<N>(t, tiles + refill * panel, bar + refill, b, row, col,
+                               (j + stages - 1) * depth);
+      }
     }
+    warpgroup_wait<0>();
+    warpgroup_fence_operand(accum);
 #pragma unroll
     for (int i = 0; i < size(accum); ++i) {
       auto rc = coords_c(i);
       int r = row + get<0>(rc), c = col + get<1>(rc);
       if (r < rows && c < n) {
-        t.ptr(3)[b * t.a[6] + r * t.a[7] + c] = projection_output(t, accum(i), c);
+        store_projection(t, b, r, c, accum(i));
       }
     }
   }
   if (threadIdx.x == 0) {
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < stages; ++i)
       asm volatile(
           "mbarrier.inval.shared::cta.b64 [%0];" ::"r"((uint32_t)__cvta_generic_to_shared(bar + i))
           : "memory");
   }
 }
 
+// Small output heads expose parallelism across rows and output channels.
+__device__ inline void linear_skinny(const Task &t) {
+  int rows = t.a[1], k = t.a[2], n = t.a[3], lane = threadIdx.x % 32;
+  for (int job = blockIdx.x * 4 + threadIdx.x / 32; job < t.a[0] * rows * n; job += gridDim.x * 4) {
+    int c = job % n, r = job / n % rows, b = job / (n * rows);
+    const float *x = t.ptr(0) + b * t.a[4] + r * t.a[5], *w = t.ptr(1) + c * k;
+    float sum = 0.f;
+    for (int j = lane; j < k; j += 32)
+      sum = fmaf(nvcuda::wmma::__float_to_tf32(x[j]), nvcuda::wmma::__float_to_tf32(w[j]), sum);
+    sum = warp_sum(sum);
+    if (lane == 0)
+      store_projection(t, b, r, c, sum);
+  }
+}
+
+// One warp owns a 16-by-8 tile of a small-row or unaligned projection. Register
+// operands avoid a CTA-wide shared-memory exchange on each eight input channels.
+__device__ inline void linear_warp(const Task &t) {
+  int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 15) / 16, nt = (n + 7) / 8;
+  int lane = threadIdx.x % 32, quad = lane % 4, group = lane / 4;
+  for (int job = blockIdx.x * 4 + threadIdx.x / 32; job < t.a[0] * mt * nt; job += gridDim.x * 4) {
+    int b = job / (mt * nt), r0 = (job / nt % mt) * 16, c0 = job % nt * 8;
+    const float *x = t.ptr(0) + b * t.a[4], *w = t.ptr(1);
+    float acc[4] = {};
+    for (int j = 0; j < k; j += 8) {
+      unsigned a[4], weight[2];
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        int depth = j + quad + p * 4;
+        weight[p] = __float_as_uint(nvcuda::wmma::__float_to_tf32(
+            c0 + group < n && depth < k ? w[(c0 + group) * k + depth] : 0.f));
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+          int row = r0 + group + m * 8;
+          a[2 * p + m] = __float_as_uint(nvcuda::wmma::__float_to_tf32(
+              row < rows && depth < k ? x[row * t.a[5] + depth] : 0.f));
+        }
+      }
+      cute::SM80_16x8x8_F32TF32TF32F32_TN::fma(acc[0], acc[1], acc[2], acc[3], a[0], a[1], a[2],
+                                               a[3], weight[0], weight[1], acc[0], acc[1], acc[2],
+                                               acc[3]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      int r = r0 + group + (i / 2) * 8, c = c0 + 2 * quad + i % 2;
+      if (r < rows && c < n)
+        store_projection(t, b, r, c, acc[i]);
+    }
+  }
+}
+
 __device__ inline void linear(const Task &t, float *scratch) {
-  if (t.p[4])
-    linear_tma(t, scratch);
+  if (t.a[3] <= 16)
+    linear_skinny(t);
+  else if (t.a[1] < 32)
+    linear_warp(t);
+  else if (t.a[12] == 32)
+    linear_tma<32>(t, scratch);
+  else if (t.p[4])
+    linear_tma<64>(t, scratch);
   else
     linear_unaligned(t, scratch);
 }
 
+// Keep a complete 384-channel row in registers across both reductions.
+__device__ inline void norm384(const Task &t) {
+  const int lane = threadIdx.x % 32;
+  for (int i = blockIdx.x * 4 + threadIdx.x / 32; i < t.a[0] * t.a[1]; i += gridDim.x * 4) {
+    int b = i / t.a[1], r = i % t.a[1];
+    auto *x = reinterpret_cast<const float4 *>(t.ptr(0) + b * t.a[3] + r * t.a[4]);
+    auto *y = reinterpret_cast<float4 *>(t.ptr(1) + b * t.a[5] + r * t.a[6]);
+    int mod = t.ptr<bool>(4)[i] ? 5 : 7;
+    float4 v[3];
+    float sum = 0.f, squares = 0.f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      v[j] = x[lane + 32 * j];
+      sum += (v[j].x + v[j].y) + (v[j].z + v[j].w);
+    }
+    float mean = warp_sum(sum) / 384.f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      v[j].x -= mean;
+      v[j].y -= mean;
+      v[j].z -= mean;
+      v[j].w -= mean;
+      squares += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
+    }
+    float inv = rsqrtf(warp_sum(squares) / 384.f + __int_as_float(t.a[7]));
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      int c = lane + 32 * j;
+      float4 weight = t.ptr<float4>(2)[c], bias = t.ptr<float4>(3)[c];
+      float4 scale = t.ptr<float4>(mod)[c], shift = t.ptr<float4>(mod + 1)[c];
+      auto affine = [inv](float v, float w, float b, float s, float h) {
+        return (v * inv * w + b) * (1.f + s) + h;
+      };
+      y[c] = make_float4(affine(v[j].x, weight.x, bias.x, scale.x, shift.x),
+                         affine(v[j].y, weight.y, bias.y, scale.y, shift.y),
+                         affine(v[j].z, weight.z, bias.z, scale.z, shift.z),
+                         affine(v[j].w, weight.w, bias.w, scale.w, shift.w));
+    }
+  }
+}
+
 // Affine LayerNorm followed by a per-channel scale and shift selected by row.
 __device__ inline void norm(const Task &t, float *) {
+  if (t.a[8])
+    return norm384(t);
   int rows = t.a[1], width = t.a[2], lane = threadIdx.x % 32;
   for (int i = blockIdx.x * 4 + threadIdx.x / 32; i < t.a[0] * rows; i += gridDim.x * 4) {
     int b = i / rows, r = i % rows;
@@ -263,7 +388,7 @@ __device__ inline float warp_max(float x) {
   return x;
 }
 
-__device__ inline void attention_tiled(const Task &t, float *tile) {
+__device__ inline void attention_wmma(const Task &t, float *tile) {
   using namespace nvcuda::wmma;
   using A = fragment<matrix_a, 16, 16, 8, precision::tf32, row_major>;
   using Bcol = fragment<matrix_b, 16, 16, 8, precision::tf32, col_major>;
@@ -360,9 +485,203 @@ __device__ inline void attention_tiled(const Task &t, float *tile) {
   }
 }
 
+__device__ inline void copy_attention_panel(float *dst, const float *src, uint64_t *bar) {
+  asm volatile(
+      "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], 8192, [%2];" ::
+          "r"((uint32_t)__cvta_generic_to_shared(dst)),
+      "l"(src), "r"((uint32_t)__cvta_generic_to_shared(bar))
+      : "memory");
+}
+
+// One warpgroup owns 64 query rows of a 32-channel head. QK logits and online
+// softmax stay in the GMMA accumulator layout (four lanes collaborate per row).
+template <bool Packed> __device__ inline void attention_tiled(const Task &t, float *scratch) {
+  using namespace cute;
+  using QK = SM90_64x64x8_F32TF32TF32_SS_TN<>;
+  using PV = SM90_64x32x8_F32TF32TF32_SS_TN<>;
+  auto qk = make_tiled_mma(MMA_Atom<QK>{});
+  auto pv = make_tiled_mma(MMA_Atom<PV>{});
+  auto qthr = qk.get_slice(threadIdx.x);
+  auto vthr = pv.get_slice(threadIdx.x);
+  auto lq = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _32>{});
+  auto lv = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_32, _64>{});
+  auto lp = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _64>{});
+  float *s = reinterpret_cast<float *>(reinterpret_cast<char *>(scratch) + 1024 - sizeof(Task));
+  float *banks = s + 2048, *sp = banks + (Packed ? 8192 : 4096);
+  auto *bar = reinterpret_cast<uint64_t *>(scratch);
+  int phase[2] = {};
+  if constexpr (Packed) {
+    if (threadIdx.x == 0) {
+      initialize_barrier(bar[0]);
+      initialize_barrier(bar[1]);
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    }
+    group_sync();
+  }
+  auto q_offset = as_position_independent_swizzle_layout(lq);
+  auto v_offset = as_position_independent_swizzle_layout(lv);
+  auto p_offset = as_position_independent_swizzle_layout(lp);
+  auto operand = [](float *base) { return make_smem_ptr(reinterpret_cast<tfloat32_t *>(base)); };
+  auto sq = make_tensor(operand(s), lq);
+  auto prob = make_tensor(operand(sp), lp);
+  auto dots = qthr.partition_fragment_C(make_identity_tensor(Shape<_64, _64>{}));
+  auto out = vthr.partition_fragment_C(make_identity_tensor(Shape<_64, _32>{}));
+  int tid = threadIdx.x, sub = tid % 4, row = tid / 32 * 16 + tid / 4 % 8;
+  int rows = t.a[1], heads = t.a[2], keys = t.a[13], kt = t.a[14];
+  int qt = (rows + 63) / 64, mask_qt = (rows + 15) / 16;
+  for (int work = blockIdx.x; work < t.a[0] * qt * heads; work += gridDim.x) {
+    int b = work / (qt * heads), q0 = work / heads % qt * 64, h = work % heads * 32;
+    auto prefetch = [&](int col, bool first) {
+      if (tid != 0)
+        return;
+      int idx = col % 2, head = h / 32;
+      set_barrier_transaction_bytes(bar[idx], (first ? 3 : 2) * 8192);
+      if (first)
+        copy_attention_panel(s, t.ptr(0) + b * t.a[3] + head * t.a[4] + (q0 / 64) * 2048,
+                             bar + idx);
+      copy_attention_panel(banks + 4096 * idx, t.ptr(1) + b * t.a[5] + head * t.a[6] + col * 2048,
+                           bar + idx);
+      copy_attention_panel(banks + 4096 * idx + 2048,
+                           t.ptr(2) + b * t.a[7] + head * t.a[8] + col * 2048, bar + idx);
+    };
+    if constexpr (Packed) {
+      if (kt)
+        prefetch(0, true);
+    } else
+      for (int i = tid; i < 512; i += 128) {
+        int r = i / 8, c = i % 8 * 4;
+        float4 vec = {};
+        if (q0 + r < rows)
+          vec =
+              *reinterpret_cast<const float4 *>(t.ptr(0) + b * t.a[3] + (q0 + r) * t.a[4] + h + c);
+        *reinterpret_cast<float4 *>(s + q_offset(r, c)) = make_float4(
+            tf32_truncate(vec.x), tf32_truncate(vec.y), tf32_truncate(vec.z), tf32_truncate(vec.w));
+      }
+    float mx[2] = {-CUDART_INF_F, -CUDART_INF_F}, denom[2] = {};
+    clear(out);
+    for (int col = 0; col < kt; ++col) {
+      int idx = Packed ? col % 2 : 0;
+      float *sk = banks + 4096 * idx, *sv = sk + 2048;
+      auto key = make_tensor(operand(sk), lq);
+      auto value = make_tensor(operand(sv), lv);
+      if constexpr (Packed) {
+        if (col + 1 < kt)
+          prefetch(col + 1, false);
+        wait_barrier(bar[idx], phase[idx]);
+        phase[idx] ^= 1;
+      }
+      bool active = false;
+      for (int j = 0; j < 4 && q0 / 16 + j < mask_qt; ++j)
+        active |= t.ptr<bool>(5)[(b * mask_qt + q0 / 16 + j) * kt + col];
+      if (!active) {
+        if constexpr (Packed)
+          group_sync();
+        continue;
+      }
+      if constexpr (!Packed)
+        for (int i = tid; i < 512; i += 128) {
+          int r = i / 8, c = i % 8 * 4, k = col * 64 + r;
+          float4 k4 = {}, v4 = {};
+          if (k < keys) {
+            k4 = *reinterpret_cast<const float4 *>(t.ptr(1) + b * t.a[5] + k * t.a[6] + h + c);
+            v4 = *reinterpret_cast<const float4 *>(t.ptr(2) + b * t.a[7] + k * t.a[8] + h + c);
+          }
+          *reinterpret_cast<float4 *>(sk + q_offset(r, c)) = make_float4(
+              tf32_truncate(k4.x), tf32_truncate(k4.y), tf32_truncate(k4.z), tf32_truncate(k4.w));
+          sv[v_offset(c, r)] = tf32_truncate(v4.x);
+          sv[v_offset(c + 1, r)] = tf32_truncate(v4.y);
+          sv[v_offset(c + 2, r)] = tf32_truncate(v4.z);
+          sv[v_offset(c + 3, r)] = tf32_truncate(v4.w);
+        }
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      group_sync();
+      clear(dots);
+      warpgroup_fence_operand(dots);
+      warpgroup_arrive();
+      gemm(qk, dots, qthr.partition_fragment_A(sq), qthr.partition_fragment_B(key), dots);
+      warpgroup_commit_batch();
+      warpgroup_wait<0>();
+      warpgroup_fence_operand(dots);
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        int r = row + 8 * j;
+        uint2 bits = {};
+        if (q0 + r < rows)
+          bits = reinterpret_cast<const uint2 *>(t.p[4])[(b * mask_qt * 16 + q0 + r) * kt + col];
+        float maxval = mx[j];
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+          unsigned mask = (n < 4 ? bits.x : bits.y) >> (8 * (n % 4) + 2 * sub);
+#pragma unroll
+          for (int l = 0; l < 2; ++l) {
+            int i = 4 * n + 2 * j + l;
+            dots(i) = (mask & (1U << l)) ? dots(i) * __int_as_float(t.a[11]) : -CUDART_INF_F;
+            maxval = fmaxf(maxval, dots(i));
+          }
+        }
+        maxval = fmaxf(maxval, __shfl_xor_sync(0xffffffff, maxval, 1));
+        maxval = fmaxf(maxval, __shfl_xor_sync(0xffffffff, maxval, 2));
+        float safe = maxval == -CUDART_INF_F ? 0.f : maxval;
+        float alpha = expf(mx[j] - safe), sum = 0.f;
+        mx[j] = maxval;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+          float p0 = expf(dots(4 * n + 2 * j) - safe), p1 = expf(dots(4 * n + 2 * j + 1) - safe);
+          sum += p0 + p1;
+          int c = 8 * n + 2 * sub;
+          *reinterpret_cast<float2 *>(sp + p_offset(r, c)) =
+              make_float2(tf32_truncate(p0), tf32_truncate(p1));
+        }
+        sum += __shfl_xor_sync(0xffffffff, sum, 1);
+        sum += __shfl_xor_sync(0xffffffff, sum, 2);
+        denom[j] = denom[j] * alpha + sum;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          out(4 * n + 2 * j) *= alpha;
+          out(4 * n + 2 * j + 1) *= alpha;
+        }
+      }
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      group_sync();
+      warpgroup_fence_operand(out);
+      warpgroup_arrive();
+      gemm(pv, out, vthr.partition_fragment_A(prob), vthr.partition_fragment_B(value), out);
+      warpgroup_commit_batch();
+      warpgroup_wait<0>();
+      warpgroup_fence_operand(out);
+      group_sync();
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      int r = q0 + row + 8 * j;
+      if (r < rows) {
+        float inv = denom[j] ? 1.f / denom[j] : 0.f;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+          int c = 8 * n + 2 * sub;
+          *reinterpret_cast<float2 *>(t.ptr(3) + b * t.a[9] + r * t.a[10] + h + c) =
+              make_float2(out(4 * n + 2 * j) * inv, out(4 * n + 2 * j + 1) * inv);
+        }
+      }
+    }
+    group_sync();
+  }
+  if constexpr (Packed) {
+    if (threadIdx.x == 0)
+      for (int i = 0; i < 2; ++i)
+        asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(
+                         (uint32_t)__cvta_generic_to_shared(bar + i))
+                     : "memory");
+  }
+}
+
 __device__ inline void attention(const Task &t, float *tile) {
-  if (t.a[12])
-    attention_tiled(t, tile);
+  if (t.a[12] == 3)
+    attention_tiled<true>(t, tile);
+  else if (t.a[12] == 2)
+    attention_tiled<false>(t, tile);
+  else if (t.a[12])
+    attention_wmma(t, tile);
   else
     attention_simt(t);
 }
@@ -377,6 +696,10 @@ template <auto work, class M2C, class C2M>
 __device__ inline void execute(void *smem, M2C &in, C2M &free) {
   int mask = in.pop();
   auto *t = static_cast<Task *>(get_slot_address(smem, extract(mask)));
+  auto *timeline = reinterpret_cast<uint64_t *>(t->p[9]);
+  bool trace = reinterpret_cast<uintptr_t>(timeline) > 1 && threadIdx.x == 0;
+  if (trace)
+    timeline[3 * blockIdx.x] = cuda::ptx::get_sreg_globaltimer();
   if (threadIdx.x == 0 && t->before) {
     if (t->a[15] == 1)
       await_counter(t->before);
@@ -386,10 +709,16 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free) {
     }
   }
   group_sync();
-  work(*t, reinterpret_cast<float *>(t + 1));
+  if (trace)
+    timeline[3 * blockIdx.x + 1] = cuda::ptx::get_sreg_globaltimer();
+  auto *scratch =
+      t->p[9] ? static_cast<Task *>(get_slot_address(smem, rowDescriptorSlots)) + 1 : t + 1;
+  work(*t, reinterpret_cast<float *>(scratch));
   asm volatile("fence.proxy.async.global;" ::: "memory");
   group_sync();
   if (threadIdx.x == 0) {
+    if (trace)
+      timeline[3 * blockIdx.x + 2] = cuda::ptx::get_sreg_globaltimer();
     cuda::atomic_ref<int, cuda::thread_scope_device> pending(*t->after);
     pending.fetch_sub(1, cuda::memory_order_acq_rel);
   }

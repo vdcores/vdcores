@@ -220,7 +220,7 @@ torch::Tensor py_build_tma_desc(
     std::vector<int64_t> box_dim,          // length R
     std::vector<int64_t> elem_strides,     // length R
     int64_t swizzle_bytes,
-    int64_t interleave_bytes, int64_t global_address = 0
+    int64_t interleave_bytes, int64_t global_address = 0, bool convert_tf32 = false
 ) {
   TORCH_CHECK(base.defined(), "base must be defined");
   TORCH_CHECK(base.is_cuda(), "base must be a CUDA tensor");
@@ -257,7 +257,8 @@ torch::Tensor py_build_tma_desc(
       gstride[i] = (cuuint64_t)0; // last stride is not used by hardware, can be 0
   }
 
-  CUtensorMapDataType dtype = to_dtype(base.scalar_type());
+  TORCH_CHECK(!convert_tf32 || base.scalar_type() == torch::kFloat32, "TF32 conversion requires FP32 input");
+  CUtensorMapDataType dtype = convert_tf32 ? CU_TENSOR_MAP_DATA_TYPE_TFLOAT32 : to_dtype(base.scalar_type());
   CUtensorMapSwizzle swz = to_swizzle(swizzle_bytes);
   CUtensorMapInterleave interleave = to_interleave(interleave_bytes);
 
@@ -328,9 +329,12 @@ static int *host_control(torch::Tensor t) {
 
 static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tensor m,
                            torch::Tensor t, torch::Tensor bars, torch::Tensor events,
-                           torch::Tensor mailbox, int gate, int64_t stream) {
+                           torch::Tensor mailbox, int gate, torch::Tensor epoch, int active_slots, int64_t stream) {
   TORCH_CHECK(sms > 0 && mailbox.numel() == 4 + sms && gate >= 0 && gate < numInsts,
               "invalid resident grid or gate");
+  TORCH_CHECK(epoch.is_cuda() && epoch.numel() == 1 && epoch.scalar_type() == torch::kInt32,
+              "expected one device epoch word");
+  TORCH_CHECK(active_slots > 0 && active_slots <= numSlots, "invalid descriptor slot count");
   int *mapped;
   cuda_check(cudaHostGetDevicePointer(&mapped, host_control(mailbox), 0));
   TORCH_CHECK(events.device().is_cpu() && events.is_pinned() && events.is_contiguous() &&
@@ -341,7 +345,7 @@ static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tens
   cuda_check(launch_resident(sms, shared, check_tensor_ptr<CInst>(c, "compute"),
                              check_tensor_ptr<MInst>(m, "memory"), check_tensor_ptr<CUtensorMap>(t, "tma"),
                              check_tensor_ptr<int>(bars, "bars"), mapped_events,
-                             mapped, gate, stream));
+                             mapped, gate, epoch.data_ptr<int>(), active_slots, stream));
 }
 
 static void signal_resident(torch::Tensor mailbox, int epoch, int entry, int seed, int records) {
@@ -445,6 +449,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   auto config = m.def_submodule("config", "DAE2 Configuration Constants");
   config.attr("slot_size") = slotSizeKb * 1024;
   config.attr("num_slots") = numSlots;
+  config.attr("row_descriptor_slots") = rowDescriptorSlots;
+  config.attr("row_scratch_slots") = rowScratchSlots;
   config.attr("max_insts") = numInsts;
   config.attr("num_profile_events") = numProfileEvents;
   config.attr("max_tmas") = numTmas;
@@ -477,7 +483,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("build_tma_desc", &py_build_tma_desc,
             py::arg("base"), py::arg("shape"), py::arg("strides_bytes"), py::arg("box_dim"),
             py::arg("elem_strides"), py::arg("swizzle_bytes"), py::arg("interleave_bytes"),
-            py::arg("global_address") = 0,
+            py::arg("global_address") = 0, py::arg("convert_tf32") = false,
             "Build CUtensorMap descriptor for given tensor and layout");
   m.def("reset_cache_policy", &py_reset_cache_policy,
             py::arg("stream"),

@@ -46,6 +46,8 @@ class TileMask:
 
 
 class RowTasks:
+    packed_qkv = True
+
     def __init__(self):
         self.tasks = []
 
@@ -62,21 +64,41 @@ class RowTasks:
         if x.dtype != dtype or x.numel() != size or not x.is_contiguous():
             raise ValueError(f"expected {size} contiguous {dtype} values")
 
-    def linear(self, x, weight, bias, out, activation=None):
+    def linear(self, x, weight, bias, out, activation=None, residual=None):
         b, r, k = x.shape
         n = weight.shape[0]
         self._matrix(x, (b, r, k))
-        self._matrix(out, (b, r, n))
+        packed = out.ndim == 4
+        if packed:
+            if (
+                out.dtype != torch.float32
+                or n % 96
+                or out.shape != (b, n // 32, (r + 63) // 64, 2048)
+                or out.stride(3) != 1
+                or out.stride(2) != 2048
+            ):
+                raise ValueError("expected packed Q/K/V blocks for 32-channel heads")
+        else:
+            self._matrix(out, (b, r, n))
         if weight.shape != (n, k):
             raise ValueError("linear weight must have shape (output, input)")
         self._packed(weight, k * n)
         if bias is not None:
             self._packed(bias, n)
         act = {None: 0, "relu": 1, "gelu": 2}[activation]
+        extra, base_strides = (), ()
+        if residual is not None:
+            base, mask, selected, other = residual
+            self._matrix(base, (b, r, n))
+            self._packed(mask, b * r, torch.bool)
+            self._packed(selected, n)
+            self._packed(other, n)
+            extra = (None, None, base, mask, torch.stack((other, selected)))
+            base_strides = base.stride()[:2]
         self._add(
             "OP_TILED_LINEAR_TF32",
-            (x, weight, bias, out),
-            (b, r, k, n, *x.stride()[:2], *out.stride()[:2], act),
+            (x, weight, bias, out, *extra),
+            (b, r, k, n, *x.stride()[:2], *out.stride()[:2], act, int(packed), *base_strides),
         )
 
     def norm(self, x, out, layer, mask, predicted, known):
@@ -88,10 +110,13 @@ class RowTasks:
             raise ValueError("expected a scale and shift for each normalization branch")
         for param in (layer.weight, layer.bias, *predicted, *known):
             self._packed(param, d)
+        vectors = (x, out, layer.weight, layer.bias, *predicted, *known)
+        aligned384 = d == 384 and all(v.data_ptr() % 16 == 0 for v in vectors)
+        aligned384 &= all(stride % 4 == 0 for v in (x, out) for stride in v.stride()[:2])
         self._add(
             "OP_ROW_LAYERNORM_AFFINE_F32",
             (x, out, layer.weight, layer.bias, mask, *predicted, *known),
-            (b, r, d, *x.stride()[:2], *out.stride()[:2], _bits(layer.eps)),
+            (b, r, d, *x.stride()[:2], *out.stride()[:2], _bits(layer.eps), int(aligned384)),
         )
 
     def combine(self, base, value, out, mask=None, selected=1.0, other=0.0, *, value_clip=None):
@@ -132,11 +157,31 @@ class RowTasks:
         )
 
     def attention(self, q, k, v, out, mask, scale=None, tf32=False):
-        b, r, d = q.shape
-        if d % 32 or mask.shape != (b, r, k.shape[1]):
+        b, r, d = out.shape
+        keys = mask.shape[-1]
+        if d % 32 or mask.shape != (b, r, keys):
             raise ValueError("expected 32-channel heads and a matching indexed mask")
-        for x, shape in ((q, q.shape), (k, (b, k.shape[1], d)), (v, k.shape), (out, q.shape)):
-            self._matrix(x, shape)
+        self._matrix(out, (b, r, d))
+        packed = q.ndim == 4
+        if packed:
+            for x, rows in ((q, r), (k, keys), (v, keys)):
+                if (
+                    x.dtype != torch.float32
+                    or x.shape != (b, d // 32, (rows + 63) // 64, 2048)
+                    or x.stride()[2:] != (2048, 1)
+                ):
+                    raise ValueError("invalid packed attention tile layout")
+            if not tf32:
+                raise ValueError("packed attention uses TF32 operands")
+            mode = 3
+        else:
+            for x, shape in ((q, out.shape), (k, (b, keys, d)), (v, (b, keys, d))):
+                self._matrix(x, shape)
+            aligned = all(
+                x.data_ptr() % 16 == 0 and all(s % 4 == 0 for s in x.stride()[:2])
+                for x in (q, k, v, out)
+            )
+            mode = int(tf32) * (2 if aligned else 1)
         self._add(
             "OP_MASKED_ATTENTION_D32_F32",
             (q, k, v, out, mask.words, mask.nonempty),
@@ -149,8 +194,8 @@ class RowTasks:
                 *v.stride()[:2],
                 *out.stride()[:2],
                 _bits(1 / math.sqrt(32) if scale is None else scale),
-                int(tf32),
-                k.shape[1],
+                mode,
+                keys,
                 mask.nonempty.shape[-1],
             ),
         )
@@ -196,16 +241,20 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
     descs, by_layout, operands = [], {}, []
 
     def descriptor(x, dims, strides, box):
-        key = (x.data_ptr(), tuple(dims), tuple(strides))
+        key = (x.data_ptr(), tuple(dims), tuple(strides), tuple(box))
         if key not in by_layout:
             by_layout[key] = len(descs)
-            descs.append(runtime.build_tma_desc(x, dims, strides, box, [1] * len(dims), 128, 0, pointer(x)))
+            descs.append(
+                runtime.build_tma_desc(
+                    x, dims, strides, box, [1] * len(dims), 128, 0, pointer(x), True
+                )
+            )
         return by_layout[key]
 
     for i, t in enumerate(tasks):
         if t.op != "OP_TILED_LINEAR_TF32":
             continue
-        x, w, _, _ = t.tensors
+        x, w = t.tensors[:2]
         b, rows, k = x.shape
         if rows < 32 or w.shape[0] < 64 or k % 4 or x.data_ptr() % 16 or w.data_ptr() % 16:
             continue
@@ -215,15 +264,23 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
         if rs < k or rs % 4 or bs < (rows - 1) * rs + k or bs % 4:
             continue
         a = descriptor(x, [k, rows, b], [4 * rs, 4 * bs], [32, 64, 1])
-        weight = descriptor(w, [k, w.shape[0]], [4 * k], [32, 64])
+        tiles = b * ((rows + 63) // 64) * ((w.shape[0] + 63) // 64)
+        width = 32 if tiles < 80 and k >= 384 else 64
+        records["a"][i, 12] = width
+        weight = descriptor(w, [k, w.shape[0]], [4 * k], [32, width])
         operands.append((i, a, weight))
     if not descs:
-        return torch.empty((1, 128), dtype=torch.uint8, device=device), 2
+        slots = (
+            8
+            if any(t.op == "OP_MASKED_ATTENTION_D32_F32" and t.args[12] >= 2 for t in tasks)
+            else 2
+        )
+        return torch.empty((1, 128), dtype=torch.uint8, device=device), slots
     packed = torch.stack(descs)
     table = packed.to(device) if upload is None else upload(packed)
     for i, a, weight in operands:
         records["p"][i, 4:6] = [pointer(table) + 128 * j for j in (a, weight)]
-    return table, 5
+    return table, 9
 
 
 def _pack_records(tasks, tensors, pending, pointer, upload):
@@ -244,9 +301,7 @@ def _pack_records(tasks, tensors, pending, pointer, upload):
             cursor += len(deps)
         records["a"][i, 15] = len(deps)
     for i, t in enumerate(tasks):
-        records["p"][i, : len(t.tensors)] = [
-            pointer(x) if x is not None else 0 for x in t.tensors
-        ]
+        records["p"][i, : len(t.tensors)] = [pointer(x) if x is not None else 0 for x in t.tensors]
         records["a"][i, : len(t.args)] = t.args
     return records, joins
 
@@ -273,7 +328,10 @@ class RowProgram:
             sms = min(132, torch.cuda.get_device_properties(self.device).multi_processor_count)
             self.pending = torch.empty(len(tasks), dtype=torch.int32, device=self.device)
             records, self.joins = _pack_records(
-                tasks, self.tensors.values(), self.pending, torch.Tensor.data_ptr,
+                tasks,
+                self.tensors.values(),
+                self.pending,
+                torch.Tensor.data_ptr,
                 lambda cpu: cpu.to(self.device),
             )
             self.tma, slots = _linear_maps(tasks, self.device, records)

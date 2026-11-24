@@ -124,6 +124,14 @@ def token_bank(dec, obs, name, embeddings, offset, skip=None):
     )
 
 
+def residual_projection(tasks, src, proj, base, out, intermediate, mask, selected, other):
+    if isinstance(tasks, RowTasks):
+        tasks.linear(src, proj.weight, proj.bias, out, residual=(base, mask, selected, other))
+    else:
+        tasks.linear(src, proj.weight, proj.bias, intermediate)
+        tasks.combine(base, intermediate, out, mask, selected, other)
+
+
 class Block:
     def __init__(self, module, condition, qkv):
         att = module.attention
@@ -146,12 +154,21 @@ class Block:
         predicted, known = self.predicted[step], self.known
         m = self.block
         tasks.norm(x, y, m.pre_norm_src, mask, (predicted[1], predicted[0]), (known[1], known[0]))
-        qs = self.qkv[:, query_rows]
+        packed = self.qkv.ndim == 4
+
+        def tiles(rows):
+            return self.qkv[:, :, rows.start // 64 : (rows.stop + 63) // 64]
+
+        qs = tiles(query_rows) if packed else self.qkv[:, query_rows]
         tasks.linear(y, self.weight, self.bias, qs)
         if kv_only:
             return
-        q = qs[:, :, :d]
-        _, k, v = self.qkv[:, key_rows].split(d, dim=2)
+        if packed:
+            q = qs[:, : d // 32]
+            _, k, v = tiles(key_rows).chunk(3, dim=1)
+        else:
+            q = qs[:, :, :d]
+            _, k, v = self.qkv[:, key_rows].split(d, dim=2)
         tasks.attention(
             q,
             k,
@@ -161,12 +178,10 @@ class Block:
             m.attention.scale,
             tf32=torch.get_float32_matmul_precision() != "highest",
         )
-        tasks.linear(att, m.attention.proj.weight, m.attention.proj.bias, y)
-        tasks.combine(x, y, resid, mask, predicted[2], known[2])
+        residual_projection(tasks, att, m.attention.proj, x, resid, y, mask, predicted[2], known[2])
         tasks.norm(resid, y, m.norm2, mask, (predicted[4], predicted[3]), (known[4], known[3]))
         tasks.linear(y, m.mlp.fc1.weight, m.mlp.fc1.bias, hidden, "gelu")
-        tasks.linear(hidden, m.mlp.fc2.weight, m.mlp.fc2.bias, y)
-        tasks.combine(resid, y, resid, mask, predicted[5], known[5])
+        residual_projection(tasks, hidden, m.mlp.fc2, resid, resid, y, mask, predicted[5], known[5])
         return resid
 
 
@@ -212,24 +227,43 @@ def lower_flow(
         (cls_time, *(s.time for s in rows), torch.full_like(context_ids, PLACEHOLDER_TIME_ID)), 1
     )
     use_cache = cache_context and dec.isolate_context and c > 0
+    packed = (
+        getattr(task_factory, "packed_qkv", False)
+        and torch.get_float32_matmul_precision() != "highest"
+    )
+    gap = (-live) % 64 if packed and use_cache else 0
+    context_start = live + gap
     dynamic = live if use_cache else total
     dynamic_pred = pred[:, :dynamic].contiguous()
     context_pred = pred[:, live:].contiguous()
     live_masks, context_masks = [], []
     for ids, wildcard in ((key, PLACEHOLDER_KEYPOINT_ID), (time, PLACEHOLDER_TIME_ID)):
         allowed = mask_pair(ids, valid, live, dec.isolate_context, wildcard)
-        live_masks.append(mask_factory(allowed[:, :dynamic]))
+        live_allowed = allowed[:, :dynamic]
+        if gap:
+            padding = live_allowed.new_zeros(b, dynamic, gap)
+            live_allowed = torch.cat(
+                (live_allowed[:, :, :live], padding, live_allowed[:, :, live:]), 2
+            )
+        live_masks.append(mask_factory(live_allowed))
         if use_cache:
             context_masks.append(mask_factory(allowed[:, live:, live:]))
 
     def empty(r, width):
         return features.new_empty(b, r, width)
 
+    def qkv():
+        if packed:
+            # Tail keys have zero V and a false mask bit. The context prefix starts
+            # at a tile boundary and the logical decoder keeps its original rows.
+            return features.new_zeros(b, 3 * (d // 32), (total + gap + 63) // 64, 2048)
+        return empty(total, 3 * d)
+
     blocks = []
-    shared_qkv = None if use_cache else empty(total, 3 * d)
+    shared_qkv = None if use_cache else qkv()
     for pair in zip(dec.layers_keypoint, dec.layers_time, strict=True):
         for m in pair:
-            blocks.append(Block(m, condition, empty(total, 3 * d) if use_cache else shared_qkv))
+            blocks.append(Block(m, condition, qkv() if use_cache else shared_qkv))
     length = max(dynamic, c)
     scratch = (
         empty(length, d),
@@ -248,8 +282,8 @@ def lower_flow(
                 context_pred,
                 context_masks[i % 2],
                 0,
-                slice(live, total),
-                slice(live, total),
+                slice(context_start, total + gap),
+                slice(context_start, total + gap),
                 kv_only=i == len(blocks) - 1,
             )
     prefix = len(tasks.tasks)
@@ -275,7 +309,7 @@ def lower_flow(
                 live_masks[i % 2],
                 step,
                 slice(0, dynamic),
-                slice(0, total),
+                slice(0, total + gap),
             )
         for name, bank in banks.items():
             mlp(
@@ -295,7 +329,11 @@ def lower_flow(
             )
     if initialized is not None:
         # Parts of these storages are both initialized by the caller and written by the VM.
-        initialized.extend([initial, *(bank.full_state for bank in rows), *(bank.inputs for bank in rows)])
+        if packed:
+            initialized.extend(block.qkv for block in blocks)
+        initialized.extend(
+            [initial, *(bank.full_state for bank in rows), *(bank.inputs for bank in rows)]
+        )
     out = dict(obs)
     for name, bank in banks.items():
         out[name] = dict(obs[name], token_data=bank.full_state)

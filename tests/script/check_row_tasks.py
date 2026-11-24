@@ -79,6 +79,25 @@ def main():
     torch.testing.assert_close(att, ref.transpose(1, 2).flatten(2), atol=0.002, rtol=0.002)
     assert torch.count_nonzero(att[0, 0]).item() == 0
 
+    # The producer stores Q/K and transposed V in the panel layout read by WGMMA.
+    for batches, rows, heads in ((2, 35, 2), (1, 141, 12)):
+        width = 32 * heads
+        source = rand(batches, rows, width) * 0.13
+        projection = rand(3 * width, width) * 0.08
+        panels = source.new_zeros(batches, 3 * heads, (rows + 63) // 64, 2048)
+        result = torch.empty_like(source)
+        selected = rand(batches, rows, rows) > 0
+        selected[:, 0] = False
+        packed = RowTasks()
+        packed.linear(source, projection, None, panels)
+        packed.attention(*panels.chunk(3, dim=1), result, TileMask(selected), tf32=True)
+        RowProgram(packed.tasks).launch()
+        qkv = (source @ projection.T).view(batches, rows, 3, heads, 32).permute(2, 0, 3, 1, 4)
+        expected = F.scaled_dot_product_attention(*qkv.unbind(), attn_mask=selected[:, None])
+        torch.testing.assert_close(
+            result, expected.transpose(1, 2).flatten(2), rtol=0.003, atol=0.002
+        )
+
     velocity = 4 * rand(b, n, d)
     velocity[~mask] = torch.nan
     clipped = RowTasks()
