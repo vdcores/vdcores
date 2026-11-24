@@ -131,6 +131,7 @@ static void set_persistent_cache() {
 }
 
 // function 2: launch_dae
+template<bool Cooperative>
 int py_launch_dae(
     int64_t num_sms,
     size_t smem_size,
@@ -141,7 +142,7 @@ int py_launch_dae(
     torch::Tensor profile_u64,           // uint64
     int64_t stream
 ) {
-  set_persistent_cache();
+  if constexpr (!Cooperative) set_persistent_cache();
 
   // fixed for H100 for now
   TORCH_CHECK(num_sms >= 0 && num_sms <= 132, "num_sms out of range");
@@ -156,7 +157,7 @@ int py_launch_dae(
   cudaError_t st = launch_dae(
       static_cast<int>(num_sms), smem_size,
       cinst, minst, tma,
-      bars, prof, stream
+      bars, prof, stream, Cooperative
   );
 
   TORCH_CHECK(st == cudaSuccess, "launch_dae failed: ", cudaGetErrorString(st));
@@ -390,8 +391,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   m.def("set_smem_size", &py_set_smem_size,
             "Set dynamic shared memory size for DAE2 kernel");
-  m.def("launch_dae", &py_launch_dae,
+  m.def("launch_dae", &py_launch_dae<false>,
             "Launch DAE2 kernel with given parameters");
+  m.def("launch_dae_cooperative", &py_launch_dae<true>,
+        "Launch a co-resident DAE2 grid asynchronously on the given stream");
   m.def("build_tma_desc", &py_build_tma_desc,
             "Build CUtensorMap descriptor for given tensor and layout");
   m.def("reset_cache_policy", &py_reset_cache_policy,

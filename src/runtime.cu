@@ -23,8 +23,14 @@ cudaError_t launch_dae(
   CUtensorMap* tma_descs,
   int * bars,
   uint64_t * profile,
-  int64_t stream
+  int64_t stream,
+  bool cooperative
 ) {
+  if (cooperative) {
+    void *args[] = {&compute_instructions, &memory_instructions, &tma_descs, &bars, &profile};
+    return cudaLaunchCooperativeKernel(reinterpret_cast<void*>(dae2), numSMs, numThreads,
+                                       args, smem_size, reinterpret_cast<cudaStream_t>(stream));
+  }
   // wait for all pre-launch meta-data copying
   cudaDeviceSynchronize();
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);

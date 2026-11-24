@@ -7,6 +7,7 @@
 #include "task/gemv.cuh"
 #include "task/rms_norm.cuh"
 #include "task/silu.cuh"
+#include "task/row_tasks.cuh"
 #include "task/wgmma.cuh"
 
 #include <type_traits>
@@ -35,6 +36,22 @@ template <typename... Args>
 static __device__ __forceinline__ void dae_ignore(Args const &...) {}
 
 #define DAE_UNUSED(...) dae_ignore(__VA_ARGS__)
+
+DAE_COMPUTE_OP_HANDLER(OP_TILED_LINEAR_TF32) {
+  row_tasks::execute<row_tasks::linear>(smem_base, m2c, c2m);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_ROW_LAYERNORM_AFFINE_F32) {
+  row_tasks::execute<row_tasks::norm>(smem_base, m2c, c2m);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_MASKED_AXPY_F32) {
+  row_tasks::execute<row_tasks::combine>(smem_base, m2c, c2m);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_CSR_ATTENTION_D32_F32) {
+  row_tasks::execute<row_tasks::attention>(smem_base, m2c, c2m);
+}
 
 DAE_COMPUTE_OP_HANDLER(OP_DUMMY) {
   DAE_UNUSED(sm_id, pc, count, finish, smem_base, scratch_space, st_insts, g_events);
