@@ -1,6 +1,7 @@
 """Compare released UMA and VDCores on the recorded sample, including preparation."""
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -16,6 +17,7 @@ from uma.inference import (
 )
 
 from .backend import VDCoresActor
+from .execution import FlowExecutor
 
 
 def inputs(path, batch, language):
@@ -43,6 +45,34 @@ def check_channels(actual, reference):
     # Inputs have XYZ in metres followed by unitless channels.
     torch.testing.assert_close(actual[..., :3], reference[..., :3], atol=0.001, rtol=0)
     torch.testing.assert_close(actual[..., 3:], reference[..., 3:], atol=0.01, rtol=0)
+
+
+@torch.no_grad()
+def check_refresh(actor, observation, prompts, seed):
+    changed_points = observation.tracked_points.clone()
+    changed_points[:, -1, -1, -1] = 0
+    changed = replace(observation, rgb=observation.rgb.flip([2]), tracked_points=changed_points)
+    references = [
+        predict(actor, obs, seed=seed + i, **prompts)
+        for i, obs in enumerate((observation, changed))
+    ]
+    assert not torch.equal(references[0]["actions"], references[1]["actions"])
+    for graph in (False, True):
+        runner = VDCoresActor(actor, executor=FlowExecutor(cuda_graph=graph))
+        plans = None
+        for i, obs in enumerate((observation, changed)):
+            actual = predict(runner, obs, seed=seed + i, **prompts)
+            check_channels(actual["actions"], references[i]["actions"])
+            torch.testing.assert_close(
+                actual["future_points"], references[i]["future_points"], atol=0.001, rtol=0
+            )
+            current = runner.image_plan, runner.executor.plan
+            if plans is not None:
+                assert current == plans
+            plans = current
+        print(
+            f"{'CUDA Graph' if graph else 'VDCores'} reused both bindings for changed image, point validity and seed."
+        )
 
 
 @torch.no_grad()
@@ -100,6 +130,11 @@ def main():
     p.add_argument(
         "--uncached", action="store_true", help="also time the VM with context recomputed"
     )
+    p.add_argument(
+        "--check-refresh",
+        action="store_true",
+        help="vary the image, validity and seed within one binding",
+    )
     args = p.parse_args()
     if args.batch < 1 or args.repeats < 0:
         p.error("batch must be positive and repeats must be nonnegative")
@@ -137,6 +172,8 @@ def main():
                 out["future_points"], reference["future_points"], atol=0.001, rtol=0
             )
             check_channels(out["actions"], reference["actions"])
+    if args.check_refresh:
+        check_refresh(actor, obs, kwargs, args.seed)
     if args.check_latent:
         check_latent(actor, obs, kwargs, args.seed)
 

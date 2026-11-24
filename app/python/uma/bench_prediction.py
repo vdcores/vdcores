@@ -13,30 +13,95 @@ import torch
 from uma.inference import load_model, predict
 
 from .backend import VDCoresActor
-from .execution import FlowExecutor
+from .execution import FlowExecutor, operands
+from .flow import flow_times
 from .verify import check_channels, inputs
+
+
+class ReleasedGraph:
+    """Benchmark the released decoder and Euler recurrence at one input signature."""
+
+    def __init__(self):
+        self.graph = None
+        self.profile = False
+        self.stats = {}
+
+    def run(self, decoder, ctx, obs, start, count, cache, clip):
+        bind_ms = 0.0
+        if self.graph is None:
+            begin = perf_counter()
+            self.ctx = tuple(x.clone() for x in ctx)
+            self.obs = torch.utils._pytree.tree_map(torch.clone, obs)
+            self.inputs = operands(self.ctx, self.obs)
+            times, dt = flow_times(start, count, ctx[0].device)
+
+            def solve():
+                state = dict(self.obs)
+                t = torch.full((ctx[0].shape[0],), start, device=ctx[0].device, dtype=torch.float32)
+                for _ in range(len(times)):
+                    field = decoder(self.ctx, state, pred_t=t)
+                    for name in ("action", "flow"):
+                        item = state[name]
+                        data = item["token_data"]
+                        state[name] = dict(
+                            item,
+                            token_data=torch.where(
+                                item["pred_mask"][..., None],
+                                data + field[name]["token_data"] * dt,
+                                data,
+                            ),
+                        )
+                    t += dt
+                return state
+
+            solve()
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self.results = solve()
+            bind_ms = 1000 * (perf_counter() - begin)
+        for dst, src in zip(self.inputs, operands(ctx, obs), strict=True):
+            dst.copy_(src)
+        if self.profile:
+            first, last = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            first.record()
+        self.graph.replay()
+        self.stats = {"bind_ms": bind_ms}
+        if self.profile:
+            last.record()
+            last.synchronize()
+            self.stats["graph_solve_ms"] = first.elapsed_time(last)
+        return self.results
 
 
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sample")
-    parser.add_argument("backend", choices=("upstream", "vdcores", "cudagraph"))
+    parser.add_argument(
+        "backend", choices=("upstream", "vdcores", "cudagraph", "upstream-cudagraph")
+    )
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--reference", help="upstream output NPZ to check")
     parser.add_argument("--save", help="write the measured prediction to NPZ")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--language", help="use this instruction in place of the motion prompt")
+    parser.add_argument("--no-wrist", action="store_true")
     args = parser.parse_args()
-    if args.repeats < 1:
-        parser.error("repeats must be positive")
+    if args.repeats < 1 or args.batch < 1:
+        parser.error("repeats and batch must be positive")
     start = perf_counter()
     actor = load_model()
-    obs, prompts = inputs(args.sample, 1, None)
+    obs, prompts = inputs(args.sample, args.batch, args.language)
+    if args.no_wrist:
+        obs.wrist_rgb = None
     torch.cuda.synchronize()
     load_ms = (perf_counter() - start) * 1000
-    executor = (
-        None if args.backend == "upstream" else FlowExecutor(cuda_graph=args.backend == "cudagraph")
-    )
+    executor = None
+    if args.backend == "upstream-cudagraph":
+        executor = ReleasedGraph()
+    elif args.backend != "upstream":
+        executor = FlowExecutor(cuda_graph=args.backend == "cudagraph")
     runner = actor if executor is None else VDCoresActor(actor, executor=executor)
 
     def prediction():
@@ -85,14 +150,12 @@ def main():
         with ExitStack() as patches:
             if executor is None:
                 patches.enter_context(mark_first(actor, "convert_image_to_inputs", "encode"))
-            else:
-                patches.enter_context(mark_first(runner, "_sample", "encode"))
-            if executor is None:
                 nets = actor.ema_nets if actor.ema_model is not None else actor.nets
                 patches.enter_context(
                     mark_first(nets["feature_extractor"].decoder, "forward", "solve")
                 )
             else:
+                patches.enter_context(mark_first(runner, "_sample", "encode"))
                 executor.profile = True
                 patches.enter_context(mark_first(executor, "run", "solve"))
             patches.enter_context(mark_first(actor, "unnormalize", "output"))
