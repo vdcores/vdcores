@@ -5,7 +5,7 @@ from tensordict import TensorDict
 from uma.policy.base import PolicyActor
 from uma.policy.masked_policy import UMAActor, UMAContextEncoder
 
-from .flow import prepare_flow
+from .execution import FlowExecutor
 
 _ENCODED_SPEC = object()
 
@@ -18,9 +18,10 @@ class VDCoresActor:
     predict_executable_action_with_nets = UMAActor.predict_executable_action_with_nets
     get_output_and_task_latent = UMAActor.get_output_and_task_latent
 
-    def __init__(self, actor, *, cache_context=True):
+    def __init__(self, actor, *, cache_context=True, socket=None, executor=None):
         self.actor = actor
         self.cache_context = cache_context
+        self.executor = executor if executor is not None else FlowExecutor(socket)
 
     def __getattr__(self, name):
         return getattr(self.actor, name)
@@ -64,17 +65,10 @@ class VDCoresActor:
             downstream.wait_stream(encoder_stream)
             for t in encoded:
                 t.record_stream(downstream)
-            integrated, program = prepare_flow(
-                features.decoder,
-                encoded,
-                normalized,
-                start_pred_t,
-                self.timesteps_test,
-                cache_context=self.cache_context,
-                velocity_clip=None if latent is _ENCODED_SPEC else (-2.0, 2.0),
+            integrated = self.executor.run(
+                features.decoder, encoded, normalized, start_pred_t, self.timesteps_test,
+                self.cache_context, None if latent is _ENCODED_SPEC else (-2.0, 2.0),
             )
-            if program is not None:
-                program.launch()
             result = self.convert_outputs(context, self.unnormalize(integrated))
             action = result["action"]["token_data"]
             flow = result["flow"]["token_data"]

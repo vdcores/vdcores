@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-from dae.row_tasks import RowProgram, RowTasks, TileMask
+from dae.row_tasks import RowTasks, TileMask
 from torch import nn
 from uma.policy.masked_policy import (
     PLACEHOLDER_KEYPOINT_ID,
@@ -51,7 +51,12 @@ class TokenBank:
     rows: slice
 
 
-def token_bank(dec, obs, name, embeddings, offset):
+def flow_skip(item):
+    pred, valid = (item[k].flatten(1) for k in ("pred_mask", "valid_mask"))
+    return int((~(valid | pred).any(dim=0)).int().cumprod(0).sum().item())
+
+
+def token_bank(dec, obs, name, embeddings, offset, skip=None):
     item = obs[name]
     data = item["token_data"]
     b, t = data.shape[:2]
@@ -84,8 +89,8 @@ def token_bank(dec, obs, name, embeddings, offset):
     # Its finite self path only affects its own hidden state, which is discarded.
     # Remove a contiguous prefix so retained rows remain ordinary strided views.
     if name == "flow" and r:
-        dead = ~(valid | pred).any(dim=0)
-        skip = int(dead.int().cumprod(0).sum().item())
+        if skip is None:
+            skip = flow_skip(item)
         state, pred, valid = state[:, skip:], pred[:, skip:].contiguous(), valid[:, skip:]
         time, key = time[:, skip:], key[:, skip:]
         anchor, pos = anchor[:, skip:], pos[skip:]
@@ -177,13 +182,16 @@ def lower_flow(
     velocity_clip=None,
     task_factory=RowTasks,
     mask_factory=TileMask,
+    skip=None,
+    times_dt=None,
+    initialized=None,
 ):
     """Lower one solve. The reference benchmark supplies equivalent PyTorch tasks."""
     features, context_ids, context_valid = context
     if dec.training or not dec.is_flow_matching:
-        raise ValueError("prepare_flow expects an evaluation-mode flow-matching decoder")
+        raise ValueError("lower_flow expects an evaluation-mode flow-matching decoder")
     b, c, d = features.shape
-    times, dt = flow_times(start, count, features.device)
+    times, dt = flow_times(start, count, features.device) if times_dt is None else times_dt
     if not len(times):
         return obs, [], 0, 0
     embeddings = dec.pred_t_encoding.compute_embedding_with_position(times.clamp(1e-5, 1.0 - 1e-5))
@@ -192,7 +200,7 @@ def lower_flow(
     live = cls.shape[1]
     banks = {}
     for name in ("flow", "action"):
-        bank = token_bank(dec, obs, name, embeddings, live)
+        bank = token_bank(dec, obs, name, embeddings, live, skip)
         banks[name] = bank
         live = bank.rows.stop
     rows = list(banks.values())
@@ -285,23 +293,13 @@ def lower_flow(
                 dt,
                 value_clip=velocity_clip,
             )
+    if initialized is not None:
+        # Parts of these storages are both initialized by the caller and written by the VM.
+        initialized.extend([initial, *(bank.full_state for bank in rows), *(bank.inputs for bank in rows)])
     out = dict(obs)
     for name, bank in banks.items():
         out[name] = dict(obs[name], token_data=bank.full_state)
     return out, tasks.tasks, prefix, len(times)
-
-
-def prepare_flow(dec, context, obs, start, count, *, cache_context=True, velocity_clip=None):
-    out, tasks, prefix, steps = lower_flow(
-        dec,
-        context,
-        obs,
-        start,
-        count,
-        cache_context=cache_context,
-        velocity_clip=velocity_clip,
-    )
-    return out, RowProgram(tasks, prefix, steps) if steps else None
 
 
 def mlp(tasks, layers, x, inner, out):

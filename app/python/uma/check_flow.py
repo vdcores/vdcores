@@ -3,7 +3,7 @@
 import torch
 from uma.policy.masked_policy import UMADecoder
 
-from .flow import prepare_flow
+from .execution import FlowExecutor
 
 
 @torch.no_grad()
@@ -55,6 +55,7 @@ def main():
 
         attention.flex_attention_fn = capture
 
+    executor = FlowExecutor()
     for isolated in (True, False):
         dec.isolate_context = isolated
         snapshots.clear()
@@ -83,8 +84,7 @@ def main():
         assert not torch.equal(pairs[1][0][2], pairs[1][1][2]), "CLS keys depend on predictions"
         candidates = []
         for cache in (True, False):
-            got, program = prepare_flow(dec, context, obs, 0.375, 4, cache_context=cache)
-            program.launch()
+            got = executor.run(dec, context, obs, 0.375, 4, cache, None)
             for key in ("action", "flow"):
                 result = got[key]["token_data"]
                 known = ~obs[key]["pred_mask"]
