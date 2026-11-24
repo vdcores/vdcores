@@ -64,9 +64,10 @@ class ResidentGrid:
                 0,
                 (TmaLoad1D(self.arena, bytes=RECORD.itemsize, numSlots=1), RECORD.itemsize),
                 count_counter_reg=0,
-            ),
-            BarrierThenJumpTo(0, 0),
+            )
         )
+        gate = builder.copy_mptrs()[0]
+        builder.i(BarrierThenJumpTo(0, 0))
         builder.build_instructions()
 
         def image(insts):
@@ -106,7 +107,7 @@ class ResidentGrid:
             self.bars,
             self.events,
             self.mailbox,
-            2,
+            gate,
             self.device_epoch,
             runtime.config.row_descriptor_slots,
             self.stream.cuda_stream,
@@ -176,26 +177,27 @@ def serve(path, prefix, body, arena_bytes, sms=0):
                         if cmd == "describe":
                             send(conn, grid.info)
                         elif cmd == ["lease", grid.info["instance"]]:
+                            busy = True
                             send(conn, "acquired")
                             request = receive(conn)
                             if request != "cancel":
-                                busy = True
-                                try:
-                                    stats = grid.run(**request)
-                                finally:
-                                    busy = False
+                                stats = grid.run(**request)
                                 send(conn, stats)
                                 if receive(conn) != "release":
-                                    raise ValueError("expected output release")
+                                    # The client may still be reading this workspace.
+                                    break
+                            busy = False
+                            if request != "cancel":
                                 send(conn, "released")
                         else:
                             raise ValueError("unknown resident command")
                     except (BrokenPipeError, EOFError, ConnectionResetError):
-                        # A disconnected GPU writer may still have work queued against
-                        # this allocation. Retire the owner before reusing its storage.
-                        break
+                        # Only a leased client can have queued work against the slab.
+                        if busy:
+                            break
                     except ValueError as exc:
                         send(conn, {"error": str(exc)})
+                        busy = False
         except KeyboardInterrupt:
             pass
         finally:

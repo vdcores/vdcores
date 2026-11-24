@@ -4,10 +4,11 @@ import os
 import subprocess
 import sys
 import tempfile
+from multiprocessing.connection import Client
 from pathlib import Path
 
 import torch
-from dae.resident import ResidentClient, RowBinding, serve
+from dae.resident import ResidentClient, RowBinding, receive, send, serve
 from dae.row_tasks import RowTasks
 
 
@@ -16,6 +17,9 @@ def owner(path):
 
 
 def check(path):
+    # A disconnected readiness probe has never acquired the IPC workspace.
+    with Client(path, family="AF_UNIX"):
+        pass
     client = ResidentClient(path)
     assert client.info["pid"] != os.getpid()
     for epoch in range(1, 12):
@@ -39,6 +43,7 @@ def check(path):
         "One external grid completed eleven restarts, including changed shapes and prefix bypass.",
         flush=True,
     )
+    return client.info["instance"]
 
 
 if __name__ == "__main__":
@@ -54,9 +59,24 @@ if __name__ == "__main__":
                 ready = proc.stdout.readline()
                 assert ready.startswith("READY"), ready
                 print(ready, end="", flush=True)
-                check(path)
+                instance = check(path)
+                # The owner defers shutdown while a client holds its workspace.
+                with Client(path, family="AF_UNIX") as conn:
+                    send(conn, ["lease", instance])
+                    assert receive(conn) == "acquired"
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        raise AssertionError("owner exited before the lease was returned")
+                    send(conn, "cancel")
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                raise
             finally:
-                proc.terminate()
                 tail, _ = proc.communicate(timeout=15)
                 print(tail, end="")
             assert proc.returncode == 0 and "launches=1 executions=11" in tail
