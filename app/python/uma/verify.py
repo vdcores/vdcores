@@ -29,7 +29,7 @@ def inputs(path, batch, language):
         ),
     )
     if language:
-        return observation, dict(language=language)
+        return observation, {"language": language}
     return observation, {k: batched(a[k]) for k in ("motion_prompt", "prompt_rgb", "prompt_depth")}
 
 
@@ -39,14 +39,21 @@ def main():
     p.add_argument("--checkpoint", default="uma_pretrain")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--language")
+    p.add_argument(
+        "--no-wrist", action="store_true", help="use the learned missing-wrist embedding"
+    )
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument(
         "--uncached", action="store_true", help="also time the VM with context recomputed"
     )
     args = p.parse_args()
+    if args.batch < 1 or args.repeats < 0:
+        p.error("batch must be positive and repeats must be nonnegative")
     actor = load_model(args.checkpoint)
     obs, kwargs = inputs(args.sample, args.batch, args.language)
+    if args.no_wrist:
+        obs.wrist_rgb = None
     kwargs["seed"] = args.seed
     runners = [("upstream", actor), ("vdcores", VDCoresActor(actor))]
     if args.uncached:

@@ -22,16 +22,18 @@ def main():
         return rand(*shape) > 0
 
     def item(*shape):
-        return dict(
-            token_data=rand(*shape), pred_mask=flags(*shape[:-1]), valid_mask=flags(*shape[:-1])
-        )
+        return {
+            "token_data": rand(*shape),
+            "pred_mask": flags(*shape[:-1]),
+            "valid_mask": flags(*shape[:-1]),
+        }
 
-    obs = dict(
-        action=item(batch, horizon, 10),
-        flow=item(batch, horizon, points, 4),
-        action_mean=rand(batch, 9),
-        flow_mean=rand(batch, points, 3),
-    )
+    obs = {
+        "action": item(batch, horizon, 10),
+        "flow": item(batch, horizon, points, 4),
+        "action_mean": rand(batch, 9),
+        "flow_mean": rand(batch, points, 3),
+    }
     for mask in ("valid_mask", "pred_mask"):
         obs["flow"][mask][:, 0] = False
     obs["flow"]["valid_mask"][:, 2, 0] = False

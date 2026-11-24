@@ -1,8 +1,8 @@
 """Hopper regression for tail tiles, row strides, packed attention masks, and loop-carried reuse."""
 
 import torch
+from dae.row_tasks import RowProgram, RowTasks, TileMask
 from torch.nn import functional as F
-from dae.row_tasks import TileMask, RowTasks, RowProgram
 
 
 @torch.no_grad()
@@ -59,6 +59,25 @@ def main():
             )
             ref += torch.where(sel, 0.2, -0.1) * a.transpose(1, 2).reshape_as(ref)
         torch.testing.assert_close(x, ref, atol=0.002, rtol=0.002)
+    # Tiled TF32 path with an empty interior key tile, an empty query row,
+    # batch-specific edges and a partial final tile.
+    keys = rand(b, 137, d)
+    values = rand(b, 137, d) * 0.2
+    allowed = rand(b, n, 137) > 0
+    allowed[:, :, 64:128] = False
+    allowed[0, 0] = False
+    tiled = RowTasks()
+    tiled.attention(x, keys, values, att, TileMask(allowed), tf32=True)
+    RowProgram(tiled.tasks).launch()
+
+    def by_head(data):
+        return data.unflatten(-1, (-1, 32)).transpose(1, 2)
+
+    ref = F.scaled_dot_product_attention(
+        by_head(x), by_head(keys), by_head(values), attn_mask=allowed[:, None]
+    )
+    torch.testing.assert_close(att, ref.transpose(1, 2).flatten(2), atol=0.002, rtol=0.002)
+    assert torch.count_nonzero(att[0, 0]).item() == 0
     print("Row VM matches PyTorch over two launches, three steps and two batch elements.")
 
 

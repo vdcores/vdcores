@@ -1,15 +1,19 @@
 # UMA inference on Hopper
 
-Install [upstream UMA](https://github.com/realquantumcookie/UMA/tree/b847c1887226cdc4232eb831cb26db83d6895a8d) and its inference dependencies in the VDCores environment. The released checkpoint and SigLIP2 encoder are downloaded on first use. From the VDCores root:
+Use the VDCores CUDA environment and install the tested upstream revision alongside this repository. The released checkpoint and SigLIP2 encoder download on first use. Run from the VDCores root.
 
 ```sh
+git clone https://github.com/realquantumcookie/UMA ../UMA
+git -C ../UMA checkout b847c1887226cdc4232eb831cb26db83d6895a8d
+python -m pip install -e ../UMA
 make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt
 python tests/script/check_row_tasks.py
 python -m app.python.uma.check_flow
-python -m app.python.uma.verify /path/to/UMA/examples/sample_insertion.npz --uncached
+python -m app.python.uma.verify ../UMA/examples/sample_insertion.npz --uncached
+python -m app.python.uma.bench_flow ../UMA/examples/sample_insertion.npz --count-launches
 ```
 
-Use the upstream observation, pose conventions, conditioning, seed and output API:
+Pass the wrapped actor to the upstream prediction API.
 
 ```python
 from uma.inference import load_model, predict
@@ -24,4 +28,4 @@ The adapter targets the released FP32 flow-matching policy in evaluation mode. O
 
 The counted dependencies and the loop are device-side. Workspace, packed attention masks and per-observation K/V are private to the prediction. Calling `VDCoresActor(actor, cache_context=False)` recomputes context at every step for comparison. Turning off the decoder's own isolation changes model semantics and automatically disables the cache. Only a leading flow prefix that is both invalid and unpredicted in every batch element is elided, since no other row can read it and its update is the identity. Invalid predicted rows retain their self edge and Euler updates.
 
-`verify` reports first-call and warm end-to-end latency separately, including preprocessing, plan construction and output conversion. It checks every output coordinate against upstream, with absolute tolerances of 1 mm in positions and 0.01 in the unitless action channels. See [the inference audit](../../../agents/knowledge/uma/inference.md) for the dependency proof.
+`verify` reports first-call and warm end-to-end latency separately, including preprocessing, plan construction and output conversion. It checks every output coordinate against upstream, with absolute tolerances of 1 mm in positions and 0.01 in the unitless action channels. `bench_flow` restores identical normalized inputs and compares whole-loop execution, stepwise launches, equivalent cached PyTorch and CUDA graph replay. [Dependency audit and measurements](../../../agents/knowledge/uma/inference.md)

@@ -4,10 +4,13 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+from dae.row_tasks import RowProgram, RowTasks, TileMask
 from torch import nn
-from uma.policy.masked_policy import PLACEHOLDER_KEYPOINT_ID, PLACEHOLDER_TIME_ID, PRED_T_KNOWN
-
-from dae.row_tasks import TileMask, RowTasks, RowProgram
+from uma.policy.masked_policy import (
+    PLACEHOLDER_KEYPOINT_ID,
+    PLACEHOLDER_TIME_ID,
+    PRED_T_KNOWN,
+)
 
 
 def flow_times(start, count, device):
@@ -133,7 +136,7 @@ class Block:
         self.known = module.adaLN_modulation_unmasked.reshape(6, -1)
 
     def emit(self, tasks, x, scratch, mask, index, step, query_rows, key_rows, kv_only=False):
-        b, r, d = x.shape
+        _, r, d = x.shape
         y, att, resid, hidden = [a[:, :r] for a in scratch]
         predicted, known = self.predicted[step], self.known
         m = self.block
@@ -290,6 +293,6 @@ def prepare_flow(dec, context, obs, start, count, *, cache_context=True):
 def mlp(tasks, layers, x, inner, out):
     first, act, second = layers
     if not isinstance(act, nn.ReLU):
-        raise ValueError("expected a ReLU token encoder/decoder")
+        raise TypeError("expected a ReLU token encoder/decoder")
     tasks.linear(x, first.weight, first.bias, inner, "relu")
     tasks.linear(inner, second.weight, second.bias, out)

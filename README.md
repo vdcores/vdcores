@@ -49,6 +49,10 @@ Notes:
 - The build is currently configured for `sm_90a` in [`Makefile`](Makefile) and [`setup.py`](setup.py), so only Hopper-class GPUs are currently supported.
 - The Python extension is packaged as `dae` and links [`src/torch_runtime.cu`](src/torch_runtime.cu) with [`src/runtime.cu`](src/runtime.cu) via `runtime.o`.
 
+## UMA flow-matching inference
+
+The [UMA port](app/python/uma/README.md) runs the released robot policy's ten masked-DiT flow steps in one dependency-driven Hopper kernel. It accepts the original motion-prompt and language inputs. The [inference study](agents/knowledge/uma/inference.md) covers the attention masks, per-layer context cache and comparisons with the released predictor and a cached PyTorch CUDA graph.
+
 ## Getting Started
 
 The codebase is organized around three layers:

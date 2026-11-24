@@ -6,9 +6,9 @@ Each count is single-use during a launch. The counted acquire/release edges cove
 global output stores as well as consumers reusing the same scratch matrices.
 """
 
-from dataclasses import dataclass
 import math
 import struct
+from dataclasses import dataclass
 
 import numpy as np
 import torch

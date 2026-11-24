@@ -27,6 +27,10 @@ If you only change Python-side code, you can skip the rebuild and run the applic
 python app/python/llama3/sched.py -b
 ```
 
+## UMA correctness and timing
+
+Build with `make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt`. Run `python tests/script/check_row_tasks.py` to exercise the cooperative VM and `python -m app.python.uma.check_flow` to check both isolation modes against upstream. Run the public prediction comparison and the prepared-solve benchmark sequentially on Hopper. [Commands, checkpoints and tolerances](../../app/python/uma/README.md)
+
 ## Llama Correctness Check
 
 Use this when changing the Python scheduling flow for the Llama 3 demo and you want a correctness-oriented check instead of only launch or benchmark coverage.
