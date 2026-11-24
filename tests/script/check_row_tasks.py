@@ -1,4 +1,5 @@
 """Hopper regression for tail tiles, row strides, CSR masks, and loop-carried reuse."""
+
 import torch
 from torch.nn import functional as F
 from dae.row_tasks import IndexedMask, RowTasks, RowProgram
@@ -7,30 +8,32 @@ from dae.row_tasks import IndexedMask, RowTasks, RowProgram
 @torch.no_grad()
 def main():
     torch.manual_seed(351)
-    device = torch.device('cuda')
+    device = torch.device("cuda")
+
     def rand(*shape):
         return torch.randn(shape, device=device)
+
     b, n, d = 2, 35, 64
-    x = rand(b,n+7,d)[:,2:2+n]
+    x = rand(b, n + 7, d)[:, 2 : 2 + n]
     saved = x.clone()
     query = torch.empty_like(x)
-    weight = rand(d,d)*0.05
-    bias = rand(d)*0.02
+    weight = rand(d, d) * 0.05
+    bias = rand(d) * 0.02
     norm = torch.nn.LayerNorm(d, device=device)
-    mod = rand(4,d)*0.1
-    mask = rand(b,n) > 0.
-    edges = rand(b,n,n) > 0
-    edges[0,2] = False
+    mod = rand(4, d) * 0.1
+    mask = rand(b, n) > 0.0
+    edges = rand(b, n, n) > 0
+    edges[0, 2] = False
     index = IndexedMask(edges)
     att = torch.empty_like(x)
     y = torch.empty_like(x)
-    w_tail = rand(13,23)*0.03
-    tail = torch.empty(b,n,13,device=device)
+    w_tail = rand(13, 23) * 0.03
+    tail = torch.empty(b, n, 13, device=device)
     tasks = RowTasks()
-    tasks.linear(x[:,:,:23], w_tail, None, tail, 'relu')
+    tasks.linear(x[:, :, :23], w_tail, None, tail, "relu")
     for _ in range(3):
         tasks.norm(x, y, norm, mask, mod[:2], mod[2:])
-        tasks.linear(y, weight, bias, query, 'gelu')
+        tasks.linear(y, weight, bias, query, "gelu")
         tasks.attention(query, y, x, att, index)
         tasks.combine(x, att, x, mask, 0.2, -0.1)
     program = RowProgram(tasks.tasks, prefix=1, steps=3)
@@ -38,18 +41,26 @@ def main():
         x.copy_(saved)
         program.launch()
         ref = saved.clone()
-        torch.testing.assert_close(tail, F.linear(ref[:,:,:23], w_tail).relu(), atol=0.0005, rtol=.002)
+        torch.testing.assert_close(
+            tail, F.linear(ref[:, :, :23], w_tail).relu(), atol=0.0005, rtol=0.002
+        )
         for _ in range(3):
             sel = mask.unsqueeze(-1)
-            z = norm(ref)*(1+torch.where(sel, mod[0], mod[2]))+torch.where(sel, mod[1], mod[3])
+            z = norm(ref) * (1 + torch.where(sel, mod[0], mod[2])) + torch.where(
+                sel, mod[1], mod[3]
+            )
             q = F.gelu(F.linear(z, weight, bias))
+
             def heads(a):
-                return a.reshape(b,n,-1,32).transpose(1,2)
-            a = F.scaled_dot_product_attention(heads(q), heads(z), heads(ref), attn_mask=edges[:,None])
-            ref += torch.where(sel, .2, -.1)*a.transpose(1,2).reshape_as(ref)
-        torch.testing.assert_close(x, ref, atol=.002, rtol=.002)
-    print('Row VM matches PyTorch over two launches, three steps and two batch elements.')
+                return a.reshape(b, n, -1, 32).transpose(1, 2)
+
+            a = F.scaled_dot_product_attention(
+                heads(q), heads(z), heads(ref), attn_mask=edges[:, None]
+            )
+            ref += torch.where(sel, 0.2, -0.1) * a.transpose(1, 2).reshape_as(ref)
+        torch.testing.assert_close(x, ref, atol=0.002, rtol=0.002)
+    print("Row VM matches PyTorch over two launches, three steps and two batch elements.")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -5,6 +5,7 @@ descriptor load supplies its operands while compute is working on earlier tasks.
 Each count is single-use during a launch. The acquire/release chain covers
 global output stores as well as consumers reusing the same scratch matrices.
 """
+
 from dataclasses import dataclass
 import math
 import struct
@@ -18,7 +19,7 @@ from .launcher import Launcher
 
 
 def _bits(value):
-    return struct.unpack('=i', struct.pack('=f', value))[0]
+    return struct.unpack("=i", struct.pack("=f", value))[0]
 
 
 @dataclass
@@ -62,32 +63,37 @@ class RowTasks:
         n = weight.shape[0]
         self._matrix(x, (b, r, k))
         self._matrix(out, (b, r, n))
-        self._packed(weight, k*n)
+        self._packed(weight, k * n)
         if bias is not None:
             self._packed(bias, n)
-        act = {None: 0, 'relu': 1, 'gelu': 2}[activation]
-        self._add('OP_TILED_LINEAR_TF32', (x, weight, bias, out),
-                  (b, r, k, n, *x.stride()[:2], *out.stride()[:2], act))
+        act = {None: 0, "relu": 1, "gelu": 2}[activation]
+        self._add(
+            "OP_TILED_LINEAR_TF32",
+            (x, weight, bias, out),
+            (b, r, k, n, *x.stride()[:2], *out.stride()[:2], act),
+        )
 
     def norm(self, x, out, layer, mask, predicted, known):
         b, r, d = x.shape
         self._matrix(x, (b, r, d))
         self._matrix(out, (b, r, d))
-        self._packed(mask, b*r, torch.bool)
+        self._packed(mask, b * r, torch.bool)
         for param in (layer.weight, layer.bias, *predicted, *known):
             self._packed(param, d)
-        self._add('OP_ROW_LAYERNORM_AFFINE_F32',
-                  (x, out, layer.weight, layer.bias, mask, *predicted, *known),
-                  (b, r, d, *x.stride()[:2], *out.stride()[:2], _bits(layer.eps)))
+        self._add(
+            "OP_ROW_LAYERNORM_AFFINE_F32",
+            (x, out, layer.weight, layer.bias, mask, *predicted, *known),
+            (b, r, d, *x.stride()[:2], *out.stride()[:2], _bits(layer.eps)),
+        )
 
-    def combine(self, base, value, out, mask=None, selected=1., other=0.):
+    def combine(self, base, value, out, mask=None, selected=1.0, other=0.0):
         b, r, d = value.shape
         self._matrix(value, (b, r, d))
         self._matrix(out, (b, r, d))
         if base is not None:
             self._matrix(base, (b, r, d))
         if mask is not None:
-            self._packed(mask, b*r, torch.bool)
+            self._packed(mask, b * r, torch.bool)
         vectors, scalars = [], []
         for scale in (selected, other):
             if isinstance(scale, torch.Tensor):
@@ -97,19 +103,41 @@ class RowTasks:
             else:
                 vectors.append(None)
                 scalars.append(_bits(scale))
-        self._add('OP_MASKED_AXPY_F32', (base, value, out, mask, *vectors),
-                  (b, r, d, *(base.stride()[:2] if base is not None else (0, 0)),
-                   *value.stride()[:2], *out.stride()[:2], *scalars))
+        self._add(
+            "OP_MASKED_AXPY_F32",
+            (base, value, out, mask, *vectors),
+            (
+                b,
+                r,
+                d,
+                *(base.stride()[:2] if base is not None else (0, 0)),
+                *value.stride()[:2],
+                *out.stride()[:2],
+                *scalars,
+            ),
+        )
 
-    def attention(self, q, k, v, out, mask, scale=None):
+    def attention(self, q, k, v, out, mask, scale=None, tf32=False):
         b, r, d = q.shape
         if d % 32 or mask.shape != (b, r, k.shape[1]):
             raise ValueError("expected 32-channel heads and a matching indexed mask")
         for x, shape in ((q, q.shape), (k, (b, k.shape[1], d)), (v, k.shape), (out, q.shape)):
             self._matrix(x, shape)
-        self._add('OP_CSR_ATTENTION_D32_F32', (q, k, v, out, mask.offset, mask.key),
-                  (b, r, d//32, *q.stride()[:2], *k.stride()[:2], *v.stride()[:2],
-                   *out.stride()[:2], _bits(1/math.sqrt(32) if scale is None else scale)))
+        self._add(
+            "OP_CSR_ATTENTION_D32_F32",
+            (q, k, v, out, mask.offset, mask.key),
+            (
+                b,
+                r,
+                d // 32,
+                *q.stride()[:2],
+                *k.stride()[:2],
+                *v.stride()[:2],
+                *out.stride()[:2],
+                _bits(1 / math.sqrt(32) if scale is None else scale),
+                int(tf32),
+            ),
+        )
 
 
 class RowProgram:
@@ -118,14 +146,14 @@ class RowProgram:
     def __init__(self, tasks, prefix=0, steps=1):
         self.tensors = {id(x): x for t in tasks for x in t.tensors if x is not None}
         devices = {x.device for x in self.tensors.values()}
-        if len(devices) != 1 or next(iter(devices)).type != 'cuda':
+        if len(devices) != 1 or next(iter(devices)).type != "cuda":
             raise ValueError("all tasks must use tensors on the same CUDA device")
         self.device = devices.pop()
         if not 0 <= prefix < len(tasks) or not 1 <= steps <= 65535 or len(tasks) > 65535:
             raise ValueError("invalid prefix or task count for the VM repeat instructions")
-        body, rem = divmod(len(tasks)-prefix, steps)
+        body, rem = divmod(len(tasks) - prefix, steps)
         ops = [t.op for t in tasks]
-        if rem or ops[prefix:prefix+body] * steps != ops[prefix:]:
+        if rem or ops[prefix : prefix + body] * steps != ops[prefix:]:
             raise ValueError("flow steps must have the same compute opcode sequence")
         missing = set(ops).difference(runtime.supported_compute_ops)
         if missing:
@@ -134,33 +162,38 @@ class RowProgram:
             sms = min(132, torch.cuda.get_device_properties(self.device).multi_processor_count)
             self.pending = torch.empty(len(tasks), dtype=torch.int32, device=self.device)
             # ABI matches row_tasks::Task. Different executions get independent counters.
-            records = np.zeros(len(tasks), dtype=[('before','<u8'), ('after','<u8'),
-                                                   ('p','<u8',10), ('a','<i4',16)])
-            after = self.pending.data_ptr() + np.arange(len(tasks), dtype=np.uint64)*4
-            records['after'] = after
-            records['before'][1:] = after[:-1]
+            records = np.zeros(
+                len(tasks),
+                dtype=[("before", "<u8"), ("after", "<u8"), ("p", "<u8", 10), ("a", "<i4", 16)],
+            )
+            after = self.pending.data_ptr() + np.arange(len(tasks), dtype=np.uint64) * 4
+            records["after"] = after
+            records["before"][1:] = after[:-1]
             for i, t in enumerate(tasks):
-                records['p'][i,:len(t.tensors)] = [x.data_ptr() if x is not None else 0 for x in t.tensors]
-                records['a'][i,:len(t.args)] = t.args
+                records["p"][i, : len(t.tensors)] = [
+                    x.data_ptr() if x is not None else 0 for x in t.tensors
+                ]
+                records["a"][i, : len(t.args)] = t.args
             self.records = torch.from_numpy(records.view(np.uint8)).to(self.device)
             # All CTAs execute the same instruction stream, taking grid-strided tiles.
             # Serialize it once, then broadcast its bytes to the resident blocks.
             l = Launcher(1, device=self.device)
             if prefix + body + 2 > l.max_insts:
                 raise ValueError("row program exceeds compute instruction capacity")
-            for op in ops[:prefix+body]:
+            for op in ops[: prefix + body]:
                 l.i(ComputeInstruction(getattr(runtime.opcode, op), []))
             if steps > 1:
                 l.i(LoopC(steps, prefix))
             size = records.dtype.itemsize
             l.s(RepeatM.on(len(tasks), (TmaLoad1D(self.records, bytes=size, numSlots=2), size)))
             l.build_instructions()
-            self.compute = l.cinsts.to(self.device).expand(sms,-1,-1).contiguous().view(-1,8)
-            self.memory = l.minsts.to(self.device).expand(sms,-1,-1).contiguous().view(-1,16)
-            self.tma = torch.empty((1,128), dtype=torch.uint8, device=self.device)
+            self.compute = l.cinsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 8)
+            self.memory = l.minsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 16)
+            self.tma = torch.empty((1, 128), dtype=torch.uint8, device=self.device)
             self.bars = l.bars
-            self.profile = torch.empty((sms*runtime.config.num_profile_events,8),
-                                       dtype=torch.uint8, device=self.device)
+            self.profile = torch.empty(
+                (sms * runtime.config.num_profile_events, 8), dtype=torch.uint8, device=self.device
+            )
             self.sms, self.shared = sms, l.smem_size
             self.stream = torch.cuda.current_stream(self.device)
             for x in self.tensors.values():
@@ -171,5 +204,13 @@ class RowProgram:
             if self.stream != torch.cuda.current_stream(self.device):
                 raise ValueError("launch the row program on the stream on which it was prepared")
             self.pending.fill_(self.sms)
-            runtime.launch_dae_cooperative(self.sms, self.shared, self.compute, self.memory,
-                                           self.tma, self.bars, self.profile, self.stream.cuda_stream)
+            runtime.launch_dae_cooperative(
+                self.sms,
+                self.shared,
+                self.compute,
+                self.memory,
+                self.tma,
+                self.bars,
+                self.profile,
+                self.stream.cuda_stream,
+            )

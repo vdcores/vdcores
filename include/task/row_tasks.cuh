@@ -120,25 +120,54 @@ __device__ inline void combine(const Task& t, float*) {
 
 // Query-dependent CSR of legal local key indices, shared by all heads. Each
 // warp computes one row/head with an FP32, online softmax over exactly its keys.
-__device__ inline void attention(const Task& t, float*) {
+template<bool Tf32>
+__device__ inline float attention_operand(float value) {
+  // TF32 MMA ignores the low 13 mantissa bits of an FP32 payload when
+  // the producer supplies the original bits (as in Triton FlexAttention).
+  if constexpr (Tf32) return __uint_as_float(__float_as_uint(value) & 0xffffe000u);
+  return value;
+}
+
+template<bool Tf32>
+__device__ inline void attention_impl(const Task& t) {
   int rows = t.a[1], heads = t.a[2], lane = threadIdx.x%32;
   for (int i = blockIdx.x*4+threadIdx.x/32; i < t.a[0]*rows*heads; i += gridDim.x*4) {
     int row = i/heads, b = row/rows, h = i%heads*32+lane;
     float q = t.ptr(0)[b*t.a[3]+(row%rows)*t.a[4]+h];
+    q = attention_operand<Tf32>(q);
     float mx = -CUDART_INF_F, denom = 0.f, out = 0.f;
     int start = t.ptr<int>(4)[row], end = t.ptr<int>(4)[row+1];
-    for (int j = start; j < end; ++j) {
-      int key = t.ptr<int>(5)[j];
-      float k = t.ptr(1)[b*t.a[5]+key*t.a[6]+h];
-      float score = warp_sum(q*k) * __int_as_float(t.a[11]);
-      float next = fmaxf(mx, score);
-      float a = expf(mx-next), p = expf(score-next);
-      out = out*a+p*t.ptr(2)[b*t.a[7]+key*t.a[8]+h];
-      denom = denom*a+p;
+    constexpr int keys_per_group = 8;
+    for (int j = start; j < end; j += keys_per_group) {
+      float scores[keys_per_group], values[keys_per_group];
+      float next = mx;
+      #pragma unroll
+      for (int tkey = 0; tkey < keys_per_group; ++tkey) {
+        bool active = j+tkey < end;
+        int key = active ? t.ptr<int>(5)[j+tkey] : 0;
+        float k = t.ptr(1)[b*t.a[5]+key*t.a[6]+h];
+        scores[tkey] = active ? warp_sum(q*attention_operand<Tf32>(k)) * __int_as_float(t.a[11]) : -CUDART_INF_F;
+        values[tkey] = active ? t.ptr(2)[b*t.a[7]+key*t.a[8]+h] : 0.f;
+        next = fmaxf(next, scores[tkey]);
+      }
+      float factor = expf(mx-next);
+      out *= factor;
+      denom *= factor;
+      #pragma unroll
+      for (int tkey = 0; tkey < keys_per_group; ++tkey) {
+        float p = expf(scores[tkey]-next);
+        denom += p;
+        out += attention_operand<Tf32>(p)*attention_operand<Tf32>(values[tkey]);
+      }
       mx = next;
     }
     t.ptr(3)[b*t.a[9]+(row%rows)*t.a[10]+h] = denom ? out/denom : 0.f;
   }
+}
+
+__device__ inline void attention(const Task& t, float*) {
+  if (t.a[12]) attention_impl<true>(t);
+  else attention_impl<false>(t);
 }
 
 template<auto work, class M2C, class C2M>
