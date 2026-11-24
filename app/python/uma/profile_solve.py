@@ -3,9 +3,10 @@
 import argparse
 import os
 from collections import defaultdict
+from unittest.mock import patch
 
 import torch
-from uma.inference import build_inputs, load_model
+from uma.inference import build_inputs, load_model, predict
 from uma.policy.masked_policy import UMAContextEncoder
 
 from .execution import FlowExecutor
@@ -34,20 +35,63 @@ def show_resident(plan):
         print(f"{count:5} {critical:12.3f} {work:13.3f} {wait:13.3f}  {name}")
 
 
+def show_activities(trace):
+    groups = defaultdict(lambda: [0, 0.0])
+    for event in trace.events():
+        if event.device_type == torch.autograd.DeviceType.CUDA:
+            groups[event.name][0] += 1
+            groups[event.name][1] += event.device_time_total / 1000
+    print("calls  device_ms  kernel")
+    for name, (count, ms) in sorted(groups.items(), key=lambda pair: -pair[1][1]):
+        print(f"{count:5} {ms:10.3f}  {name[:220]}")
+
+    print(
+        f"Total device activities {sum(n for n, _ in groups.values())}, accumulated device time {sum(ms for _, ms in groups.values()):.3f} ms"
+    )
+
+
+def profile_upstream(actor, obs, prompts, decoder):
+    predict(actor, obs, seed=0, **prompts)
+    activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    trace = torch.profiler.profile(activities=activities)
+    started = False
+    forward, unnormalize = decoder.forward, actor.unnormalize
+
+    def enter(*args, **kwargs):
+        nonlocal started
+        if not started:
+            torch.cuda.synchronize()
+            trace.start()
+            started = True
+        return forward(*args, **kwargs)
+
+    def leave(*args, **kwargs):
+        torch.cuda.synchronize()
+        trace.stop()
+        return unnormalize(*args, **kwargs)
+
+    with patch.object(decoder, "forward", enter), patch.object(actor, "unnormalize", leave):
+        predict(actor, obs, seed=0, **prompts)
+    show_activities(trace)
+
+
 @torch.no_grad()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sample")
-    parser.add_argument("backend", choices=("cudagraph", "vdcores"))
+    parser.add_argument("backend", choices=("upstream", "cudagraph", "vdcores"))
     args = parser.parse_args()
     graph = args.backend == "cudagraph"
-    if not graph:
+    if args.backend == "vdcores":
         os.environ["VDCORES_PROFILE_ROWS"] = "1"
     actor = load_model()
     obs, prompts = inputs(args.sample, 1, None)
-    ctx, tokens = build_inputs(actor, obs, **prompts)
     actor._sync_emanet()
     net = (actor.ema_nets if actor.ema_model is not None else actor.nets)["feature_extractor"]
+    if args.backend == "upstream":
+        profile_upstream(actor, obs, prompts, net.decoder)
+        return
+    ctx, tokens = build_inputs(actor, obs, **prompts)
     torch.manual_seed(0)
     actor.rng.manual_seed(0)
     converted, tokens, _ = actor.convert_image_to_inputs(ctx, tokens)
@@ -71,14 +115,7 @@ def main():
     ) as trace:
         plan.graph.replay()
         torch.cuda.synchronize()
-    groups = defaultdict(lambda: [0, 0.0])
-    for event in trace.events():
-        if event.device_type == torch.autograd.DeviceType.CUDA:
-            groups[event.name][0] += 1
-            groups[event.name][1] += event.device_time_total / 1000
-    print("calls  device_ms  kernel")
-    for name, (count, ms) in sorted(groups.items(), key=lambda pair: -pair[1][1]):
-        print(f"{count:5} {ms:10.3f}  {name[:220]}")
+    show_activities(trace)
 
 
 if __name__ == "__main__":

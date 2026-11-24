@@ -55,14 +55,11 @@ def main():
 
         attention.flex_attention_fn = capture
 
-    executor = FlowExecutor()
-    for isolated in (True, False):
-        dec.isolate_context = isolated
-        snapshots.clear()
-        ref = obs.copy()
+    def reference(features, observation):
+        ref = observation.copy()
         t = torch.full((batch,), 0.375, device=device)
         for _ in range(3):
-            field = dec(context, ref, t)
+            field = dec(features, ref, t)
             for key in ("action", "flow"):
                 item_ref = ref[key]
                 ref[key] = dict(
@@ -74,6 +71,13 @@ def main():
                     ),
                 )
             t += 0.25
+        return ref
+
+    executor = FlowExecutor()
+    for isolated in (True, False):
+        dec.isolate_context = isolated
+        snapshots.clear()
+        ref = reference(context, obs)
         # Compare equal layers at step zero and step one. The first projects
         # the unchanged context inputs even when later layers mix both streams.
         pairs = list(zip(snapshots[:4], snapshots[4:8], strict=True))
@@ -101,6 +105,30 @@ def main():
         print(
             f"isolate_context={isolated}: K/V dependencies, masked history and three-step trajectory passed"
         )
+
+    # Reuse the same bindings with fresh data and different mask bits at fixed shape.
+    # Keep the first valid flow row fixed so pruning has the same signature.
+    dec.isolate_context = True
+    obs["flow"]["valid_mask"][:, 1, 0] = True
+    graph = FlowExecutor(cuda_graph=True)
+    previous = None
+    for _ in range(2):
+        context[0].normal_()
+        context[2].logical_not_()
+        obs["action"]["pred_mask"].logical_not_()
+        obs["flow"]["token_data"].normal_()
+        ref = reference(context, obs)
+        for backend in (executor, graph):
+            got = backend.run(dec, context, obs, 0.375, 4, True, None)
+            for key in ("action", "flow"):
+                torch.testing.assert_close(
+                    got[key]["token_data"], ref[key]["token_data"], atol=0.002, rtol=0.002
+                )
+        plans = executor.plan, graph.plan
+        if previous is not None:
+            assert plans == previous
+        previous = plans
+    print("Both resident and CUDA Graph bindings read changed observations and masks.")
 
 
 if __name__ == "__main__":

@@ -83,7 +83,10 @@ def main():
     for _ in range(args.repeats):
         stamps.clear()
         with ExitStack() as patches:
-            patches.enter_context(mark_first(actor, "convert_image_to_inputs", "encode"))
+            if executor is None:
+                patches.enter_context(mark_first(actor, "convert_image_to_inputs", "encode"))
+            else:
+                patches.enter_context(mark_first(runner, "_sample", "encode"))
             if executor is None:
                 nets = actor.ema_nets if actor.ema_model is not None else actor.nets
                 patches.enter_context(
