@@ -67,6 +67,8 @@ class RowTasks:
         n = weight.shape[0]
         self._matrix(x, (b, r, k))
         self._matrix(out, (b, r, n))
+        if weight.shape != (n, k):
+            raise ValueError("linear weight must have shape (output, input)")
         self._packed(weight, k * n)
         if bias is not None:
             self._packed(bias, n)
@@ -82,6 +84,8 @@ class RowTasks:
         self._matrix(x, (b, r, d))
         self._matrix(out, (b, r, d))
         self._packed(mask, b * r, torch.bool)
+        if len(predicted) != 2 or len(known) != 2:
+            raise ValueError("expected a scale and shift for each normalization branch")
         for param in (layer.weight, layer.bias, *predicted, *known):
             self._packed(param, d)
         self._add(
@@ -146,7 +150,7 @@ class RowTasks:
         )
 
 
-def dependencies(tasks):
+def _dependencies(tasks, tensors):
     """Find RAW, WAR and WAW edges, conservatively grouping views by backing storage."""
     outputs = {
         "OP_TILED_LINEAR_TF32": 3,
@@ -154,10 +158,7 @@ def dependencies(tasks):
         "OP_MASKED_AXPY_F32": 2,
         "OP_MASKED_ATTENTION_D32_F32": 3,
     }
-    storage = {
-        id(x): x.untyped_storage().data_ptr()
-        for x in {id(x): x for task in tasks for x in task.tensors if x is not None}.values()
-    }
+    storage = {id(x): x.untyped_storage().data_ptr() for x in tensors}
     written = {storage[id(t.tensors[outputs[t.op]])] for t in tasks}
     readers = {s: set() for s in written}
     writer, ancestors, edges = {}, [], []
@@ -180,6 +181,39 @@ def dependencies(tasks):
         readers[dst].clear()
         writer[dst] = i
     return edges
+
+
+def _linear_maps(tasks, device, records):
+    descs, by_layout, operands = [], {}, []
+
+    def descriptor(x, dims, strides, box):
+        key = (x.data_ptr(), tuple(dims), tuple(strides))
+        if key not in by_layout:
+            by_layout[key] = len(descs)
+            descs.append(runtime.build_tma_desc(x, dims, strides, box, [1] * len(dims), 128, 0))
+        return by_layout[key]
+
+    for i, t in enumerate(tasks):
+        if t.op != "OP_TILED_LINEAR_TF32":
+            continue
+        x, w, _, _ = t.tensors
+        b, rows, k = x.shape
+        if rows < 32 or w.shape[0] < 64 or k % 4 or x.data_ptr() % 16 or w.data_ptr() % 16:
+            continue
+        rs, bs = x.stride(1), x.stride(0)
+        if b == 1:
+            bs = rows * rs
+        if rs < k or rs % 4 or bs < (rows - 1) * rs + k or bs % 4:
+            continue
+        a = descriptor(x, [k, rows, b], [4 * rs, 4 * bs], [32, 64, 1])
+        weight = descriptor(w, [k, w.shape[0]], [4 * k], [32, 64])
+        operands.append((i, a, weight))
+    if not descs:
+        return torch.empty((1, 128), dtype=torch.uint8, device=device), 2
+    table = torch.stack(descs).to(device)
+    for i, a, weight in operands:
+        records["p"][i, 4:6] = [table.data_ptr() + 128 * j for j in (a, weight)]
+    return table, 5
 
 
 class RowProgram:
@@ -210,7 +244,7 @@ class RowProgram:
             )
             after = self.pending.data_ptr() + np.arange(len(tasks), dtype=np.uint64) * 4
             records["after"] = after
-            edges = dependencies(tasks)
+            edges = _dependencies(tasks, self.tensors.values())
             # A single edge points straight to the producer's count. Joins use a
             # compact list of signed counter offsets, relative to this task.
             joins = [pred - i for i, deps in enumerate(edges) if len(deps) > 1 for pred in deps]
@@ -228,6 +262,7 @@ class RowProgram:
                     x.data_ptr() if x is not None else 0 for x in t.tensors
                 ]
                 records["a"][i, : len(t.args)] = t.args
+            self.tma, slots = _linear_maps(tasks, self.device, records)
             self.records = torch.from_numpy(records.view(np.uint8)).to(self.device)
             # All CTAs execute the same instruction stream, taking grid-strided tiles.
             # Serialize it once, then broadcast its bytes to the resident blocks.
@@ -240,7 +275,7 @@ class RowProgram:
                 launcher.i(LoopC(steps, prefix))
             size = records.dtype.itemsize
             launcher.s(
-                RepeatM.on(len(tasks), (TmaLoad1D(self.records, bytes=size, numSlots=2), size))
+                RepeatM.on(len(tasks), (TmaLoad1D(self.records, bytes=size, numSlots=slots), size))
             )
             launcher.build_instructions()
             self.compute = (
@@ -249,7 +284,6 @@ class RowProgram:
             self.memory = (
                 launcher.minsts.to(self.device).expand(sms, -1, -1).contiguous().view(-1, 16)
             )
-            self.tma = torch.empty((1, 128), dtype=torch.uint8, device=self.device)
             self.bars = launcher.bars
             self.profile = torch.empty(
                 (sms * runtime.config.num_profile_events, 8), dtype=torch.uint8, device=self.device

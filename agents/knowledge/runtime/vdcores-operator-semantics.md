@@ -500,6 +500,10 @@ Operators:
     - queue output as writeback
     - free input and table
 
+## Cooperatively launched row operations
+
+`OP_TILED_LINEAR_TF32`, `OP_ROW_LAYERNORM_AFFINE_F32`, `OP_MASKED_AXPY_F32` and `OP_MASKED_ATTENTION_D32_F32` each consume one memory-to-compute slot token. The slot contains a 160-byte descriptor with GPU pointers, shapes, strides and dependency counts. Compute writes output matrices directly to global memory, publishes completion, and frees the slot. One incoming dependency names its producer count directly. A join names a list of offsets relative to the task's own count. Reinitialize the counts for each launch. The cooperative grid keeps every producer resident. [Task implementation](../../../include/task/row_tasks.cuh) · [Schedule builder](../../../python/dae/row_tasks.py)
+
 ## Coverage Mismatches Worth Knowing
 
 The source tree currently has three layers of operator availability.
