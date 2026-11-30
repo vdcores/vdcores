@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from dataclasses import fields
 
 import torch
-from dae.host_vm import FrameCores
 
 from .observation import public_sources
 
@@ -96,11 +95,12 @@ class PreparedPrediction:
             yield PreparedFrame(self, lease, self.slots[lease.slot])
 
     def control_loop(self, *, capture, consume):
-        """Bind capture(observation, prompts) and consume(outputs) once per loop.
+        """Optional host adapter for capture(observation, prompts) and consume(outputs).
 
         submit(seed=...).result() returns the consumer's result after its device
         work finishes. Make a copy inside consume to keep data beyond the lease.
         """
+        from dae.host_vm import FrameCores
 
         def read_sensor(lease, seed):
             observation, prompts, _, _ = self.slots[lease.slot]
@@ -129,7 +129,7 @@ class PreparedFrame:
         self.lease.publish(producer_stream)
 
     def submit(self, *, seed=None):
-        """Publish one prediction and return its borrowed public output views."""
+        """Restart the entire resident GPU program once and return borrowed output views."""
         self._execute(seed, counter_completion=False)
         return dict(self.outputs)
 

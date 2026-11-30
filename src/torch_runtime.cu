@@ -142,6 +142,14 @@ static void stage_operands(const std::vector<at::Tensor>& destinations,
   }
 }
 
+static std::pair<uint64_t, uint64_t> reserve_philox_range(at::Generator generator, int64_t increment) {
+  TORCH_CHECK(generator.device().is_cuda() && increment > 0 && increment % 4 == 0,
+              "expected a CUDA generator and a positive Philox increment divisible by four");
+  auto *gen = at::check_generator<at::CUDAGeneratorImpl>(generator);
+  std::lock_guard<std::mutex> lock(gen->mutex_);
+  return gen->philox_engine_inputs(increment);
+}
+
 // Reserve the same subsequences as consecutive FP32 torch.rand/randn calls.
 static std::vector<uint64_t> reserve_philox(at::Generator generator, int64_t elements, int draws) {
   TORCH_CHECK(generator.device().is_cuda() && elements > 0 && draws > 0,
@@ -152,9 +160,7 @@ static std::vector<uint64_t> reserve_philox(at::Generator generator, int64_t ele
       prop.multiProcessorCount * (prop.maxThreadsPerMultiProcessor / 256));
   const uint64_t stride = blocks * 256;
   const uint64_t increment = ((elements - 1) / (4 * stride) + 1) * 4;
-  auto *gen = at::check_generator<at::CUDAGeneratorImpl>(generator);
-  std::lock_guard<std::mutex> lock(gen->mutex_);
-  auto [seed, offset] = gen->philox_engine_inputs(increment * draws);
+  auto [seed, offset] = reserve_philox_range(generator, increment * draws);
   return {seed, offset, increment, stride};
 }
 
@@ -626,6 +632,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("launch_dae_cooperative", &py_launch_dae<true>,
         "Launch a co-resident DAE2 grid asynchronously on the given stream");
   m.def("reserve_philox", &reserve_philox);
+  m.def("reserve_philox_range", &reserve_philox_range);
   m.def("module_revision", &module_revision);
   m.def("stage_operands", &stage_operands);
   m.def("ipc_arena", &ipc_arena);

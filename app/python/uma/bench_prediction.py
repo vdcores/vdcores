@@ -19,7 +19,6 @@ from .flow import flow_times
 from .verify import (
     check_channels,
     fill_prepared_frame,
-    fill_sensor_views,
     frame_sample,
     inputs,
 )
@@ -140,51 +139,63 @@ def resident_stage_times(plan):
     return result
 
 
-def time_prepared_loop(program, observation, prompts, seed, repeats):
-    """Pair the instruction loop and the stream milestone on the same populated slots."""
+def time_prepared_loop(program, observation, prompts, seed, repeats, compare_host):
+    """Measure one restart from a populated raw frame through release of its outputs."""
     populated = set()
-    loading = True
+    stream = torch.cuda.current_stream(observation.rgb.device)
+    for _ in program.slots:
+        with program.frame() as frame:
+            fill_prepared_frame(frame, observation, prompts)
+            populated.add(frame.observation.rgb.data_ptr())
+        stream.synchronize()
+    if len(populated) != len(program.slots):
+        raise RuntimeError("loop timing requires a dedicated resident ring")
 
-    def capture(target, target_prompts):
-        if loading:
-            fill_sensor_views(target, target_prompts, observation, prompts)
-            populated.add(target.rgb.data_ptr())
-
-    sensor = torch.cuda.Stream(device=observation.rgb.device)
-    controller = torch.cuda.Stream(device=observation.rgb.device)
-
-    def legacy_step():
-        with program.frame(consumer_stream=controller) as frame:
-            frame.publish(sensor)
+    def device_step():
+        with program.frame() as frame:
             frame.submit(seed=seed)
-        controller.synchronize()
+        stream.synchronize()
 
-    start = perf_counter()
-    with program.control_loop(capture=capture, consume=lambda outputs: None) as loop:
-        bind_ms = 1000 * (perf_counter() - start)
-        for _ in program.slots:
-            loop.submit(seed=seed).result()
-        if len(populated) != len(program.slots):
-            raise RuntimeError("loop timing requires a dedicated resident ring")
-        loading = False
-        legacy_step()
-        core_samples, stream_samples = [], []
-        steps = (
-            (lambda: loop.submit(seed=seed).result(), core_samples),
-            (legacy_step, stream_samples),
-        )
+    intervals = {"resident_loop": []}
+    steps = [(device_step, intervals["resident_loop"])]
+    result = {}
+    with ExitStack() as stack:
+        if compare_host:
+            start = perf_counter()
+            loop = stack.enter_context(
+                program.control_loop(capture=lambda *_: None, consume=lambda _: None)
+            )
+            result["host_core_bind_ms"] = 1000 * (perf_counter() - start)
+            sensor = torch.cuda.Stream(device=observation.rgb.device)
+            controller = torch.cuda.Stream(device=observation.rgb.device)
+
+            def stream_step():
+                with program.frame(consumer_stream=controller) as frame:
+                    frame.publish(sensor)
+                    frame.submit(seed=seed)
+                controller.synchronize()
+
+            intervals.update(virtual_core_loop=[], ring_loop=[])
+            steps.extend(
+                (
+                    (
+                        lambda: loop.submit(seed=seed).result(),
+                        intervals["virtual_core_loop"],
+                    ),
+                    (stream_step, intervals["ring_loop"]),
+                )
+            )
+        for step, _ in steps:
+            step()
         for i in range(repeats):
             for step, samples in reversed(steps) if i % 2 else steps:
                 start = perf_counter()
                 step()
                 samples.append(1000 * (perf_counter() - start))
-    return {
-        "host_core_bind_ms": bind_ms,
-        "virtual_core_loop_ms": median(core_samples),
-        "virtual_core_loop_samples": core_samples,
-        "ring_loop_ms": median(stream_samples),
-        "ring_loop_samples": stream_samples,
-    }
+    for name, samples in intervals.items():
+        result[name + "_ms"] = median(samples)
+        result[name + "_samples"] = samples
+    return result
 
 
 def main():
@@ -230,7 +241,14 @@ def main():
         action="store_true",
         help="bind stable sensor and output views and time one frame submission",
     )
+    parser.add_argument(
+        "--compare-host-cores",
+        action="store_true",
+        help="also time the host dispatcher and explicit stream adapters on the same slots",
+    )
     args = parser.parse_args()
+    if args.compare_host_cores and not args.prepared_frame:
+        parser.error("--compare-host-cores requires --prepared-frame")
     if args.prepared_frame:
         args.resident_frame = True
     if args.resident_frame and args.backend != "vdcores":
@@ -327,7 +345,9 @@ def main():
                     torch.testing.assert_close(value, ref, rtol=0, atol=0.001)
                 errors[k] = (ref - value).abs().max().item()
     loop_times = (
-        time_prepared_loop(prepared, obs, prompts, args.seed, args.repeats)
+        time_prepared_loop(
+            prepared, obs, prompts, args.seed, args.repeats, args.compare_host_cores
+        )
         if prepared is not None
         else {}
     )

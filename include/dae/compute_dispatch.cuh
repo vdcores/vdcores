@@ -105,6 +105,10 @@ DAE_COMPUTE_OP_HANDLER(OP_OBSERVATION_VALID) {
   row_tasks::execute<row_tasks::observation_valid>(smem_base, m2c, c2m, inst);
 }
 
+DAE_COMPUTE_OP_HANDLER(OP_PREPARE_PHILOX) {
+  row_tasks::execute<row_tasks::prepare_philox>(smem_base, m2c, c2m, inst);
+}
+
 DAE_COMPUTE_OP_HANDLER(OP_FLOW_NOISE) {
   row_tasks::execute<row_tasks::flow_noise>(smem_base, m2c, c2m, inst);
 }

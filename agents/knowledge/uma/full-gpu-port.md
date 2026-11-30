@@ -1,6 +1,36 @@
 # UMA prediction in one resident VDCores grid
 
-The released SigLIP2 policy uses one externally launched, persistent VDCores grid from raw camera observations to robot-base actions and future points. The prepared control loop binds capture, publication and consumption as persistent host virtual cores. The stream-based milestone, its verification and benchmark history are preserved at `uma-resident-ring-v1` (`c42ab3a1`). [Public API](../../../app/python/uma/prepared.py) · [Host instructions](../../../python/dae/host_vm.py)
+The released SigLIP2 policy uses one externally launched, persistent VDCores grid from raw camera observations to robot-base actions and future points. The direct prepared-frame path restarts one static GPU compute program per frame. It includes RNG preparation, Gaussian and depth sampling, RGB-D processing, both encoders, ten Euler steps and output conversion. Each consumer acquires its producers' device counters. An application can choose the threaded callback adapter from commit `4650f4d7` for external I/O. The stream milestone is tagged `uma-resident-ring-v1` (`c42ab3a1`). [Public API](../../../app/python/uma/prepared.py) · [GPU instruction image](../../../app/python/uma/worker.py)
+
+## Direct GPU instruction program on H100
+
+After preparation, `with program.frame() as frame` leases raw input and output storage. One `frame.submit(seed=...)` issues one GPU generation. The new `OP_PREPARE_PHILOX` prepares the depth, action and flow RNG states from 32 bytes of frame input and bound draw layouts. The two `OP_FLOW_NOISE` instructions draw and apply Gaussian noise. Depth sampling, vision and geometry, prompt encoding, masks, all Euler steps and both robot-frame output conversions follow their dependencies inside the image. Physical capture and actuation are external. New language text is tokenized at bind time. Unseeded calls reserve ranges in the two process-owned PyTorch generators before restart. [Direct loop](../../../app/python/uma/README.md) · [GPU state and noise](../../../include/task/flow_prepare.cuh)
+
+| Warm wall time, ms | B1 motion | B2 language |
+| --- | ---: | ---: |
+| Released upstream | 314.24 | 329.14 |
+| Camera-batched CUDA Graph | 21.88 | 26.44 |
+| Direct VDCores GPU program | **13.15** | **14.39** |
+| Same image with the optional CPU callback dispatcher | 13.45 | 14.48 |
+| Same image with explicit producer and consumer streams | 13.10 | 14.28 |
+
+The direct path reduced latency by 39.9% / 45.6% versus the graph. Its p10–p90 interval was 13.03–13.36 / 14.29–14.49 ms. Upstream used 21 warm samples, the graph and each VDCores path used 51 on the same H100 allocation. The controls ran with the owner stopped. The three VDCores timings interleaved on identical prefilled slots, from admission through release, with physical capture and control excluded. Preparing the bound model and slots took 2.70 / 2.65 s after loading. The resident device interval measured separately was 12.81 / 14.06 ms. [Timing code](../../../app/python/uma/bench_prediction.py)
+
+A separate instrumented run measured the advance of the latest GPU completion timestamp through the bound instruction sequence. Parallel work counts once. The text prefix includes traversal of cached or inactive instructions.
+
+| Resident program interval, ms | B1 motion | B2 language |
+| --- | ---: | ---: |
+| Text prefix | 0.22 | 0.18 |
+| Observation and RNG setup, Gaussian noise | 0.17 | 0.25 |
+| Vision completion | 2.34 | 3.75 |
+| Remaining geometry and prompt | 2.52 | 0.47 |
+| Decoder masks | 0.07 | 0.09 |
+| Context and ten-step Euler solve | 7.71 | 9.59 |
+| Output conversion | 0.03 | 0.03 |
+
+For the controls, separately timed input/EMA, preprocessing/encoding, solve and output took 1.73, 31.84, 283.53 and 2.09 ms for upstream B1 and 1.83, 33.29, 299.01 and 2.25 ms for B2. The same graph phases took 1.61, 7.00, 11.35 and 1.97 ms for B1 and 1.59, 8.53, 14.58 and 1.96 ms for B2. Independent phase medians can differ from the uninterrupted wall time.
+
+In the direct client, a warm prediction at seed 2⁶⁴ − 1 matched staged output bit for bit while the owner CPU was stopped and host dispatcher creation was disabled. The GPU completion counter advanced once. CUPTI recorded zero client kernels and zero memory copies. Its positive control recorded one kernel and one copy. The same owner launch served 695 predictions across the probe, correctness and benchmark runs. Both workloads passed changed-frame, cropped-frame and missing-sensor checks. Thirty-two independent RNG cases matched upstream generator progression with a worst future-point error of 0.913 mm. [Verification](../../../app/python/uma/verify.py) · [Offset-wrap regression](../../../tests/script/check_row_tasks.py)
 
 ## Host virtual-core loop on H100
 

@@ -13,7 +13,8 @@ CAMERA = "OP_OBSERVATION_CAMERA"
 MOTION = "OP_OBSERVATION_MOTION"
 STATE = "OP_OBSERVATION_STATE"
 VALID = "OP_OBSERVATION_VALID"
-RAW_IMAGE = [IMAGE] * 5 + [CAMERA] + [MOTION] * 3 + [STATE] * 5 + [VALID]
+PHILOX = "OP_PREPARE_PHILOX"
+RAW_IMAGE = [IMAGE] * 5 + [CAMERA] + [MOTION] * 3 + [STATE] * 5 + [VALID, PHILOX]
 
 
 def public_sources(actor, obs, motion, language, prompt_rgb, prompt_depth):
@@ -187,17 +188,20 @@ class PublicPrediction:
         self.ctx, self.obs, self.text_ids, self.perception = public_layout(
             actor, features, sources, strings, wrist
         )
-        self.seed_host = torch.empty((3, 4), dtype=torch.uint64, pin_memory=True)
+        # Only the two generators' starting positions cross the frame boundary.
+        self.seed_host = torch.empty((2, 2), dtype=torch.uint64, pin_memory=True)
         self.empty_motion = sources[3].new_zeros(sources[0].size(0), 2, 1, 4)
         probe = torch.Generator(device=sources[0].device).manual_seed(0)
-        self.draws = (
+        draws = (
             sources[0].size(0) * 224 * 224,
             *(self.obs[name]["token_data"].numel() for name in ("action", "flow")),
         )
-        self.layouts = [
-            runtime.reserve_philox(probe, n, 1) if n else [0, 0, 0, 1]
-            for n in self.draws
+        self.philox_layouts = [
+            runtime.reserve_philox(probe, n, 1)[2:] if n else (0, 1) for n in draws
         ]
+        (depth, _), (action, _), (flow, _) = self.philox_layouts
+        self.depth_increment = depth * 2
+        self.noise_increment = action + flow
         self.perception.raw = proxy(self)
 
     def prepare(self, actor, sources, seed):
@@ -214,17 +218,20 @@ class PublicPrediction:
             if not -(1 << 63) <= value < 1 << 64:
                 raise ValueError("seed is outside PyTorch's 64-bit range")
             value &= (1 << 64) - 1
-            for i, layout in enumerate(self.layouts):
-                host[i] = (value, self.layouts[1][2] if i == 2 else 0, *layout[2:])
+            host[:] = (value, 0)
             return
         global_rng = torch.cuda.default_generators[self.sources[0].device.index]
-        host[0] = runtime.reserve_philox(actor.rng, self.draws[0], 2)
-        for i in (1, 2):
-            if self.draws[i]:
-                host[i] = runtime.reserve_philox(global_rng, self.draws[i], 1)
+        host[0] = runtime.reserve_philox_range(actor.rng, self.depth_increment)
+        host[1] = (
+            runtime.reserve_philox_range(global_rng, self.noise_increment)
+            if self.noise_increment
+            else (0, 0)
+        )
 
 
-def public_rows(raw, sources, targets, obs, camera, tables, plans, decoder, skip):
+def public_rows(
+    raw, sources, targets, obs, camera, tables, plans, decoder, skip, rng_bases
+):
     program = RowTasks()
     scene, wrist, reference, depth, prompt_depth, intrinsics, pose, tracked, motion = (
         sources
@@ -334,5 +341,10 @@ def public_rows(raw, sources, targets, obs, camera, tables, plans, decoder, skip
             ),
             t + 1,
         ],
+    )
+    program._add(
+        PHILOX,
+        (rng_bases, None, targets[-1]),
+        [1, 3, 4, *(field for layout in raw.philox_layouts for field in layout)],
     )
     return program.tasks

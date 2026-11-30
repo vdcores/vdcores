@@ -1,14 +1,28 @@
 """Hopper regression for tail tiles, row strides, packed attention masks, and loop-carried reuse."""
 
 import torch
+from dae import runtime
 from dae.row_tasks import RowProgram, RowTasks, TileMask
 from torch.nn import functional as F
+
+
+def check_philox_state(device):
+    # Different seeds, nonzero bases, and a wrap from the action range to flow.
+    seed = (1 << 64) - 1
+    bases = torch.tensor([[seed, 20], [42, seed - 3]], dtype=torch.uint64, device=device)
+    state = torch.empty((3, 4), dtype=torch.uint64, device=device)
+    tasks = RowTasks()
+    tasks._add("OP_PREPARE_PHILOX", (bases, None, state), [1, 3, 4, 12, 256, 8, 512, 4, 768])
+    RowProgram(tasks.tasks).launch()
+    assert state.tolist() == [[seed, 20, 12, 256], [42, seed - 3, 8, 512], [42, 4, 4, 768]]
 
 
 @torch.no_grad()
 def main():
     torch.manual_seed(351)
     device = torch.device("cuda")
+    if "OP_PREPARE_PHILOX" in runtime.supported_compute_ops:
+        check_philox_state(device)
 
     def rand(*shape):
         return torch.randn(shape, device=device)

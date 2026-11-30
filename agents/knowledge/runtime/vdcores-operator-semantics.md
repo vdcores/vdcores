@@ -557,7 +557,7 @@ Treat the dynamic `GEMV_MMA` family as the current declared MMA GEMV path unless
 
 ### Resident row tasks on Hopper
 
-The prepared control loop installs three host instruction programs on persistent client threads. Each core repeats its program in frame admission order. The Python command registry resolves local leases and callbacks. Explicit waits and signals exchange generation values in the owner-mapped packet. The GPU compute and memory warps interpret the resident instruction image. GPU row operators exchange device-scope sharded counters. [Host instruction interpreter](../../../python/dae/host_vm.py) · [GPU gate](../../../include/dae/dae2.cuh)
+The direct prepared-frame API issues one restart for the resident compute program. The optional callback adapter installs three host instruction programs on persistent client threads. Each core repeats its program in frame admission order. The Python command registry resolves local leases and callbacks. Explicit waits and signals exchange generation values in the owner-mapped packet. The GPU compute and memory warps interpret the resident instruction image. GPU row operators exchange device-scope sharded counters. [Host instruction interpreter](../../../python/dae/host_vm.py) · [GPU gate](../../../include/dae/dae2.cuh)
 
 | Core | Instructions for one admitted frame |
 | --- | --- |
@@ -578,6 +578,8 @@ The UMA lowering can pack 64-row activation panels and model weights in Hopper's
 
 
 ### UMA observation and encoder instructions
+
+`OP_PREPARE_PHILOX` consumes two (seed, base offset) pairs, one for depth and one for action and flow. The binding encodes each draw's increment and CUDA-compatible stride in the instruction descriptor. Three lanes write the 96-byte state table, placing flow after the action draw. The two `OP_FLOW_NOISE` instructions and `OP_DEPTH_RUNS` acquire the producer through the storage dependency. For unseeded public predictions the client reserves the two underlying generator ranges on the host. Once the frame is published, every prediction stage is dispatched by the resident GPU. [Lowering](../../../app/python/uma/observation.py) · [State expansion and Gaussian draws](../../../include/task/flow_prepare.cuh) · [Depth keys](../../../include/task/depth_sample.cuh)
 
 A placed row operator names a contiguous range of physical CTAs. Each participating CTA indexes its work by rank within that range and publishes to the corresponding counter shard. CTAs outside the range proceed through the instruction stream, so independent producers can run concurrently. The first operator that consumes both outputs acquires both sets of counters. [Row execution](../../../include/task/row_tasks.cuh) · [Binding](../../../python/dae/resident.py)
 

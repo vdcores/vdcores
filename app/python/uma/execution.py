@@ -162,6 +162,9 @@ class PreparedSolve:
                 raw_program.idle(RAW_IMAGE, self.ctx[0].device)
                 tasks[:0] = raw_program.tasks
             else:
+                rng_bases = torch.empty_like(
+                    perception.raw.seed_host, device=self.camera.device
+                )
                 self.raw_buffers = tuple(
                     torch.empty_like(x, memory_format=torch.contiguous_format)
                     for x in perception.raw.sources
@@ -176,6 +179,7 @@ class PreparedSolve:
                     mask_plans,
                     dec,
                     skip,
+                    rng_bases,
                 )
                 # All remaining read-only operands are fixed by the binding. The
                 # public frontend refreshes the data-dependent intermediates in situ.
@@ -184,7 +188,7 @@ class PreparedSolve:
                     for x in (
                         *self.raw_buffers,
                         self.camera,
-                        self.perception_buffers[-1],
+                        rng_bases,
                     )
                 }
                 fixed.extend(
@@ -244,7 +248,7 @@ class PreparedSolve:
                 suffix=self.camera is not None,
                 frontend=bool(self.perception_buffers),
                 once=once,
-                external=(*raw_external, self.camera, self.perception_buffers[-1])
+                external=(*raw_external, self.camera, rng_bases)
                 if self.raw_buffers
                 else (),
                 fresh_outputs=bool(self.raw_buffers),

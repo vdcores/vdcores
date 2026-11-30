@@ -4,6 +4,20 @@
 
 namespace row_tasks {
 
+// Build the depth, action and flow states from two (seed, base offset) inputs.
+// The action and flow draws occupy consecutive ranges of the same generator.
+__device__ inline void prepare_philox(const Task &t, float *) {
+  const int bank = threadIdx.x;
+  if (t.rank() == 0 && bank < 3) {
+    const auto *base = t.ptr<unsigned long long>(0) + (bank == 0 ? 0 : 2);
+    auto *state = t.ptr<unsigned long long>(2) + 4 * bank;
+    state[0] = base[0];
+    state[1] = base[1] + (bank == 2 ? t.a[5] : 0);
+    state[2] = t.a[3 + 2 * bank];
+    state[3] = t.a[4 + 2 * bank];
+  }
+}
+
 __device__ inline void flow_noise(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2];
   const float start = __int_as_float(t.a[3]);
