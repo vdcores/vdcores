@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "row_operand.cuh"
 #include <cuda_runtime.h>
 #include <cuda/barrier>
 #include <cuda/ptx>
@@ -13,8 +14,22 @@ constexpr bool dae2LoadInstructions = true;
 
 static constexpr int slotSizeKb = 8;
 static constexpr int numSlots = 24;
-static constexpr int rowDescriptorSlots = 6;
-static constexpr int rowScratchSlots = 9;
+static constexpr int rowDescriptorSlots = 2;
+static constexpr int rowDescriptorBytes = 4096;
+static constexpr int rowCounterShards = 16;
+static constexpr int rowScratchSlots = 12;
+// The binding generation starts at one after a reload. At the restart gate
+// each CTA takes one snapshot for all sharded dependencies in that run.
+__device__ inline unsigned &row_generation() {
+  __shared__ unsigned generation;
+  return generation;
+}
+
+__device__ inline bool &row_binding_reload() {
+  __shared__ bool reload;
+  return reload;
+}
+
 static constexpr int numInsts = dae2LoadInstructions ? 512 : 4096;
 static constexpr int numTmas = 1024;
 static constexpr int numBars = 1024;

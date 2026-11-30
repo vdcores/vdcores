@@ -2,6 +2,10 @@
 #include "dae/context.cuh"
 
 #include <torch/extension.h>
+#include <torch/csrc/autograd/python_variable.h>
+#include <unordered_set>
+#include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cuda.h>            // Driver API
 #include <cuda_runtime.h>
@@ -56,6 +60,102 @@ static cudaDeviceProp current_device_prop() {
   cudaGetDevice(&dev);
   cudaGetDeviceProperties(&prop, dev);
   return prop;
+}
+
+// Read nn.Module registries without constructing Python named-parameter generators
+// for every observation. Include identity, storage and version to detect edits,
+// swaps, .data replacement and registered submodule changes.
+static py::object module_revision(py::object root) {
+  const py::str names[] = {"_modules", "_parameters", "_buffers"};
+  std::vector<py::object> modules{root};
+  std::unordered_set<PyObject*> visited;
+  std::vector<uintptr_t> revision;
+  modules.reserve(256);
+  visited.reserve(256);
+  revision.reserve(8192);
+  for (size_t i = 0; i < modules.size(); ++i) {
+    PyObject *module = modules[i].ptr();
+    if (!visited.insert(module).second) continue;
+    revision.push_back(reinterpret_cast<uintptr_t>(module));
+    for (int j = 0; j < 3; ++j) {
+      auto registry = py::reinterpret_steal<py::object>(PyObject_GetAttr(module, names[j].ptr()));
+      if (!registry) throw py::error_already_set();
+      if (!PyDict_Check(registry.ptr())) throw py::type_error("expected a module registry dict");
+      Py_ssize_t pos = 0;
+      PyObject *name, *value;
+      while (PyDict_Next(registry.ptr(), &pos, &name, &value)) {
+        if (value == Py_None) continue;
+        revision.push_back(reinterpret_cast<uintptr_t>(name));
+        revision.push_back(reinterpret_cast<uintptr_t>(value));
+        if (j == 0) {
+          modules.push_back(py::reinterpret_borrow<py::object>(value));
+        } else {
+          const at::Tensor &tensor = THPVariable_Unpack(value);
+          if (tensor.is_inference()) return py::none();
+          revision.push_back(reinterpret_cast<uintptr_t>(tensor.const_data_ptr()));
+          revision.push_back(tensor._version());
+        }
+      }
+    }
+  }
+  return py::bytes(reinterpret_cast<const char*>(revision.data()), revision.size()*sizeof(uintptr_t));
+}
+
+// Copy a logical strided source to a contiguous IPC operand using DMA alone.
+// Contiguous images require one transfer. Expanded batches copy one image per
+// example. CUDA 2-D copies cover pitched or transposed innermost dimensions.
+static void stage_strided(char *dst, const char *src, const at::Tensor &x, int dim,
+                          int64_t bytes, cudaStream_t stream) {
+  int rank = x.dim();
+  if (!bytes) return;
+  int64_t row = x.element_size();
+  int suffix = rank;
+  while (suffix > dim && (x.size(suffix-1) == 1 || x.stride(suffix-1)*x.element_size() == row)) {
+    row *= x.size(--suffix);
+  }
+  if (suffix == dim) {
+    TORCH_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess,
+                "resident input memcpy failed");
+    return;
+  }
+  if (suffix == dim+1 && x.stride(dim)*x.element_size() >= row) {
+    TORCH_CHECK(cudaMemcpy2DAsync(dst, row, src, x.stride(dim)*x.element_size(), row, x.size(dim),
+                                  cudaMemcpyDeviceToDevice, stream) == cudaSuccess,
+                "resident pitched input memcpy failed");
+    return;
+  }
+  int64_t step = bytes / x.size(dim);
+  for (int64_t i=0; i<x.size(dim); ++i)
+    stage_strided(dst+i*step, src+i*x.stride(dim)*x.element_size(), x, dim+1, step, stream);
+}
+
+static void stage_operands(const std::vector<at::Tensor>& destinations,
+                           const std::vector<at::Tensor>& sources, uint64_t stream) {
+  TORCH_CHECK(sources.size() == destinations.size(), "resident input count changed");
+  for (size_t i=0; i<sources.size(); ++i) {
+    const auto &x = sources[i], &dst = destinations[i];
+    TORCH_CHECK(dst.is_contiguous() && x.sizes() == dst.sizes() && x.device().is_cuda() &&
+                x.device() == dst.device() && x.scalar_type() == dst.scalar_type(),
+                "resident input layout changed");
+    stage_strided(static_cast<char*>(dst.mutable_data_ptr()), static_cast<const char*>(x.const_data_ptr()),
+                  x, 0, x.numel()*x.element_size(), reinterpret_cast<cudaStream_t>(stream));
+  }
+}
+
+// Reserve the same subsequences as consecutive FP32 torch.rand/randn calls.
+static std::vector<uint64_t> reserve_philox(at::Generator generator, int64_t elements, int draws) {
+  TORCH_CHECK(generator.device().is_cuda() && elements > 0 && draws > 0,
+              "expected a CUDA generator and positive draw sizes");
+  const c10::cuda::CUDAGuard guard(generator.device());
+  const auto prop = current_device_prop();
+  const int64_t blocks = std::min<int64_t>((elements + 255) / 256,
+      prop.multiProcessorCount * (prop.maxThreadsPerMultiProcessor / 256));
+  const uint64_t stride = blocks * 256;
+  const uint64_t increment = ((elements - 1) / (4 * stride) + 1) * 4;
+  auto *gen = at::check_generator<at::CUDAGeneratorImpl>(generator);
+  std::lock_guard<std::mutex> lock(gen->mutex_);
+  auto [seed, offset] = gen->philox_engine_inputs(increment * draws);
+  return {seed, offset, increment, stride};
 }
 
 static std::optional<size_t> env_size_t(const char* name) {
@@ -294,6 +394,8 @@ static void cuda_check(cudaError_t err) {
   TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
 }
 
+#include "resident_operands.cuh"
+
 static py::tuple ipc_arena(int64_t bytes) {
   TORCH_CHECK(bytes > 0, "empty IPC arena");
   int device;
@@ -320,6 +422,54 @@ static torch::Tensor map_ipc_arena(py::bytes encoded, int64_t bytes) {
                           torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device));
 }
 
+// Map a process-shared instruction ring into this CUDA context. All tensor
+// views retain the original mmap until the last local reference is dropped.
+static torch::Tensor register_control(torch::Tensor bytes) {
+  TORCH_CHECK(bytes.device().is_cpu() && bytes.is_contiguous() && bytes.dim() == 1 &&
+              bytes.scalar_type() == torch::kUInt8 && bytes.numel() > 0,
+              "expected a shared CPU byte buffer");
+  auto *data = bytes.data_ptr();
+  cuda_check(cudaHostRegister(data, bytes.numel(), cudaHostRegisterMapped));
+  return torch::from_blob(data, bytes.sizes(), [bytes](void *p) { cudaHostUnregister(p); },
+                          bytes.options());
+}
+
+static std::atomic_ref<int32_t> ring_word(torch::Tensor words, int index) {
+  TORCH_CHECK(words.device().is_cpu() && words.is_contiguous() &&
+              words.scalar_type() == torch::kInt32 && index >= 0 && index < words.numel(),
+              "invalid host ring counter");
+  return std::atomic_ref<int32_t>(words.data_ptr<int32_t>()[index]);
+}
+
+// Publish a VM counter only after earlier work on the producer stream. An
+// already-idle stream can publish on the CPU without involving the GPU driver
+// scheduler. A stream memory operation orders outstanding DMA before the store.
+static void publish_on_stream(torch::Tensor words, int index, int value, int64_t stream) {
+  auto word = ring_word(words, index);
+  auto s = reinterpret_cast<cudaStream_t>(stream);
+  auto status = cudaStreamQuery(s);
+  if (status == cudaSuccess) {
+    word.store(value, std::memory_order_release);
+    return;
+  }
+  if (status != cudaErrorNotReady) cuda_check(status);
+  void *mapped;
+  cuda_check(cudaHostGetDevicePointer(&mapped, words.data_ptr<int32_t>() + index, 0));
+  auto result = cuStreamWriteValue32(reinterpret_cast<CUstream>(s),
+                                     reinterpret_cast<CUdeviceptr>(mapped), value, 0);
+  TORCH_CHECK(result == CUDA_SUCCESS, "stream counter publication failed: ", int(result));
+}
+
+// Join a different producer stream through the same system-scope ring word.
+static void wait_on_stream(torch::Tensor words, int index, int value, int64_t stream) {
+  if (ring_word(words, index).load(std::memory_order_acquire) == value) return;
+  void *mapped;
+  cuda_check(cudaHostGetDevicePointer(&mapped, words.data_ptr<int32_t>() + index, 0));
+  auto result = cuStreamWaitValue32(reinterpret_cast<CUstream>(stream),
+                                    reinterpret_cast<CUdeviceptr>(mapped), value, CU_STREAM_WAIT_VALUE_EQ);
+  TORCH_CHECK(result == CUDA_SUCCESS, "stream counter acquisition failed: ", int(result));
+}
+
 static int *host_control(torch::Tensor t) {
   TORCH_CHECK(t.device().is_cpu() && t.is_pinned() && t.is_contiguous() &&
               t.scalar_type() == torch::kInt32 && t.dim() == 1 && t.numel() > 4,
@@ -327,13 +477,13 @@ static int *host_control(torch::Tensor t) {
   return t.data_ptr<int>();
 }
 
-static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tensor m,
+template <bool DescriptorLoads> static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tensor m,
                            torch::Tensor t, torch::Tensor bars, torch::Tensor events,
                            torch::Tensor mailbox, int gate, torch::Tensor epoch, int active_slots, int64_t stream) {
-  TORCH_CHECK(sms > 0 && mailbox.numel() == 4 + sms && gate >= 0 && gate < numInsts,
+  TORCH_CHECK(sms > 0 && mailbox.numel() == (DescriptorLoads ? 10 : 4 + sms) && gate >= 0 && gate < numInsts,
               "invalid resident grid or gate");
-  TORCH_CHECK(epoch.is_cuda() && epoch.numel() == 1 && epoch.scalar_type() == torch::kInt32,
-              "expected one device epoch word");
+  TORCH_CHECK(epoch.is_cuda() && epoch.numel() == (DescriptorLoads ? 2 : 1) && epoch.scalar_type() == torch::kInt32,
+              "invalid resident device counters");
   TORCH_CHECK(active_slots > 0 && active_slots <= numSlots, "invalid descriptor slot count");
   int *mapped;
   cuda_check(cudaHostGetDevicePointer(&mapped, host_control(mailbox), 0));
@@ -345,7 +495,7 @@ static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tens
   cuda_check(launch_resident(sms, shared, check_tensor_ptr<CInst>(c, "compute"),
                              check_tensor_ptr<MInst>(m, "memory"), check_tensor_ptr<CUtensorMap>(t, "tma"),
                              check_tensor_ptr<int>(bars, "bars"), mapped_events,
-                             mapped, gate, epoch.data_ptr<int>(), active_slots, stream));
+                             mapped, gate, epoch.data_ptr<int>(), active_slots, stream, DescriptorLoads));
 }
 
 static void signal_resident(torch::Tensor mailbox, int epoch, int entry, int seed, int records) {
@@ -475,9 +625,29 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             "Launch DAE2 kernel with given parameters");
   m.def("launch_dae_cooperative", &py_launch_dae<true>,
         "Launch a co-resident DAE2 grid asynchronously on the given stream");
+  m.def("reserve_philox", &reserve_philox);
+  m.def("module_revision", &module_revision);
+  m.def("stage_operands", &stage_operands);
   m.def("ipc_arena", &ipc_arena);
   m.def("map_ipc_arena", &map_ipc_arena);
-  m.def("start_resident", &start_resident);
+  m.def("start_resident", &start_resident<false>);
+  m.def("start_resident_rows", &start_resident<true>);
+  m.attr("resident_operand_bytes") = sizeof(resident_operands::Packet);
+  m.attr("resident_packet_done_word") = offsetof(RowOperandPacket, completed) / sizeof(int);
+  m.def("pack_resident_operands", &resident_operands::pack);
+  m.def("resident_packet_address", &resident_operands::mapped_address);
+  m.def("register_control", &register_control);
+  m.def("ring_load", [](torch::Tensor t, int i) {
+    return ring_word(t, i).load(std::memory_order_acquire);
+  });
+  m.def("ring_store", [](torch::Tensor t, int i, int v) {
+    ring_word(t, i).store(v, std::memory_order_release);
+  });
+  m.def("ring_claim", [](torch::Tensor t, int i, int old, int v) {
+    return ring_word(t, i).compare_exchange_strong(old, v, std::memory_order_acq_rel);
+  });
+  m.def("publish_on_stream", &publish_on_stream);
+  m.def("wait_on_stream", &wait_on_stream);
   m.def("signal_resident", &signal_resident);
   m.def("resident_parked", &resident_parked);
   m.def("build_tma_desc", &py_build_tma_desc,

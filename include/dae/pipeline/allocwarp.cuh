@@ -15,11 +15,11 @@ static constexpr uint16_t repeatCountCounterModeFlag = 0x4000U;
 static constexpr uint16_t repeatAccumulateModeFlag = 0x2000U;
 static constexpr uint16_t repeatCounterRegMask = 0x00FFU;
 
-template<typename M2C_Type, typename M2LD_Type>
+template <bool DescriptorLoads = false, typename M2C_Type, typename M2LD_Type>
 __device__ __forceinline__ void allocwarp_execute(
     const int lane_id,
     M2C_Type &m2c, M2LD_Type m2ld[2], const MInst* smem_minsts, int *flags,
-    MInst *st_insts, const void *smem_base, const CUtensorMap *tma_descs, int *bars,
+    MInst *st_insts, void *smem_base, const CUtensorMap *tma_descs, int *bars,
     unsigned entry = 0, int repeat_seed = 0, int *restart_gate = nullptr
 ) {
   static_assert(numSlots < 32, "Too many slots for single warp");
@@ -108,16 +108,22 @@ __device__ __forceinline__ void allocwarp_execute(
         st_insts[di.slot_alloc] = inst;
         m2c.put(alloc_mask);
 
-        LdCmd ld;
-        ld.init(di.slot_alloc, m2c.ptr, inst.opcode);
-
-        curld.put(ld.raw);
-        // TODO(zhiyuang): change the return value of allocate
-
-        // TODO(zhiyuang): double push could be optimize? maybe put the barrier to the last
-        m2c.advance();
-        curld.commit();
-        curld.advance();
+        if constexpr (DescriptorLoads) {
+          auto *dst = static_cast<char *>(smem_base) + di.slot_alloc * rowDescriptorBytes;
+          auto bytes = cuda::aligned_size_t<16>(inst.size);
+          cuda::device::memcpy_async_tx(dst, reinterpret_cast<const char *>(inst.address),
+                                        bytes, m2c.barriers[m2c.ptr]);
+          cuda::device::barrier_expect_tx(m2c.barriers[m2c.ptr], bytes);
+          m2c.commit();
+          m2c.advance();
+        } else {
+          LdCmd ld;
+          ld.init(di.slot_alloc, m2c.ptr, inst.opcode);
+          curld.put(ld.raw);
+          m2c.advance();
+          curld.commit();
+          curld.advance();
+        }
       }
 
       // have to keep this branch
@@ -137,7 +143,7 @@ __device__ __forceinline__ void allocwarp_execute(
           [[fallthrough]];
         case op(OP_TERMINATE): {
           di.pred_continue = false;
-          if (lane_id == 0) {
+          if (!DescriptorLoads && lane_id == 0) {
             m2ld[0].push(SLOT_END);
             m2ld[1].push(SLOT_END);
           }

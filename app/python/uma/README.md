@@ -1,6 +1,6 @@
 # UMA inference on Hopper
 
-UMA calls its policy object an *actor*. The client owns the loaded policy, upstream input conversion, SigLIP2, PointNet++, normalization and output conversion. A separate owner process starts the VDCores grid and installs its static instruction image once. Both processes use the same physical GPU.
+UMA calls the loaded robot policy an *actor*. Its VDCores client accepts camera images, depth, pose and tracked points, plus a motion or language prompt. An external owner launches a persistent grid once on the same GPU. It uses the full grid for observation processing, encoding, flow inference and conversion back to the robot base frame.
 
 Install the tested upstream revision and build the extension from the VDCores root.
 
@@ -11,25 +11,45 @@ python -m pip install -e ../UMA
 make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt
 ```
 
-Start the owner in its own terminal, or under the job supervisor that owns the GPU allocation. Wait for `READY`. The default image has the released model's six decoder pairs. Use `--sms` to set the grid size and `--arena-mib` to size its GPU workspace.
+Start the owner in its own terminal, or under the job supervisor that owns the GPU allocation. Wait for `READY`. The default image has the released model's six decoder pairs. The default row image uses two resident CTAs per H100 SM. Use `--sms` to set the total CTA count and `--arena-mib` to size its GPU workspace.
 
 ```sh
 python -m app.python.uma.worker
 ```
 
-In the inference process, attach the policy and use UMA's usual API. The released checkpoint and SigLIP2 weights download on first use. Set the same `VDCORES_SOCKET` in both processes to choose a different Unix socket.
+In the inference process, attach the loaded policy and pass the raw observation to its method. The released checkpoint and SigLIP2 weights download on first use. Set `VDCORES_ENDPOINT` in both processes to choose a different discovery path for the shared command ring. The worker also accepts `--endpoint`. The older `VDCORES_SOCKET` environment variable is an alias for the path.
 
 ```python
-from uma.inference import load_model, predict
+from uma.inference import load_model
 from app.python.uma.backend import VDCoresActor
 
 policy = VDCoresActor(load_model(device="cuda"))
-result = predict(policy, observation, motion_prompt, seed=0)
+result = policy.predict(observation, motion_prompt, seed=0)
 ```
 
-Each prediction stages fresh masks, context, model operands and initial action and flow into a CUDA IPC workspace. The client signals one restart. The resident prefix computes isolated context K/V once per layer, then the same instruction body advances all flow steps. A single memory instruction, `BarrierThenJumpTo`, drains the prior execution, publishes completion and waits for a new generation. The client retrieves the result before releasing the workspace. Stopping the owner while parked retires the grid.
+For a control loop with a fixed model and sensor layout, call `policy.prepare` once. It binds the model and creates observation, prompt and output views for each of eight GPU ring slots. Capture directly into these views. Each submission signals one complete prediction on the existing grid.
 
-The client caches the most recent shape binding and its CUDA operand-preparation graph. A different batch size, flow-row extent, cache mode, timestep setup or decoder rebinds data to the same instruction image. The task-latent API uses the supplied or learned latent and clips velocity to ±2. Public `predict` uses the specification encoder and raw velocity. Both support fresh observations and noise at each execution.
+```python
+program = policy.prepare(example_observation, **example_prompt)
+with program.frame(consumer_stream=controller.stream) as frame:
+    camera.write_into(frame.observation, frame.prompts)
+    frame.publish(camera.stream)
+    result = frame.submit(seed=seed)
+    with torch.cuda.stream(controller.stream):
+        controller.consume(result["actions"], result["future_points"])
+```
+
+Here `camera` and `controller` are application adapters. The producer fills every present observation and tensor-valued prompt field, including the reference image and depth for a motion prompt. A separate producer stream publishes readiness with `frame.publish(stream)`. Writes on the submission stream are already ordered. The terminal GPU instruction publishes completion for the controller stream, which can queue its reads immediately. Context exit returns the slot to the ring after those reads. A ninth producer waits when all eight slots are leased. With no consumer stream, submission returns after completion. Set the owner's `--frame-mib` to choose each slot's capacity.
+
+Prepare a new handle after changing weights, model settings, input shapes, sensor presence or language text. Observation, motion prompt and seed values may change each iteration. The dynamic `policy.frame()` and `predict(..., frame=frame)` API accepts input views allocated with `frame.empty(shape, dtype)` and checks the model on each call. For callers that pass ordinary tensors, `predict` stages the inputs and returns independently owned results.
+
+The host reserves RNG offsets and sends 96 bytes of Philox state in the operand packet. The grid builds noise, image and geometric features, task tokens, attention masks and per-layer context K/V. It advances all ten Euler steps and converts the results into the robot base frame. Sharded device counters release dependent operations. One terminal `BarrierThenJumpTo` publishes the completed generation and parks the grid for the next restart.
+
+The owner keeps one instruction image for both motion and language. The client binds weights and descriptors when the shape, prompt or model changes. New text is tokenized on the CPU. The owner runs the text transformer on the first execution of that binding and reuses its result on subsequent executions. Switching clients reloads the binding and recomputes its cached text.
+
+The integrated path covers the released SigLIP2 policy with CUDA uint8 RGB and FP32 observation fields. The upstream function `uma.inference.predict(policy, ...)` remains available for clients using upstream preprocessing and its camera-frame flow contract. Other encoder or input formats can also use the compatibility path. The task-latent API accepts a supplied or learned latent and clips velocity to ±2.
+
+The released 384-channel inference decoder uses scaled FP16 internal panels for the transformer projections and attention, with FP32 accumulation, softmax, residuals and Euler state. Token encoder and decoder projections use the FP32/TF32 path. The binding checks weight, normalization and projected activation bounds across all timesteps before selecting scaled operands. Unsupported shapes and out-of-range parameters use the FP32/TF32 path. Select it explicitly with `FlowExecutor(precision="tf32")`. Both VDCores and the matched CUDA Graph expose these settings.
 
 ## Verification and timing
 
@@ -37,19 +57,26 @@ Run these commands sequentially. `check_resident.py` starts its own small test o
 
 ```sh
 python tests/script/check_resident.py
-python -m app.python.uma.verify ../UMA/examples/sample_insertion.npz --uncached --check-latent --check-refresh
+python -m app.python.uma.verify ../UMA/examples/sample_insertion.npz --uncached --check-latent --check-refresh --check-missing-sensors --rng-cases 32
+python -m app.python.uma.verify ../UMA/examples/sample_insertion.npz --check-frames
 python -m app.python.uma.bench_flow ../UMA/examples/sample_insertion.npz --count-launches
 ```
+
+Use `--check-frame-upstream` to check changed scenes and strided crops against upstream, including the batch-one motion crop at seed 6. The frame checks also compare the dynamic and prepared ring paths with staged VDCores output bit for bit, across slot wrap and shape changes.
 
 For the three-way comparison, run the upstream and graph controls on an idle GPU. Start the owner for the VDCores measurement. Each command runs the full public predictor and reports the first prediction, warm wall-clock samples and separately instrumented phases.
 
 ```sh
-python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz upstream --save /tmp/uma-reference.npz
-python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz upstream-cudagraph --reference /tmp/uma-reference.npz
-python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz cudagraph --reference /tmp/uma-reference.npz
-python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz vdcores --reference /tmp/uma-reference.npz
+python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz upstream --repeats 21 --save /tmp/uma-reference.npz
+python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz cudagraph --repeats 21 --reference /tmp/uma-reference.npz
+python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz cudagraph --batch-views --repeats 21 --reference /tmp/uma-reference.npz
+python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz vdcores --repeats 21 --reference /tmp/uma-reference.npz
+python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz vdcores --resident-frame --repeats 21 --reference /tmp/uma-reference.npz
+python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz vdcores --prepared-frame --repeats 21 --reference /tmp/uma-reference.npz
 ```
 
-The `upstream-cudagraph` control captures the released decoder and Euler recurrence. The `cudagraph` control replays the same cached model computation as VDCores using cuBLAS, FlexAttention and compiled elementwise operations. All three optimized clients capture the upstream image conversion and context encoder and supply fresh images, masks and RNG draws at each call. Coordinates are checked to 1 mm per component and rotation-6D and gripper channels to 0.01. [Dependency audit and measurements](../../../agents/knowledge/uma/inference.md)
+For a prepared frame, `warm_ms` times submission through completed GPU output. On the dedicated benchmark owner, `ring_loop_ms` also includes slot acquisition, a separate producer stream publishing readiness, and a separate consumer stream releasing the slot. Every slot holds the recorded sample before this second measurement. The benchmark reports one-time preparation and fixture loading separately. Add `--stream-completion` to time completed output on the calling CUDA stream for upstream, CUDA Graph and VDCores. By default the populated-input wall samples synchronize the client device. The matched graph uses cuBLAS, FlexAttention and compiled elementwise operations. `--batch-views` additionally batches the upstream SigLIP camera calls. `upstream-cudagraph` captures the released decoder and Euler recurrence. For the second benchmark case, add `--batch 2 --language 'insert the key' --seed 7` to each command and use a separate reference file. Set the OpenMP, MKL and OpenBLAS thread counts to four to reproduce the comparison. [Integrated prediction measurements and stage timings](../../../agents/knowledge/uma/full-gpu-port.md)
 
-For operator attribution, run `python -m app.python.uma.profile_solve SAMPLE BACKEND`, where `BACKEND` is `upstream`, `vdcores` or `cudagraph`. The upstream and graph controls use CUPTI. The resident path records per-CTA task timestamps. The published primary comparison uses `--repeats 21` and sets `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `OPENBLAS_NUM_THREADS` to 4. The benchmark also accepts `--batch`, `--language`, `--no-wrist` and `--seed`.
+To measure the resident vision, geometry, decoder and output stages, add `--resident-phases` in a separate benchmark run. Its trace transfers affect wall time. The `resident_executor_wall_ms` interval includes execution of the whole resident program. The `gpu_ms` interval uses the timestamps inside the resident grid.
+
+For decoder-only profiling, run `python -m app.python.uma.profile_solve SAMPLE BACKEND` or `python -m app.python.uma.bench_flow SAMPLE --backend BACKEND --precision scaled_fp16 --repeats 31`. The prepared device interval covers the context prefix and Euler loop. The public benchmark measures from raw observation to both returned tensors. [Prepared-solve measurements](../../../agents/knowledge/uma/inference.md#optimized-resident-comparison-on-h100)

@@ -49,11 +49,13 @@ cudaError_t launch_dae(
 }
 
 cudaError_t launch_resident(int sms, size_t shared, CInst *c, MInst *m, CUtensorMap *t,
-                            int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots, int64_t stream) {
-  auto status = cudaFuncSetAttribute(dae2_resident, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
+                            int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots, int64_t stream, bool descriptor_loads) {
+  const auto kernel = descriptor_loads ? dae2_resident_rows : dae2_resident;
+  const int threads = descriptor_loads ? 160 : numThreads;
+  auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
   if (status != cudaSuccess) return status;
   void *args[] = {&c, &m, &t, &bars, &events, &control, &gate, &device_epoch, &active_slots};
-  return cudaLaunchCooperativeKernel(reinterpret_cast<void *>(dae2_resident), sms, numThreads,
+  return cudaLaunchCooperativeKernel(reinterpret_cast<void *>(kernel), sms, threads,
                                      args, shared, reinterpret_cast<cudaStream_t>(stream));
 }
 

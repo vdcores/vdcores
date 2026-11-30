@@ -24,7 +24,7 @@ static __device__ __forceinline__ void * align_to(void *ptr, size_t align) {
 
 // TODO(zhiyuang): decide this maxnreg size.
 // Also with setnreg for computation and memory separately?
-template<bool Resident>
+template<bool Resident, bool DescriptorLoads = false>
 static __device__ __forceinline__ void run_dae2(
   const CInst* __restrict__ compute_instructions,
   const MInst* __restrict__ memory_instructions,
@@ -48,15 +48,16 @@ static __device__ __forceinline__ void run_dae2(
   // local datastructures
   if constexpr (dae2LoadInstructions) {
     __shared__ CInst smem_cinsts[numInsts];
-    __shared__ MInst smem_minsts[numInsts];
+    constexpr int memory_slots=DescriptorLoads ? 8 : numInsts;
+    __shared__ MInst smem_minsts[memory_slots];
 
     for (int i = thread_id; i < numInsts; i += blockDim.x) {
       smem_cinsts[i] = compute_instructions[sm_id * numInsts + i];
-      smem_minsts[i] = memory_instructions[sm_id * numInsts + i];
+      if(i<memory_slots) smem_minsts[i] = memory_instructions[sm_id * numInsts + i];
     }
 
     cinsts = smem_cinsts;
-    minsts = smem_minsts;
+    minsts = DescriptorLoads && first_gate>=memory_slots ? memory_instructions + sm_id*numInsts : smem_minsts;
   } else {
     cinsts = compute_instructions + sm_id * numInsts;
     minsts = memory_instructions + sm_id * numInsts;
@@ -74,9 +75,32 @@ static __device__ __forceinline__ void run_dae2(
     if constexpr (Resident) {
       const MInst restart = minsts[gate];
       if (thread_id == 0) {
-        cuda::atomic_ref<int, cuda::thread_scope_system> ack(control[4 + sm_id]);
         cuda::atomic_ref<int, cuda::thread_scope_system> request(control[0]);
-        ack.store(epoch, cuda::memory_order_release);
+        if constexpr (DescriptorLoads) {
+          // Every CTA has fenced its frame writes at the terminal instruction.
+          // The last arrival publishes one completion word for the consumer.
+          cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(device_epoch[1]);
+          if (arrivals.fetch_add(1, cuda::memory_order_acq_rel) == gridDim.x - 1) {
+            arrivals.store(0, cuda::memory_order_relaxed);
+            const bool direct = epoch && control[6];
+            if (direct) {
+              uintptr_t address = uint32_t(control[7]) | (uint64_t(uint32_t(control[8])) << 32);
+              auto *packet = reinterpret_cast<RowOperandPacket *>(address);
+              cuda::atomic_ref<int, cuda::thread_scope_system>(packet->completed)
+                  .store(epoch, cuda::memory_order_release);
+            }
+            cuda::atomic_ref<int, cuda::thread_scope_system>(control[4])
+                .store(epoch, cuda::memory_order_release);
+            if (direct) {
+              // Scratch is reusable now, independently of the consumer stream.
+              cuda::atomic_ref<int, cuda::thread_scope_system>(control[9])
+                  .store(0, cuda::memory_order_release);
+            }
+          }
+        } else {
+          cuda::atomic_ref<int, cuda::thread_scope_system>(control[4 + sm_id])
+              .store(epoch, cuda::memory_order_release);
+        }
         cuda::atomic_ref<int, cuda::thread_scope_device> wake(*device_epoch);
         int next = epoch;
         if (sm_id == 0) {
@@ -94,7 +118,16 @@ static __device__ __forceinline__ void run_dae2(
       compute_entry = restart.coords[1] + control[1];
       loop_seed = control[2];
       records = control[3];
-      if (thread_id == 0) gate = -1;
+      if (thread_id == 0) {
+        gate = -1;
+        if constexpr (DescriptorLoads) {
+          const int *invocation = control + 5;
+          row_generation() = invocation[0];
+          row_binding_reload() = (loop_seed & (1 << 18)) != 0;
+          uintptr_t address = uint32_t(invocation[2]) | (uint64_t(uint32_t(invocation[3])) << 32);
+          row_packet() = reinterpret_cast<const RowOperand *>(address);
+        }
+      }
       __syncthreads();
     }
     // intermidate insts
@@ -153,7 +186,12 @@ static __device__ __forceinline__ void run_dae2(
       CInst inst;
       uint32_t pc = compute_entry;
       uint32_t count[numComputeLoopCounters] = {};
-      count[0] = loop_seed;
+      count[0] = loop_seed & 0xffff;
+      if constexpr (DescriptorLoads) {
+        // A count of one falls through LoopC(2, target), a zero takes the branch.
+        count[1] = (loop_seed >> 16) & 1;
+        count[2] = (loop_seed >> 17) & 1;
+      }
       bool finish = false;
 
       while (!finish) {
@@ -185,11 +223,15 @@ static __device__ __forceinline__ void run_dae2(
 
       // TODO(zhiyuang): change this to threadIdx.x predicates. will be faster than lane_id based?
       if (warp_id == 0) {
-        allocwarp_execute(
+        allocwarp_execute<DescriptorLoads>(
           lane_id,
           m2c, m2ld, minsts, &slot_avail,
           st_insts, smem_base, tma_descs, bars, memory_entry, records, Resident ? &gate : nullptr
         );
+        if constexpr(DescriptorLoads) {
+          // The row image has no global stores in its memory program. Drain the compute terminator.
+          if (!lane_id) c2m.pop();
+        }
       } else if (warp_id == 1) {
         if (lane_id == 0) {
           stwarp_execute_singlethread(
@@ -230,5 +272,14 @@ static __global__ void dae2(const CInst *c, const MInst *m, const CUtensorMap *t
 
 static __global__ void dae2_resident(const CInst *c, const MInst *m, const CUtensorMap *t,
                                      int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots) {
+  row_tasks::initialize_stages();
+  __syncthreads();
   run_dae2<true>(c, m, t, bars, events, control, gate, device_epoch, active_slots);
+}
+
+static __global__ __launch_bounds__(160,2) void dae2_resident_rows(const CInst *c, const MInst *m, const CUtensorMap *t,
+                                     int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots) {
+  row_tasks::initialize_stages();
+  __syncthreads();
+  run_dae2<true,true>(c, m, t, bars, events, control, gate, device_epoch, active_slots);
 }

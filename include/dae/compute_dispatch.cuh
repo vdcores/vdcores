@@ -8,6 +8,14 @@
 #include "task/rms_norm.cuh"
 #include "task/silu.cuh"
 #include "task/row_tasks.cuh"
+#include "task/uma_rows.cuh"
+#include "task/pointnet.cuh"
+#include "task/point_geometry.cuh"
+#include "task/depth_sample.cuh"
+#include "task/flow_prepare.cuh"
+#include "task/uma_observation.cuh"
+#include "task/prompt.cuh"
+#include "task/row_mask.cuh"
 #include "task/wgmma.cuh"
 
 #include <type_traits>
@@ -38,19 +46,119 @@ static __device__ __forceinline__ void dae_ignore(Args const &...) {}
 #define DAE_UNUSED(...) dae_ignore(__VA_ARGS__)
 
 DAE_COMPUTE_OP_HANDLER(OP_TILED_LINEAR_TF32) {
-  row_tasks::execute<row_tasks::linear>(smem_base, m2c, c2m);
+  row_tasks::execute<row_tasks::linear>(smem_base, m2c, c2m, inst);
 }
 
 DAE_COMPUTE_OP_HANDLER(OP_ROW_LAYERNORM_AFFINE_F32) {
-  row_tasks::execute<row_tasks::norm>(smem_base, m2c, c2m);
+  row_tasks::execute<row_tasks::norm>(smem_base, m2c, c2m, inst);
 }
 
 DAE_COMPUTE_OP_HANDLER(OP_MASKED_AXPY_F32) {
-  row_tasks::execute<row_tasks::combine>(smem_base, m2c, c2m);
+  row_tasks::execute<row_tasks::combine>(smem_base, m2c, c2m, inst);
 }
 
 DAE_COMPUTE_OP_HANDLER(OP_MASKED_ATTENTION_D32_F32) {
-  row_tasks::execute<row_tasks::attention>(smem_base, m2c, c2m);
+  row_tasks::execute<row_tasks::attention>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_PATCHIFY_RGB_F32) {
+  row_tasks::execute<row_tasks::vision_patchify>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_SAMPLE_PATCHES_F32) {
+  row_tasks::execute<row_tasks::vision_sample>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_DENSE_ATTENTION_D64_F32) {
+  row_tasks::execute<row_tasks::vision_attention>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_UMA_OUTPUT_F32) {
+  row_tasks::execute<row_tasks::uma_output>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_WRIST_CONTEXT_F32) {
+  row_tasks::execute<row_tasks::wrist_context>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_POINT_CONTEXT_F32) {
+  row_tasks::execute<row_tasks::point_context>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_OBSERVATION_IMAGE) {
+  row_tasks::execute<row_tasks::observation_image>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_OBSERVATION_CAMERA) {
+  row_tasks::execute<row_tasks::observation_camera>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_OBSERVATION_MOTION) {
+  row_tasks::execute<row_tasks::observation_motion>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_OBSERVATION_STATE) {
+  row_tasks::execute<row_tasks::observation_state>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_OBSERVATION_VALID) {
+  row_tasks::execute<row_tasks::observation_valid>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_FLOW_NOISE) {
+  row_tasks::execute<row_tasks::flow_noise>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_FLOW_INPUTS) {
+  row_tasks::execute<row_tasks::flow_inputs>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_DEPTH_RUNS) {
+  row_tasks::execute<row_tasks::depth_runs>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_DEPTH_MERGE) {
+  row_tasks::execute<row_tasks::depth_merge>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_DEPTH_POINTS) {
+  row_tasks::execute<row_tasks::depth_points>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_POINT_FARTHEST) {
+  row_tasks::execute<row_tasks::point_farthest>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_POINT_PROJECT) {
+  row_tasks::execute<row_tasks::point_project>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_POINT_NEIGHBORS) {
+  row_tasks::execute<row_tasks::point_neighbors>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_POINT_GROUP_F32) {
+  row_tasks::execute<row_tasks::point_group>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_POINT_MAX_F32) {
+  row_tasks::execute<row_tasks::point_max>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_PROMPT_ATTENTION_D64) {
+  row_tasks::execute<row_tasks::prompt_attention>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_PROMPT_LAYOUT) {
+  row_tasks::execute<row_tasks::prompt_layout>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_ROW_MASK_WORDS) {
+  row_tasks::execute<row_tasks::mask_words>(smem_base, m2c, c2m, inst);
+}
+
+DAE_COMPUTE_OP_HANDLER(OP_ROW_MASK_PANELS) {
+  row_tasks::execute<row_tasks::mask_panels>(smem_base, m2c, c2m, inst);
 }
 
 DAE_COMPUTE_OP_HANDLER(OP_DUMMY) {

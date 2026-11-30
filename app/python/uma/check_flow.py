@@ -130,6 +130,18 @@ def main():
         previous = plans
     print("Both resident and CUDA Graph bindings read changed observations and masks.")
 
+    # A projection change invalidates cached QKV, conditioning and resident operands.
+    dec.layers_keypoint[0].attention.v_proj.weight.add_(0.05)
+    ref = reference(context, obs)
+    for backend, old in zip((executor, graph), previous, strict=True):
+        got = backend.run(dec, context, obs, 0.375, 4, True, None)
+        assert backend.plan is not old
+        for key in ("action", "flow"):
+            torch.testing.assert_close(
+                got[key]["token_data"], ref[key]["token_data"], atol=0.002, rtol=0.002
+            )
+    print("Both backends rebuilt their static operands after a weight update.")
+
 
 if __name__ == "__main__":
     main()

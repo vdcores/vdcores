@@ -1,5 +1,8 @@
 # UMA inference on VDCores
 
+The current raw-observation implementation moves the complete released policy into one owner generation. The decoder and earlier integration measurements below describe the preceding implementation. [Integrated path, timings and source map](full-gpu-port.md)
+
+
 Source revision [b847c188](https://github.com/realquantumcookie/UMA/tree/b847c1887226cdc4232eb831cb26db83d6895a8d). The target is the public `uma.inference.predict` path with the released configuration.
 
 - `predict → predict_executable_action → get_output_with_nets` selects the requested weights, converts images, normalizes, samples initial noise, and runs the scene/wrist/specification encoder once. SigLIP2 patch features feed PointNet++ fusion. The original camera transforms, RNG, sampling order and postprocessing belong at the boundary. The separate task-latent API clamps velocity to ±2. The public predictor uses the raw velocity.
@@ -17,7 +20,78 @@ A client binds the decoder, shapes and step configuration once and refreshes obs
 
 The same program serves the actor's `get_output_and_task_latent` entry point. This path supplies all-valid learned or caller-provided specification tokens and clamps the flow and action velocities to ±2 before scaling by dt. The generic masked AXPY descriptor accepts optional bounds on its value operand. The recorded sample passed for both the learned non-EMA latent and a supplied motion latent with EMA, with identical returned latents and at most 0.37 mm component error across the full action and flow tensors.
 
-## H100 resident comparison
+### Frontend and resident handoff
+
+Image conversion replays in the inference process. The caller stream normalizes action and flow tokens and draws their initial noise. The encoder stream waits for conversion and reads the converted observation from the same GPU buffers. The caller stream waits for the encoder before preparing solve operands from the encoded features, token IDs, masks and noisy state. Within the client these dependencies use CUDA stream ordering. [Frontend scheduling](../../../app/python/uma/backend.py#L75)
+
+The producer reserves the shared workspace using an atomic counter, writes the frame operand packet, and publishes an epoch directly to the resident gate on its CUDA stream. At the terminal gate, the last CTA publishes one completion epoch. A declared consumer stream waits on that word and reads the output in the frame. The independent owner supervises mapping and kernel lifetime. The consumer releases its data slot after its last read. [Host ring](../../../python/dae/host_ring.py) · [Client protocol](../../../python/dae/resident.py) · [Restart gate](../../../include/dae/dae2.cuh)
+
+
+For the released motion sample, image conversion runs SigLIP2 on the camera images and samples the depth-derived point cloud. `UMAContextEncoder.forward` then fuses scene geometry and patch features through PointNet++, projects wrist patches, and encodes the task specification. Its 128 scene, 196 wrist and 16 specification tokens condition all ten decoder steps. [Image conversion](https://github.com/realquantumcookie/UMA/blob/b847c1887226cdc4232eb831cb26db83d6895a8d/uma/policy/input_output.py#L1685) · [Context encoder](https://github.com/realquantumcookie/UMA/blob/b847c1887226cdc4232eb831cb26db83d6895a8d/uma/policy/masked_policy.py#L377)
+
+A batch-one H100 control used one warmed matched-graph client and measured it before, during and after a second process parked the resident grid. Median frontend wall times over 21 calls were 9.20 / 19.83 / 9.19 ms. In separate 21-call CUDA-event measurements, conversion with its input copies took 4.50 / 9.11 / 4.50 ms and the context encoder replay took 3.55 / 5.84 / 3.54 ms. The owner served zero executions. The stream intervals can overlap and include GPU scheduling delays.
+
+The integrated public benchmark covers these encoder and output stages inside the resident kernel and compares both camera-view graph configurations. [Measurements](full-gpu-port.md)
+
+## Optimized resident comparison on H100
+
+Resident VDCores reduced the prepared ten-step device solve by **21.0% at batch one** and **26.1% at batch two** against the fastest accuracy-checked CUDA Graph. The matched graph completed the full public prediction sooner in both cases. Its encoder and host-observed solve boundary account for most of that difference.
+
+The primary measurements ran sequentially in fresh processes on one NVIDIA H100 80 GB HBM3 with 132 SMs, PyTorch 2.14.1+cu130, four OpenMP/MKL/OpenBLAS threads and warm on-disk caches. Both cases used the recorded insertion observation, released EMA checkpoint `9cc9b51d`, SigLIP2 revision `75de2d55` and ten Euler steps. B=1 used the motion prompt and seed 0. B=2 repeated the observation with the language prompt “insert the key” and seed 7. The owner stopped before the graph and eager controls ran. [Public predictor benchmark](../../../app/python/uma/bench_prediction.py) · [Prepared-solve benchmark](../../../app/python/uma/bench_flow.py)
+
+| Prepared solve, ms | B=1 device median (p10–p90) | B=2 device median (p10–p90) | Host wall time, B=1 / B=2 |
+| --- | ---: | ---: | ---: |
+| VDCores, TF32 | 12.394 (12.38–12.40) | 14.447 (14.44–14.46) | 20.94 / 23.04 |
+| VDCores, scaled FP16 | 7.315 (7.31–7.32) | 9.171 (9.17–9.18) | 15.73 / 17.64 |
+| CUDA Graph, TF32 | 11.296 (11.28–11.31) | 17.260 (17.25–17.27) | 13.20 / 19.33 |
+| CUDA Graph, scaled FP16 | 9.263 (9.26–9.28) | 12.412 (12.40–12.43) | 11.13 / 14.48 |
+
+Each prepared run took four warmups, 31 synchronized host measurements and 31 device measurements. Each invocation restores the same encoded observation and initial noise. The GPU interval covers the context prefix and all ten steps. VDCores uses the first CTA’s restart timestamp through the last compute completion. Graph replay uses CUDA events. Host timing includes refreshing inputs, preparing operands and returning results. The matched graph uses the same mask topology, context reuse and conditioning, with query rows grouped by axis, 64-row FlexAttention blocks, cuBLAS and compiled row operations.
+
+| Public predictor, ms (B=1 / B=2) | Warm wall | Warm p10–p90 | Inputs and EMA | Images, noise and encoder | Host solve boundary | Device solve | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Released upstream | 331.65 / 338.43 | 318.99–344.20 / 314.63–364.22 | 1.72 / 1.81 | 31.81 / 32.44 | 294.83 / 296.86 | — | 2.07 / 2.15 |
+| Released decoder graph | 44.23 / 58.71 | 43.74–50.63 / 57.80–68.94 | 1.71 / 1.80 | 9.30 / 11.10 | 30.95 / 43.87 | 30.78 / 43.68 | 2.09 / 2.13 |
+| Matched graph, TF32 | 26.64 / 35.56 | 26.42–34.34 / 35.12–36.67 | 1.63 / 1.79 | 9.36 / 11.13 | 14.02 / 20.36 | 12.03 / 18.02 | 1.92 / 2.28 |
+| Matched graph, scaled FP16 | 25.05 / 30.93 | 24.75–32.69 / 30.15–38.89 | 1.57 / 1.53 | 9.37 / 10.74 | 12.05 / 15.36 | 10.03 / 13.19 | 1.82 / 1.94 |
+| Resident VDCores, scaled FP16 | 36.13 / 42.06 | 35.95–49.18 / 39.52–45.83 | 2.50 / 2.51 | 19.83 / 21.52 | 15.96 / 17.83 | 7.35 / 9.24 | 4.99 / 5.00 |
+
+Warm wall times use eleven calls after the first prediction. The synchronized phases use eleven additional calls and have different overlap. Public and prepared benchmarks generate their seeded inputs through separate entry points. The released-decoder graph replays the original ten upstream forwards and Euler updates. Its public outputs matched upstream exactly in both cases. Upstream eager’s host solve boundary includes Python submissions and GPU scheduling gaps. Its separate CUPTI activity sum appears below.
+
+On the resident public path, operand refresh measured **1.94 / 1.93 ms**, staging into the shared workspace **0.033 / 0.042 ms**, signal through acknowledgment **7.66 / 9.52 ms** and result retrieval **0.008 / 0.008 ms**. The signal interval includes the device solve. The matched graph’s input refresh measured 0.98 / 1.06 ms. The resident frontend and output also run in the inference process while a separate CUDA context owns the grid. The parked-owner control in the historical comparison below measured the cost of that arrangement on this host.
+
+| First use, seconds (B=1 / B=2) | Model and sample load | First prediction after load | Solve binding inside first prediction |
+| --- | ---: | ---: | ---: |
+| Released upstream | 2.25 / 2.16 | 5.15 / 4.98 | — |
+| Released decoder graph | 2.13 / 2.25 | 5.57 / 5.72 | 1.95 / 2.00 |
+| Matched graph, TF32 | 2.21 / 2.41 | 7.74 / 8.10 | 3.74 / 4.41 |
+| Matched graph, scaled FP16 | 2.82 / 2.40 | 8.23 / 9.85 | 4.62 / 6.00 |
+| Resident VDCores, scaled FP16 | 5.96 / 5.82 | 4.57 / 4.27 | 0.12 / 0.15 |
+
+Owner initialization from listener creation to a parked cooperative grid took 948 ms. One owner launch served 318 restarts across both batch sizes, both precisions and the profiling clients. A separate public TF32 validation on a second H100 measured 41.54 / 47.40 ms wall time and 12.33 / 14.39 ms device time. All TF32 and scaled public controls passed the upstream output checks.
+
+### Operator profile and optimization
+
+| Attribution, ms (B=1 / B=2) | Released CUDA activities | Resident critical time | Matched graph CUDA activities |
+| --- | ---: | ---: | ---: |
+| Attention | 7.10 / 12.60 | 1.58 / 2.22 | 4.39 / 5.78 |
+| Projections and GEMV | 9.34 / 10.22 | 4.86 / 5.84 | 2.84 / 3.52 |
+| LayerNorm and fused row work | 1.00 / 1.56 | 0.87 / 1.15 | 0.80 / 0.95 |
+| Other | 12.52 / 18.04 | 0.09 / 0.10 | 1.53 / 2.73 |
+| Total attributed | 29.98 / 42.43 | 7.40 / 9.30 | 9.56 / 12.97 |
+| Device activities or resident row tasks | 6280 / 6420 | 1039 / 1039 | 1755 / 1825 |
+
+CUPTI sums the durations of named CUDA activities. Resident attribution assigns the increase in the latest CTA completion timestamp to each row task and includes dependency waits. VDCores fuses GELU and gated residuals with projections. The batch-one profiles used the primary H100. The batch-two eager and matched-graph profiles used a separate allocated H100 of the same model. Profiles run separately from latency sampling. [Operator profiler](../../../app/python/uma/profile_solve.py)
+
+The previous resident image took 19.24 / 30.19 ms. Profiling led to grouped tensor-map loads, packed activation and weight panels, register-source attention, and fused projection stores. The final row image runs two CTAs per SM, loads 24 descriptors per transfer, and spreads completion counts over 16 shards. When the required CTAs fit concurrently, two CTAs divide a head’s key panels and combine FP32 online-softmax partials. Scaled FP16 panels retain FP32 accumulation, normalization, residuals and Euler state. The binding checks the decoder’s range before selecting scaled operands. Both backends expose the TF32 control for comparison at FP32 operand storage.
+
+During tuning, sorting rows and changing FlexAttention’s block size reduced the batch-one TF32 graph from 14.08 to 11.30 ms. For the resident kernel, a per-CTA trace of the original scaled MLP expansion attributed 7.39 µs to its output epilogue, 1.95 µs to acquiring operands and 1.79 µs to the remaining matrix work. The optimized one-partition implementation measured 7.67 / 9.45 ms. Splitting eligible attention heads, increasing descriptor packing and reducing the grouped projection code size produced the final timings above. These tuning runs used separate H100 allocations. The primary table compares the final configurations on the same board.
+
+### Accuracy and restart verification
+
+Against the released predictor, maximum future-point component errors were 0.729 mm for motion and 0.150 mm for batch-two language. With the wrist omitted, the maximum was 0.729 mm. Action position and future points were checked to 1 mm per component, and rotation-6D and gripper channels to 0.01. Cached and uncached context, refreshed inputs on one binding, learned and supplied latents, and weight changes passed. CUPTI recorded zero client DAE2 launches and one owner generation advance for one solve. Compute Sanitizer memcheck reported zero errors for 17 restarts, including alternating bindings and packed-projection bounds. A second memcheck run exercised both halves of attention with empty, one-panel, dense and partial masks across five consecutive restarts. [Model validation](../../../app/python/uma/verify.py) · [Resident regression](../../../tests/script/check_resident.py)
+
+## Historical resident comparison at `79f57a39`
 
 The released checkpoint was EMA revision `9cc9b51d` and SigLIP2 was revision `75de2d55`. [UMA checkpoint](https://huggingface.co/quantumcookie/UMA/tree/9cc9b51d03228d27ed3af9e1cfac45461e2c1881)
 
@@ -40,7 +114,7 @@ The released-graph control replays the original decoder forwards and ten masked 
 
 The VDCores owner took 316 ms from listener creation to a parked grid after building the opcode sequence. One cooperative launch served 43 predictions, including first call, 21 warm calls and 21 phase-timing calls. The owner loaded a 79-task prefix and a 96-task body whose descriptors change by flow step. The resident device interval starts when the first CTA resumes and ends when the last compute group finishes. Median host signal through all acknowledgments was 19.93 ms. Client CUDA events measured 3.14 ms refreshing operands, 0.65 ms staging the IPC workspace and 0.009 ms retrieving outputs. The host solve boundary also includes the shape check, stream synchronization, socket handoff and result handling.
 
-VDCores was 6.41× faster than released upstream end to end. It took 5.17 ms longer than the released-graph control end to end, while completing the device solve 11.54 ms sooner. The matched graph led VDCores by 18.70 ms end to end and by 4.55 ms on the device solve. A separate control ran the matched graph while an unused VDCores owner stayed parked on the GPU. Warm wall time rose from 30.58 to 57.85 ms, encoder time from 9.18 to 19.82 ms and graph solve time from 14.69 to 31.94 ms. The VDCores client measured 19.79 ms for the same encoder. This isolates the cost of keeping a second GPU context active on this host. NVIDIA documents time-slicing across CUDA contexts without MPS. [NVIDIA MPS architecture](https://docs.nvidia.com/deploy/mps/latest/architecture.html)
+VDCores was 6.41× faster than released upstream end to end. It took 5.17 ms longer than the released-graph control end to end, while completing the device solve 11.54 ms sooner. The matched graph led VDCores by 18.70 ms end to end and by 4.55 ms on the device solve. A separate control ran the matched graph while an unused VDCores owner stayed parked on the GPU. Warm wall time rose from 30.58 to 57.85 ms, the full image conversion, noise and context encoding phase from 9.18 to 19.82 ms and graph solve time from 14.69 to 31.94 ms. The VDCores client measured 19.79 ms for that same phase. This isolates the cost of keeping a second GPU context active on this host. NVIDIA documents time-slicing across CUDA contexts without MPS. [NVIDIA MPS architecture](https://docs.nvidia.com/deploy/mps/latest/architecture.html)
 
 ### Operator attribution and optimization trials
 

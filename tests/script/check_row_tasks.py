@@ -13,6 +13,14 @@ def main():
     def rand(*shape):
         return torch.randn(shape, device=device)
 
+    # Used/full bits must include partially occupied last tiles and empty interiors.
+    panels = torch.zeros(2, 65, 145, device=device, dtype=torch.bool)
+    panels[0, :64, :64] = True
+    panels[0, 64, -1] = True
+    panels[1, 63, 64] = True
+    packed = TileMask(panels).panels.cpu()
+    assert packed.tolist() == [[[1, 1], [4, 0]], [[2, 0], [0, 0]]]
+
     b, n, d = 2, 35, 64
     x = rand(b, n + 7, d)[:, 2 : 2 + n]
     saved = x.clone()

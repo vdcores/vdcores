@@ -31,6 +31,12 @@ python app/python/llama3/sched.py -b
 
 Build with `make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt`. Run `python tests/script/check_row_tasks.py` to exercise the cooperative VM and `python -m app.python.uma.check_flow` to check both isolation modes against upstream. Run the public prediction comparison and the prepared-solve benchmark sequentially on Hopper. [Commands, checkpoints and tolerances](../../app/python/uma/README.md)
 
+For device latency, run the released decoder graph and both matched precision modes without an owner on the device, then run the resident clients on the same allocation. Keep model revision, input, seed, batch and host threads fixed. Collect at least the normalized-solve median and the public predictor median separately. GPU activity sums from CUPTI and resident task-frontier increments are attribution metrics. For an unfamiliar projection shape, exercise the final K panel and guard the storage beyond a packed output before interpreting throughput.
+
+For a streaming UMA predictor, use `bench_prediction --prepared-frame` on a dedicated owner. The benchmark reports prediction latency from populated inputs to completion and a separate full iteration from slot acquisition through downstream release. Use `verify --check-frame-upstream` on both prompt modes and `--rng-cases 32` for the motion case when changing operator arithmetic.
+
+For a UMA vision port, capture the model-format scene, wrist and specification tensors from public prediction. Time separate-view and stacked-view CUDA Graph replays with unused pooling disabled. Substitute the resident patch outputs into the real context encoder and check final actions and future points with the resident decoder. For geometry, compare both sampled features and validity masks, including absent cameras, fractional coordinates and invalid projections. [Port measurements and public tolerances](../knowledge/uma/full-gpu-port.md)
+
 ## Llama Correctness Check
 
 Use this when changing the Python scheduling flow for the Llama 3 demo and you want a correctness-oriented check instead of only launch or benchmark coverage.
@@ -184,3 +190,8 @@ On 2026-03-20:
 - `python app/python/llama3/sched.py -b`: succeeded
 - `python app/python/llama3/sched.py --correctness`: succeeded
 - Put machine-specific verification outcomes and dated run history in `.agentlog/`, then distill only durable conclusions back into `agents/`.
+
+
+## Comparing public UMA prediction on a shared H100
+
+On an allocated GPU, compare the released predictor and both matched graph configurations with the resident owner stopped. Save one upstream reference per batch, prompt and seed. Start the external owner for the VDCores measurements and call the wrapper's raw `predict` method. Record first-call cost separately from the 21 synchronized warm calls. Use the batched-view graph for the performance target. Verify missing sensors, changed observations and binding reuse separately. Enable `VDCORES_PROFILE_ROWS=1` for a separate instrumented resident run. Its task timestamps and CUDA-event control timings have different boundaries. [Commands](../../app/python/uma/README.md)

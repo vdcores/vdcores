@@ -20,8 +20,14 @@ def show_resident(plan):
     for task, samples in zip(plan.tasks, clocks, strict=True):
         group = task.op.removeprefix("OP_")
         if task.op == "OP_TILED_LINEAR_TF32":
+            group = "Scaled FP16 linear" if task.narrow_weight is not None else "TF32 linear"
             group += f" K{task.args[2]} N{task.args[3]}"
         elif task.op == "OP_MASKED_ATTENTION_D32_F32":
+            group = (
+                "Scaled FP16 attention"
+                if task.tensors[0].dtype == torch.float16
+                else "FP32/TF32 attention"
+            )
             group += f" Q{task.args[1]} K{task.args[13]}"
         finish = max(last, samples[:, 2].max())
         values = groups[group]
@@ -50,8 +56,8 @@ def show_activities(trace):
     )
 
 
-def profile_upstream(actor, obs, prompts, decoder):
-    predict(actor, obs, seed=0, **prompts)
+def profile_upstream(actor, obs, prompts, decoder, seed):
+    predict(actor, obs, seed=seed, **prompts)
     activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
     trace = torch.profiler.profile(activities=activities)
     started = False
@@ -71,7 +77,7 @@ def profile_upstream(actor, obs, prompts, decoder):
         return unnormalize(*args, **kwargs)
 
     with patch.object(decoder, "forward", enter), patch.object(actor, "unnormalize", leave):
-        predict(actor, obs, seed=0, **prompts)
+        predict(actor, obs, seed=seed, **prompts)
     show_activities(trace)
 
 
@@ -80,27 +86,36 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sample")
     parser.add_argument("backend", choices=("upstream", "cudagraph", "vdcores"))
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--language")
+    parser.add_argument("--no-wrist", action="store_true")
+    parser.add_argument("--precision", choices=("tf32", "scaled_fp16"), default="scaled_fp16")
     args = parser.parse_args()
+    if args.batch < 1:
+        parser.error("batch must be positive")
     graph = args.backend == "cudagraph"
     if args.backend == "vdcores":
         os.environ["VDCORES_PROFILE_ROWS"] = "1"
     actor = load_model()
-    obs, prompts = inputs(args.sample, 1, None)
+    obs, prompts = inputs(args.sample, args.batch, args.language)
+    if args.no_wrist:
+        obs.wrist_rgb = None
     actor._sync_emanet()
     net = (actor.ema_nets if actor.ema_model is not None else actor.nets)["feature_extractor"]
     if args.backend == "upstream":
-        profile_upstream(actor, obs, prompts, net.decoder)
+        profile_upstream(actor, obs, prompts, net.decoder, args.seed)
         return
     ctx, tokens = build_inputs(actor, obs, **prompts)
-    torch.manual_seed(0)
-    actor.rng.manual_seed(0)
+    torch.manual_seed(args.seed)
+    actor.rng.manual_seed(args.seed)
     converted, tokens, _ = actor.convert_image_to_inputs(ctx, tokens)
     norm = actor.generate_inference_action_noise(actor.normalize(tokens), pred_t=0.001)
     hidden, (spec, valid) = net.context_encoder(
         converted, actor.feature_extractor.missing_gripper_embedding
     )
     hidden = UMAContextEncoder.stack_spec_tokens(spec[:, 0], valid[:, 0], hidden)
-    executor = FlowExecutor(cuda_graph=graph)
+    executor = FlowExecutor(cuda_graph=graph, precision=args.precision)
     for _ in range(4):
         executor.run(net.decoder, hidden, norm, 0.001, actor.timesteps_test, True, None)
     plan = executor.plan
