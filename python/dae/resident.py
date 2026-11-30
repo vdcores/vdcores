@@ -370,7 +370,13 @@ class ResidentClient:
         *,
         ready=False,
         measure=False,
+        counter_completion=False,
     ):
+        """Execute a binding. A counter consumer owns its slot through GPU completion.
+
+        For counter completion the host publisher must have acquired all input
+        writes, or ordered them through frame.publish() on a producer stream.
+        """
         ring = self.ring
         stream = torch.cuda.current_stream(self.arena.device)
         if len(operands) != len(binding.operand_layouts):
@@ -394,6 +400,10 @@ class ResidentClient:
             )
         if ready and (not operands or binding.inputs or binding.outputs):
             raise ValueError("ready submission requires in-place inputs and outputs")
+        if counter_completion and (not operands or frame.consumer_stream is not None):
+            raise ValueError(
+                "counter completion requires a direct frame with no consumer stream"
+            )
         if frame is not None:
             frame.wait_ready(stream)
         ring.acquire_execution()
@@ -415,7 +425,7 @@ class ResidentClient:
                 ready
                 and not reload
                 and not measure
-                and frame.consumer_stream is not None
+                and (counter_completion or frame.consumer_stream is not None)
                 and frame.output_epoch is None
             )
             invocation = ring.command.numpy().view(np.uint32)[5:9]
@@ -438,7 +448,14 @@ class ResidentClient:
                 # immediately after it publishes this frame's completion.
                 ring.completed[0] += 1
             try:
-                runtime.publish_on_stream(ring.mailbox, 0, epoch, stream.cuda_stream)
+                if direct and counter_completion and frame.producer is None:
+                    # The publisher core already acquired CAPTURED. All operands
+                    # are in place and the instruction packet was written on CPU.
+                    runtime.ring_store(ring.mailbox, 0, epoch)
+                else:
+                    runtime.publish_on_stream(
+                        ring.mailbox, 0, epoch, stream.cuda_stream
+                    )
             except BaseException:
                 if direct:
                     ring.completed[0] -= 1
@@ -446,8 +463,9 @@ class ResidentClient:
             if direct:
                 handed_off = True
                 frame.output_epoch = epoch
-                frame.wait_output(frame.consumer_stream)
-                self.retire.record(frame.consumer_stream)
+                if not counter_completion:
+                    frame.wait_output(frame.consumer_stream)
+                    self.retire.record(frame.consumer_stream)
                 return None, {"epoch": epoch}
             while not runtime.resident_parked(ring.mailbox, epoch):
                 if not ring.owner.alive():
@@ -458,6 +476,13 @@ class ResidentClient:
             gpu_ms = (timestamps[:, 1].max() - timestamps[:, 0].min()) / 1e6
             stats = {"epoch": epoch, "signal_ms": signal_ms, "gpu_ms": gpu_ms}
             result = finish() if reload or not ready else None
+            if counter_completion:
+                # Cold binding and profiling use the synchronous gate. Finish
+                # any staged output on this core before publishing the same ABI.
+                runtime.publish_on_stream(
+                    ring.frame_done[frame.slot], 0, epoch, stream.cuda_stream
+                )
+                frame.output_epoch = epoch
             if reload:
                 ring.binding[:] = np.frombuffer(binding.key, dtype=np.uint8)
             ring.completed[0] += 1
@@ -579,6 +604,12 @@ class ResidentFrame(_FrameStorage):
                 stream.cuda_stream,
             )
             self.client.frame_events[self.slot].record(stream)
+            self.closed = True
+
+    def release_completed(self):
+        """Return a lease after the host VM acquires its terminal consumer counter."""
+        if not self.closed:
+            runtime.ring_store(self.client.ring.words, host.FRAME_OWNERS + self.slot, 0)
             self.closed = True
 
     def __enter__(self):

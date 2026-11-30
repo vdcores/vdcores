@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import fields
 
 import torch
+from dae.host_vm import FrameCores
 
 from .observation import public_sources
 
@@ -94,6 +95,26 @@ class PreparedPrediction:
         with self.client.frame(consumer_stream=consumer_stream) as lease:
             yield PreparedFrame(self, lease, self.slots[lease.slot])
 
+    def control_loop(self, *, capture, consume):
+        """Bind capture(observation, prompts) and consume(outputs) once per loop.
+
+        submit(seed=...).result() returns the consumer's result after its device
+        work finishes. Make a copy inside consume to keep data beyond the lease.
+        """
+
+        def read_sensor(lease, seed):
+            observation, prompts, _, _ = self.slots[lease.slot]
+            capture(observation, prompts)
+
+        def restart(lease, seed):
+            frame = PreparedFrame(self, lease, self.slots[lease.slot])
+            frame._execute(seed, counter_completion=True)
+
+        def read_outputs(lease, seed):
+            return consume(dict(self.slots[lease.slot][3]))
+
+        return FrameCores(self.client, read_sensor, restart, read_outputs)
+
 
 class PreparedFrame:
     def __init__(self, program, lease, slot):
@@ -109,6 +130,10 @@ class PreparedFrame:
 
     def submit(self, *, seed=None):
         """Publish one prediction and return its borrowed public output views."""
+        self._execute(seed, counter_completion=False)
+        return dict(self.outputs)
+
+    def _execute(self, seed, *, counter_completion):
         program = self.program
         with program.policy.image_lock, torch.cuda.device(self.lease.storage.device):
             if self.submitted or self.lease.closed:
@@ -124,6 +149,6 @@ class PreparedFrame:
                 self.lease,
                 ready=not binding.outputs,
                 measure=program.policy.executor.profile,
+                counter_completion=counter_completion,
             )
             program.policy.executor.stats = stats
-        return dict(self.outputs)

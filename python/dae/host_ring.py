@@ -8,6 +8,7 @@ import select
 import struct
 import tempfile
 import time
+from enum import IntEnum
 
 import numpy as np
 import torch
@@ -29,6 +30,13 @@ HEADER = 65536
 MAGIC = b"VDCRING5"
 
 
+class FrameSignal(IntEnum):
+    REQUEST = 0
+    CAPTURED = 1
+    ISSUED = 2
+    CONSUMED = 3
+
+
 class Peer:
     """Use a pidfd so PID reuse cannot impersonate the process that opened the ring."""
 
@@ -42,11 +50,13 @@ class Peer:
             if self.fd < 0:
                 error = ctypes.get_errno()
                 raise OSError(error, os.strerror(error))
-        self.poll = select.poll()
-        self.poll.register(self.fd, select.POLLIN)
 
     def alive(self):
-        return not self.poll.poll(0)
+        # Capture, admission and the GPU waiter may check this pidfd concurrently.
+        # CPython rejects simultaneous poll() calls on a single poll object.
+        poll = select.poll()
+        poll.register(self.fd, select.POLLIN)
+        return not poll.poll(0)
 
     def close(self):
         os.close(self.fd)
@@ -80,8 +90,14 @@ class HostRing:
             ]
             for packet in self.packets
         ]
-        if runtime.resident_operand_bytes > self.packets[0].numel():
+        # The native operand ABI occupies the front of each fixed-size packet.
+        # Reserve its tail for host virtual cores sharing the same slot lease.
+        signal_start = SLOT_WORDS - len(FrameSignal)
+        if runtime.resident_operand_bytes > 4 * signal_start:
             raise ValueError("resident operand packet exceeds the host slot")
+        self.frame_signals = [
+            packet.view(torch.int32)[signal_start:] for packet in self.packets
+        ]
 
     @classmethod
     def create(cls, sms):

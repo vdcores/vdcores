@@ -1,13 +1,16 @@
 """Compare released UMA and VDCores on the recorded sample, including preparation."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
 from pathlib import Path
 from statistics import median
-from time import perf_counter
+from threading import Event
+from time import perf_counter, sleep
 
 import numpy as np
 import torch
+from dae import runtime
 from uma.inference import (
     UMAObservation,
     build_inputs,
@@ -76,13 +79,113 @@ def frame_sample(frame, observation, prompts):
 
 def fill_prepared_frame(frame, observation, prompts):
     """Simulate a producer filling the fixed input views from a recorded sample."""
+    fill_sensor_views(frame.observation, frame.prompts, observation, prompts)
+
+
+def fill_sensor_views(target, target_prompts, observation, prompts):
     for field in fields(observation):
         value = getattr(observation, field.name)
         if value is not None:
-            getattr(frame.observation, field.name).copy_(value)
+            getattr(target, field.name).copy_(value)
     for name, value in prompts.items():
         if isinstance(value, torch.Tensor):
-            frame.prompts[name].copy_(value)
+            target_prompts[name].copy_(value)
+
+
+def check_frame_cores(program, cases, prompts):
+    """Exercise overlap, slot lifetime and restart recovery through the public loop."""
+    capacity = len(program.slots)
+    order = [cases[i % len(cases)] for i in range(capacity * 2 + 1)]
+    recording = iter(order)
+    captured, consumed, sender_started = Event(), Event(), Event()
+    # Simulate completion of asynchronous sensor and controller DMA. Callbacks
+    # can return while the private execution stream is still behind its gate.
+    gates = torch.zeros(2, dtype=torch.int32, pin_memory=True)
+    mailbox = program.client.ring.mailbox
+    first_epoch = runtime.ring_load(mailbox, 0)
+
+    def capture(target, target_prompts):
+        source, _, _ = next(recording)
+        runtime.wait_on_stream(gates, 0, 1, torch.cuda.current_stream().cuda_stream)
+        fill_sensor_views(target, target_prompts, source, prompts)
+        captured.set()
+
+    def consume(outputs):
+        saved = {k: torch.empty_like(v) for k, v in outputs.items()}
+        runtime.wait_on_stream(gates, 1, 1, torch.cuda.current_stream().cuda_stream)
+        for name, value in outputs.items():
+            saved[name].copy_(value)
+        consumed.set()
+        return saved
+
+    with program.control_loop(capture=capture, consume=consume) as loop:
+        receipts = [loop.submit(seed=seed) for _, seed, _ in order[:capacity]]
+
+        def submit_ninth():
+            sender_started.set()
+            return loop.submit(seed=order[capacity][1])
+
+        with ThreadPoolExecutor(1) as sender:
+            ninth = sender.submit(submit_ninth)
+            try:
+                assert sender_started.wait(10) and captured.wait(10)
+                assert runtime.ring_load(mailbox, 0) == first_epoch
+                runtime.ring_store(gates, 0, 1)
+                assert consumed.wait(30)
+                for receipt in receipts:
+                    if receipt.done():
+                        receipt.result()
+                deadline = perf_counter() + 10
+                last_epoch = (first_epoch + capacity - 1) % 2147483647 + 1
+                while runtime.ring_load(mailbox, 4) != last_epoch:
+                    assert perf_counter() < deadline, (
+                        "a controller held the GPU workspace"
+                    )
+                    sleep(0.001)
+                assert not ninth.done() and not any(r.done() for r in receipts)
+            finally:
+                runtime.ring_store(gates, 0, 1)
+                runtime.ring_store(gates, 1, 1)
+            receipts.append(ninth.result(timeout=30))
+        receipts.extend(loop.submit(seed=seed) for _, seed, _ in order[capacity + 1 :])
+    # close drains all commands. Receipts and retained copies survive slot reuse.
+    for receipt, (_, _, expected) in zip(receipts, order, strict=True):
+        assert receipt.done()
+        for name, value in receipt.result().items():
+            torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+
+    source, seed, expected = cases[0]
+    capture_calls = 0
+    consume_calls = 0
+
+    def fallible_capture(target, target_prompts):
+        nonlocal capture_calls
+        capture_calls += 1
+        fill_sensor_views(target, target_prompts, source, prompts)
+        if capture_calls == 1:
+            raise ValueError("capture failure")
+
+    def fallible_consume(outputs):
+        nonlocal consume_calls
+        consume_calls += 1
+        saved = {k: v.clone() for k, v in outputs.items()}
+        if consume_calls == 1:
+            raise ValueError("controller failure")
+        return saved
+
+    with program.control_loop(
+        capture=fallible_capture, consume=fallible_consume
+    ) as loop:
+        receipts = [loop.submit(seed=s) for s in (seed, 1 << 64, seed, seed)]
+    for receipt, message in zip(
+        receipts[:3], ("capture failure", "seed", "controller failure"), strict=True
+    ):
+        assert isinstance(receipt.exception(), ValueError) and message in str(
+            receipt.exception()
+        )
+    for name, value in receipts[3].result().items():
+        torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+    assert capture_calls == 4 and consume_calls == 2
 
 
 def check_channels(actual, reference):
@@ -370,8 +473,19 @@ def main():
             pass
         else:
             raise AssertionError("a released frame accepted another generation")
+        for shape, program in programs.items():
+            check_frame_cores(
+                program,
+                [
+                    (source, args.seed + i, staged[i])
+                    for i, source in enumerate(sources)
+                    if source.rgb.shape == shape
+                ],
+                kwargs,
+            )
         print(
-            "Direct and prepared frames passed across a ring wrap, changed seeds and strided crops."
+            "Direct, prepared and virtual-core frames passed across ring wrap, changed "
+            "seeds and strided crops. Controller backpressure, drain and failure recovery passed."
         )
     if args.rng_cases:
         check_rng(actor, obs, kwargs, args.rng_cases)

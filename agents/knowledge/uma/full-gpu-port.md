@@ -1,6 +1,31 @@
 # UMA prediction in one resident VDCores grid
 
-The released SigLIP2 policy uses one externally launched, persistent VDCores grid from raw camera observations to robot-base actions and future points. The final 51-sample prepared control loop takes **13.11 ms for batch-one motion** and **14.24 ms for batch-two language**, including slot acquisition, ready publication, GPU execution and downstream release. The matched camera-batched CUDA Graph took **22.34 / 26.79 ms** with completion synchronized on the consumer stream. The latency reductions were **41.3% / 46.8%** on that H100 allocation. An independent allocation measured 38.2% / 46.0%. [Raw entry point](../../../app/python/uma/backend.py) · [Benchmark](../../../app/python/uma/bench_prediction.py)
+The released SigLIP2 policy uses one externally launched, persistent VDCores grid from raw camera observations to robot-base actions and future points. The prepared control loop binds capture, publication and consumption as persistent host virtual cores. The stream-based milestone, its verification and benchmark history are preserved at `uma-resident-ring-v1` (`c42ab3a1`). [Public API](../../../app/python/uma/prepared.py) · [Host instructions](../../../python/dae/host_vm.py)
+
+## Host virtual-core loop on H100
+
+Warm median wall times on one allocation, in milliseconds. The upstream and camera-batched graph ran first with the owner stopped. The two VDCores loops then alternated in each pair of samples on the same populated slots, model and external grid. Their timer includes admission through final controller retirement. The graph and upstream timers include prediction through output completion on the calling stream. Physical sensor acquisition and robot actuation are outside these measurements. [Benchmark](../../../app/python/uma/bench_prediction.py)
+
+| Path | Warm samples per workload | B=1 motion | B=2 language |
+| --- | ---: | ---: | ---: |
+| Released upstream | 21 | 319.80 | 405.07 |
+| Matched camera-batched CUDA Graph | 51 | 21.51 | 26.27 |
+| Stream milestone, measured alongside host cores | 51 | 13.11 | 14.28 |
+| Host virtual cores and resident GPU | 51 | **13.49** | **14.56** |
+
+The host instruction loop reduced latency by 37.3% / 44.6% versus CUDA Graph. Its median was 0.38 / 0.28 ms above the stream milestone in this run. The p10–p90 interval was 13.33–13.74 / 14.44–14.70 ms. One GPU launch served 428 generations across timing, warmup and profiling. Preparing the model and eight slot layouts took 2.96 / 2.82 s after loading. Installing the three host cores took another 1.55 / 1.41 ms.
+
+| Separately timed phase in ms | Upstream B1 / B2 | CUDA Graph B1 / B2 | VDCores B1 / B2 |
+| --- | ---: | ---: | ---: |
+| Input and EMA | 1.85 / 2.06 | 1.60 / 1.57 | Bound at preparation |
+| Preprocessing and encoder | 32.58 / 39.11 | 6.98 / 8.55 | In resident program |
+| Solve call | 285.46 / 355.91 | 11.36 / 14.60 | In resident program |
+| Public output conversion | 2.19 / 2.53 | 1.95 / 1.99 | In resident program |
+| Complete resident GPU interval | — | — | 12.88 / 14.08 |
+
+Each phase was instrumented separately. The public loop additionally covers host work and handoffs. The per-operator GPU timings below were measured on the stream milestone's identical GPU instruction image.
+
+The host loop matched staged outputs bit for bit across full-size and cropped inputs, changed images and seeds, and slot reuse on both workloads. A delayed sensor transfer prevented the first restart. A delayed controller transfer held all eight slots while the GPU completed every generation. The ninth submission resumed after release. Capture, restart and controller failures reached their individual futures, and subsequent frames succeeded. Three queued unseeded predictions also matched the staged results and the final states of both random generators. A warm client CUPTI trace with prefilled inputs and an empty controller recorded zero CUDA kernels and zero memory copies. Injecting an addition and a copy into the controller registered one of each. [Frame checks](../../../app/python/uma/verify.py) · [Counter and instruction semantics](../runtime/vdcores-operator-semantics.md#resident-row-tasks-on-hopper)
 
 ## Where the work runs
 

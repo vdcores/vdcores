@@ -16,7 +16,13 @@ from uma.inference import load_model, predict
 from .backend import VDCoresActor
 from .execution import FlowExecutor, operands
 from .flow import flow_times
-from .verify import check_channels, fill_prepared_frame, frame_sample, inputs
+from .verify import (
+    check_channels,
+    fill_prepared_frame,
+    fill_sensor_views,
+    frame_sample,
+    inputs,
+)
 
 
 class ReleasedGraph:
@@ -135,25 +141,50 @@ def resident_stage_times(plan):
 
 
 def time_prepared_loop(program, observation, prompts, seed, repeats):
-    """Time slot acquisition through consumer release on a dedicated benchmark owner."""
+    """Pair the instruction loop and the stream milestone on the same populated slots."""
+    populated = set()
+    loading = True
+
+    def capture(target, target_prompts):
+        if loading:
+            fill_sensor_views(target, target_prompts, observation, prompts)
+            populated.add(target.rgb.data_ptr())
+
     sensor = torch.cuda.Stream(device=observation.rgb.device)
-    consumer = torch.cuda.Stream(device=observation.rgb.device)
-    sensor.wait_stream(torch.cuda.current_stream(observation.rgb.device))
-    # Install the same recording in every slot. The timed camera only publishes
-    # readiness, leaving physical acquisition and fixture transfers out of the loop.
-    for _ in program.slots:
-        with program.frame(consumer_stream=sensor) as frame, torch.cuda.stream(sensor):
-            fill_prepared_frame(frame, observation, prompts)
-        sensor.synchronize()
-    samples = []
-    for _ in range(repeats + 1):
-        start = perf_counter()
-        with program.frame(consumer_stream=consumer) as frame:
+    controller = torch.cuda.Stream(device=observation.rgb.device)
+
+    def legacy_step():
+        with program.frame(consumer_stream=controller) as frame:
             frame.publish(sensor)
             frame.submit(seed=seed)
-        consumer.synchronize()
-        samples.append(1000 * (perf_counter() - start))
-    return median(samples[1:])
+        controller.synchronize()
+
+    start = perf_counter()
+    with program.control_loop(capture=capture, consume=lambda outputs: None) as loop:
+        bind_ms = 1000 * (perf_counter() - start)
+        for _ in program.slots:
+            loop.submit(seed=seed).result()
+        if len(populated) != len(program.slots):
+            raise RuntimeError("loop timing requires a dedicated resident ring")
+        loading = False
+        legacy_step()
+        core_samples, stream_samples = [], []
+        steps = (
+            (lambda: loop.submit(seed=seed).result(), core_samples),
+            (legacy_step, stream_samples),
+        )
+        for i in range(repeats):
+            for step, samples in reversed(steps) if i % 2 else steps:
+                start = perf_counter()
+                step()
+                samples.append(1000 * (perf_counter() - start))
+    return {
+        "host_core_bind_ms": bind_ms,
+        "virtual_core_loop_ms": median(core_samples),
+        "virtual_core_loop_samples": core_samples,
+        "ring_loop_ms": median(stream_samples),
+        "ring_loop_samples": stream_samples,
+    }
 
 
 def main():
@@ -295,10 +326,10 @@ def main():
                 else:
                     torch.testing.assert_close(value, ref, rtol=0, atol=0.001)
                 errors[k] = (ref - value).abs().max().item()
-    ring_loop_ms = (
+    loop_times = (
         time_prepared_loop(prepared, obs, prompts, args.seed, args.repeats)
         if prepared is not None
-        else None
+        else {}
     )
     report = defaultdict(list)
     stamps = {}
@@ -387,11 +418,7 @@ def main():
                 "backend": args.backend,
                 "batch_views": args.batch_views,
                 "wall_completion": "stream" if args.stream_completion else "device",
-                **(
-                    {"prepare_ms": prepare_ms, "ring_loop_ms": ring_loop_ms}
-                    if prepared is not None
-                    else {}
-                ),
+                **({"prepare_ms": prepare_ms, **loop_times} if prepared else {}),
                 **(
                     {
                         "recorded_sample_into_frame_ms": median(preparation[1:]),

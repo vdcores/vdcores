@@ -31,15 +31,16 @@ For a control loop with a fixed model and sensor layout, call `policy.prepare` o
 
 ```python
 program = policy.prepare(example_observation, **example_prompt)
-with program.frame(consumer_stream=controller.stream) as frame:
-    camera.write_into(frame.observation, frame.prompts)
-    frame.publish(camera.stream)
-    result = frame.submit(seed=seed)
-    with torch.cuda.stream(controller.stream):
-        controller.consume(result["actions"], result["future_points"])
+with program.control_loop(capture=camera.write_into, consume=controller.consume) as loop:
+    for seed in seeds:
+        loop.submit(seed=seed).result()
 ```
 
-Here `camera` and `controller` are application adapters. The producer fills every present observation and tensor-valued prompt field, including the reference image and depth for a motion prompt. A separate producer stream publishes readiness with `frame.publish(stream)`. Writes on the submission stream are already ordered. The terminal GPU instruction publishes completion for the controller stream, which can queue its reads immediately. Context exit returns the slot to the ring after those reads. A ninth producer waits when all eight slots are leased. With no consumer stream, submission returns after completion. Set the owner's `--frame-mib` to choose each slot's capacity.
+The loop installs three persistent host virtual cores. The capture core calls `camera.write_into(observation, prompts)` with the leased input tensors. The publisher acquires capture completion, packs operands and signals the external GPU grid. The controller acquires that slot's GPU completion and calls `controller.consume(outputs)` with `actions` and `future_points`. The returned future resolves with the controller's return value after its device reads finish and the slot is released. Keep a copy inside the controller if you need the tensors later.
+
+You can submit up to eight frames before waiting for their futures. The next submission waits for a free slot. Closing the loop drains accepted frames. A callback exception is delivered through the corresponding future. A failed capture skips prediction and a failed prediction skips consumption.
+
+Camera and controller callbacks may do synchronous I/O or enqueue CUDA work on the current execution stream that the runtime supplies inside the callback. An adapter using an independent device or SDK queue must complete its transfer or join that stream before returning. Fill all present observation and tensor-valued prompt fields, including the reference RGB and depth of a motion prompt. The lower-level `program.frame(consumer_stream=...)` and `frame.publish(producer_stream)` interface remains available for existing adapters. The owner's `--frame-mib` sets each slot's capacity.
 
 Prepare a new handle after changing weights, model settings, input shapes, sensor presence or language text. Observation, motion prompt and seed values may change each iteration. The dynamic `policy.frame()` and `predict(..., frame=frame)` API accepts input views allocated with `frame.empty(shape, dtype)` and checks the model on each call. For callers that pass ordinary tensors, `predict` stages the inputs and returns independently owned results.
 
@@ -75,7 +76,7 @@ python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz v
 python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz vdcores --prepared-frame --repeats 21 --reference /tmp/uma-reference.npz
 ```
 
-For a prepared frame, `warm_ms` times submission through completed GPU output. On the dedicated benchmark owner, `ring_loop_ms` also includes slot acquisition, a separate producer stream publishing readiness, and a separate consumer stream releasing the slot. Every slot holds the recorded sample before this second measurement. The benchmark reports one-time preparation and fixture loading separately. Add `--stream-completion` to time completed output on the calling CUDA stream for upstream, CUDA Graph and VDCores. By default the populated-input wall samples synchronize the client device. The matched graph uses cuBLAS, FlexAttention and compiled elementwise operations. `--batch-views` additionally batches the upstream SigLIP camera calls. `upstream-cudagraph` captures the released decoder and Euler recurrence. For the second benchmark case, add `--batch 2 --language 'insert the key' --seed 7` to each command and use a separate reference file. Set the OpenMP, MKL and OpenBLAS thread counts to four to reproduce the comparison. [Integrated prediction measurements and stage timings](../../../agents/knowledge/uma/full-gpu-port.md)
+For a prepared frame, `warm_ms` times submission through completed GPU output. On the dedicated benchmark owner, `virtual_core_loop_ms` times slot acquisition, host instruction dispatch, GPU execution and controller retirement through completion of the future. The timer for `ring_loop_ms` uses the milestone's explicit producer and consumer streams. These two measurements alternate on the same populated slots and exclude physical capture and controller work. The benchmark reports one-time preparation and fixture loading separately. Add `--stream-completion` to time completed output on the calling CUDA stream for upstream, CUDA Graph and VDCores. By default the populated-input wall samples synchronize the client device. The matched graph uses cuBLAS, FlexAttention and compiled elementwise operations. `--batch-views` additionally batches the upstream SigLIP camera calls. `upstream-cudagraph` captures the released decoder and Euler recurrence. For the second benchmark case, add `--batch 2 --language 'insert the key' --seed 7` to each command and use a separate reference file. Set the OpenMP, MKL and OpenBLAS thread counts to four to reproduce the comparison. [Integrated prediction measurements and stage timings](../../../agents/knowledge/uma/full-gpu-port.md)
 
 To measure the resident vision, geometry, decoder and output stages, add `--resident-phases` in a separate benchmark run. Its trace transfers affect wall time. The `resident_executor_wall_ms` interval includes execution of the whole resident program. The `gpu_ms` interval uses the timestamps inside the resident grid.
 
