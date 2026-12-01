@@ -8,6 +8,7 @@
 #   python m2_attention_70b.py -b 100              correctness + timing
 #   SEQ_LEN=64 python m2_attention_70b.py -l       exactly one full KV block
 #   SEQ_LEN=512 python m2_attention_70b.py -b 100  longest context the app allows
+#   Q_HEADS=32 python m2_attention_70b.py -l       control: 8B's ratio (groups of 4)
 import math
 import os
 from functools import partial
@@ -26,7 +27,7 @@ dtype = torch.bfloat16
 
 # same values as sched_70b.py
 N = 8                                  # requests, one new token each
-NUM_Q_HEADS = 64
+NUM_Q_HEADS = int(os.environ.get("Q_HEADS", "64"))  # 64 = 70B; 32 = 8B ratio (control)
 NUM_KV_HEADS = 8
 HEAD_DIM = 128
 GROUP = NUM_Q_HEADS // NUM_KV_HEADS    # 8 query heads per KV head
@@ -87,4 +88,19 @@ def ref():
 
 
 assert not matO.isnan().any(), "some outputs never written (run with -l or -b)"
-tensor_diff(f"GQA decode attention, seq_len={SEQ_LEN}", ref(), matO)
+r = ref()
+tensor_diff(f"GQA decode attention, seq_len={SEQ_LEN}", r, matO)
+
+# Breakdown: one result per (request, KV head, query head within the group)
+o4 = matO.float().view(N, NUM_KV_HEADS, GROUP, HEAD_DIM)
+r4 = r.float().view(N, NUM_KV_HEADS, GROUP, HEAD_DIM)
+zero = (o4 == 0).all(dim=-1)
+rel_err = (o4 - r4).norm(dim=-1) / r4.norm(dim=-1).clamp_min(1e-6)
+wrong = rel_err > 0.05
+total = N * NUM_KV_HEADS * GROUP
+print(f"[breakdown] Q heads={NUM_Q_HEADS}, KV heads={NUM_KV_HEADS}, group={GROUP}, seq_len={SEQ_LEN}")
+print(f"[breakdown] all-zero heads: {int(zero.sum())}/{total}   wrong heads (>5% err): {int(wrong.sum())}/{total}")
+print(f"[breakdown] wrong per request:        {wrong.sum(dim=(1, 2)).tolist()}")
+print(f"[breakdown] wrong per KV head:        {wrong.sum(dim=(0, 2)).tolist()}")
+print(f"[breakdown] wrong per slot in group:  {wrong.sum(dim=(0, 1)).tolist()}")
+print(f"[breakdown] request 0, KV head 0, error per slot: {[round(x, 3) for x in rel_err[0, 0].tolist()]}")
