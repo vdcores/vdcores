@@ -377,7 +377,8 @@ class Block:
 class FlowConstants:
     """Observation-independent decoder operands owned by one shape binding."""
 
-    def __init__(self, dec, times, resident, scaled, batch=1, *, fold_inputs=False):
+    def __init__(self, dec, times, resident, scaled, batch=1, *, fold_inputs=False, compute_groups=1):
+        self.compute_groups = compute_groups
         self.embeddings = dec.pred_t_encoding.compute_embedding_with_position(
             times.clamp(1e-5, 1.0 - 1e-5)
         )
@@ -419,15 +420,15 @@ class FlowConstants:
                     )
         self.weights = {}
         if scaled and self.scaled_range_ok():
-            from dae.row_tasks import pack_scaled_weight
+            from dae.row_tasks import pack_scaled_weight, scaled_tile_width
 
             for block in self.blocks:
                 m = block.block
                 for w, width in (
-                    (block.weight, 64 if batch == 1 else 96),
-                    (m.attention.proj.weight, 16 if batch == 1 else 32),
-                    (m.mlp.fc1.weight, 64 if batch == 1 else 128),
-                    (m.mlp.fc2.weight, 16 if batch == 1 else 32),
+                    (block.weight, scaled_tile_width(batch, True, False, compute_groups)),
+                    (m.attention.proj.weight, scaled_tile_width(batch, False, False, compute_groups)),
+                    (m.mlp.fc1.weight, scaled_tile_width(batch, False, True, compute_groups)),
+                    (m.mlp.fc2.weight, scaled_tile_width(batch, False, False, compute_groups)),
                 ):
                     width = width if resident else 0
                     self.weights[w, width] = (
@@ -674,6 +675,7 @@ def lower_flow(
     tasks = task_factory()
     if narrow:
         tasks.weights = constants.weights
+        tasks.compute_groups = constants.compute_groups
     if use_cache:
         x = features
         for i, block in enumerate(blocks):

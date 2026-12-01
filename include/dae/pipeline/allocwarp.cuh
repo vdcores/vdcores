@@ -15,7 +15,7 @@ static constexpr uint16_t repeatCountCounterModeFlag = 0x4000U;
 static constexpr uint16_t repeatAccumulateModeFlag = 0x2000U;
 static constexpr uint16_t repeatCounterRegMask = 0x00FFU;
 
-template <bool DescriptorLoads = false, typename M2C_Type, typename M2LD_Type>
+template <bool DirectLoads = false, typename M2C_Type, typename M2LD_Type>
 __device__ __forceinline__ void allocwarp_execute(
     const int lane_id,
     M2C_Type &m2c, M2LD_Type m2ld[2], const MInst* smem_minsts, int *flags,
@@ -108,9 +108,11 @@ __device__ __forceinline__ void allocwarp_execute(
         st_insts[di.slot_alloc] = inst;
         m2c.put(alloc_mask);
 
-        if constexpr (DescriptorLoads) {
-          auto *dst = static_cast<char *>(smem_base) + di.slot_alloc * rowDescriptorBytes;
+        if constexpr (DirectLoads) {
+          // The resident row image uses contiguous one-slot descriptor loads.
+          if (op(inst.opcode) != op(OP_ALLOC_TMA_LOAD_1D)) asm volatile("trap;");
           auto bytes = cuda::aligned_size_t<16>(inst.size);
+          auto *dst = static_cast<char *>(get_slot_address(smem_base, di.slot_alloc));
           cuda::device::memcpy_async_tx(dst, reinterpret_cast<const char *>(inst.address),
                                         bytes, m2c.barriers[m2c.ptr]);
           cuda::device::barrier_expect_tx(m2c.barriers[m2c.ptr], bytes);
@@ -143,7 +145,7 @@ __device__ __forceinline__ void allocwarp_execute(
           [[fallthrough]];
         case op(OP_TERMINATE): {
           di.pred_continue = false;
-          if (!DescriptorLoads && lane_id == 0) {
+          if (!DirectLoads && lane_id == 0) {
             m2ld[0].push(SLOT_END);
             m2ld[1].push(SLOT_END);
           }

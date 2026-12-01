@@ -483,14 +483,14 @@ static int *host_control(torch::Tensor t) {
   return t.data_ptr<int>();
 }
 
-template <bool DescriptorLoads> static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tensor m,
+template <int RowGroups, bool DirectLoads = false> static void start_resident(int sms, int64_t shared, torch::Tensor c, torch::Tensor m,
                            torch::Tensor t, torch::Tensor bars, torch::Tensor events,
                            torch::Tensor mailbox, int gate, torch::Tensor epoch, int active_slots, int64_t stream) {
-  TORCH_CHECK(sms > 0 && mailbox.numel() == (DescriptorLoads ? 10 : 4 + sms) && gate >= 0 && gate < numInsts,
+  TORCH_CHECK(sms > 0 && mailbox.numel() == (RowGroups ? 10 : 4 + sms) && gate >= 0 && gate < numInsts,
               "invalid resident grid or gate");
-  TORCH_CHECK(epoch.is_cuda() && epoch.numel() == (DescriptorLoads ? 2 : 1) && epoch.scalar_type() == torch::kInt32,
+  TORCH_CHECK(epoch.is_cuda() && epoch.numel() == (RowGroups ? 2 : 1) && epoch.scalar_type() == torch::kInt32,
               "invalid resident device counters");
-  TORCH_CHECK(active_slots > 0 && active_slots <= numSlots, "invalid descriptor slot count");
+  TORCH_CHECK(active_slots > 0 && active_slots <= (RowGroups ? rowDescriptorSlots : numSlots), "invalid descriptor slot count");
   int *mapped;
   cuda_check(cudaHostGetDevicePointer(&mapped, host_control(mailbox), 0));
   TORCH_CHECK(events.device().is_cpu() && events.is_pinned() && events.is_contiguous() &&
@@ -501,7 +501,7 @@ template <bool DescriptorLoads> static void start_resident(int sms, int64_t shar
   cuda_check(launch_resident(sms, shared, check_tensor_ptr<CInst>(c, "compute"),
                              check_tensor_ptr<MInst>(m, "memory"), check_tensor_ptr<CUtensorMap>(t, "tma"),
                              check_tensor_ptr<int>(bars, "bars"), mapped_events,
-                             mapped, gate, epoch.data_ptr<int>(), active_slots, stream, DescriptorLoads));
+                             mapped, gate, epoch.data_ptr<int>(), active_slots, stream, RowGroups, DirectLoads));
 }
 
 static void signal_resident(torch::Tensor mailbox, int epoch, int entry, int seed, int records) {
@@ -606,6 +606,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   config.attr("slot_size") = slotSizeKb * 1024;
   config.attr("num_slots") = numSlots;
   config.attr("row_descriptor_slots") = rowDescriptorSlots;
+  config.attr("row_wide_shared_bytes") = rowWideShared;
   config.attr("row_scratch_slots") = rowScratchSlots;
   config.attr("max_insts") = numInsts;
   config.attr("num_profile_events") = numProfileEvents;
@@ -637,8 +638,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("stage_operands", &stage_operands);
   m.def("ipc_arena", &ipc_arena);
   m.def("map_ipc_arena", &map_ipc_arena);
-  m.def("start_resident", &start_resident<false>);
-  m.def("start_resident_rows", &start_resident<true>);
+  m.def("start_resident", &start_resident<0>);
+  m.def("start_resident_rows", &start_resident<1>);
+  m.def("start_resident_rows_wide", &start_resident<2>);
+  m.def("start_resident_rows_compact", &start_resident<2, true>);
   m.attr("resident_operand_bytes") = sizeof(resident_operands::Packet);
   m.attr("resident_packet_done_word") = offsetof(RowOperandPacket, completed) / sizeof(int);
   m.def("pack_resident_operands", &resident_operands::pack);

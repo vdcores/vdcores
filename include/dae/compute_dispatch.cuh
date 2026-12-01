@@ -485,7 +485,7 @@ DAE_COMPUTE_OP_HANDLER(OP_LOOPC) {
     count[counter_reg] = 0;
     __cprint("LOOPC finished, reg=%d count=%d", counter_reg, count[counter_reg]);
   }
-  __sync_compute_group(128);
+  row_tasks::instruction_sync();
 }
 
 DAE_COMPUTE_OP_HANDLER(OP_TERMINATEC) {

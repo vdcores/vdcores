@@ -97,6 +97,7 @@ class PreparedSolve:
             scaled,
             ctx[0].shape[0],
             fold_inputs=perception is not None,
+            compute_groups=client.info.get("compute_groups", 1) if client else 1,
         )
         scaled = bool(constants.weights)
         self.precision = "scaled_fp16" if scaled else "tf32"
@@ -142,6 +143,7 @@ class PreparedSolve:
                 self.perception_buffers,
                 destination,
                 client.info["sms"] if client is not None else 1,
+                client.info.get("compute_groups", 1) if client is not None else 1,
             )
             tasks[:0] = (
                 bank_program.tasks + front + lower_masks(mask_plans, scene_valid)

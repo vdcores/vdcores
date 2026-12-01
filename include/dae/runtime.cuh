@@ -19,7 +19,7 @@ cudaError_t launch_dae(
 );
 
 cudaError_t launch_resident(int sms, size_t shared, CInst *c, MInst *m, CUtensorMap *t,
-                            int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots, int64_t stream, bool descriptor_loads = false);
+                            int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots, int64_t stream, int row_groups = 0, bool direct_loads = false);
 
 CUtensorMap create_tma_descriptor(
   CUtensorMapDataType data_type,

@@ -2,7 +2,111 @@
 
 The released SigLIP2 policy uses one externally launched, persistent VDCores grid from raw camera observations to robot-base actions and future points. The direct prepared-frame path restarts one static GPU compute program per frame. It includes RNG preparation, Gaussian and depth sampling, RGB-D processing, both encoders, ten Euler steps and output conversion. Each consumer acquires its producers' device counters. An application can choose the threaded callback adapter from commit `4650f4d7` for external I/O. The stream milestone is tagged `uma-resident-ring-v1` (`c42ab3a1`). [Public API](../../../app/python/uma/prepared.py) · [GPU instruction image](../../../app/python/uma/worker.py)
 
-## Direct GPU instruction program on H100
+## Instruction assignment on the 132-SM H100
+
+The UMA worker defaults to two compute warpgroups and four memory warps in one 384-thread block per SM. The original 256-thread layout has one compute warpgroup and four memory warps. The 288-thread alternative uses two compute warpgroups and one dedicated memory warp for the static descriptor program. All three launch once in the external owner. A prepared frame publishes one generation to the restart gate. The two-warpgroup kernels used 6,592 bytes of static shared memory, 212 KiB of dynamic shared memory and 168 registers per thread in the measured build. CUDA verified one resident block per SM. [CUDA launcher](../../../src/runtime.cu) · [Row interpreter](../../../include/dae/dae2.cuh)
+
+Two-warpgroup placement assigns up to 32 H100 blocks to geometry and up to 100 to camera encoding until their join. Elsewhere, the full 132-block grid is eligible. The binder caps each instruction at the number of blocks needed for its scheduled warpgroup tiles. Work that exceeds the assigned range uses a grid-stride loop. The two compute groups cooperate on each instruction and publish one completion per participating block. A zero-extent instruction uses one block to relay dependencies. The B1 decoder uses 64-column QKV and GELU tiles and 16-column gated tiles. B2 uses 96, 128 and 32 columns. [Placement](../../../app/python/uma/vision.py) · [Binding](../../../python/dae/resident.py) · [Projection widths](../../../python/dae/row_tasks.py)
+
+| Instruction or range | B1 motion blocks | B2 language blocks |
+| --- | ---: | ---: |
+| Philox initialization | 1 | 1 |
+| Flow / action Gaussian noise | 11 / 2 | 21 / 3 |
+| SigLIP camera attention | 100 for 252 tiles | 100 for 336 tiles |
+| Farthest-point selection / point projection | 1 / 8 | 1 / 8 |
+| Action / future-point output conversion | 1 / 3 | 1 / 6 |
+
+Eligible SigLIP QKV projections write each head's high and residual FP16 components to separate planes with a 224-row pitch for 196 valid tokens. Camera attention reads 32 queries at a time, bulk-loads Q/K, and overlaps the bulk value load with FP32 softmax. This preserves the compensated MMA and normalization order. A faster 64-query kernel exceeded 1 mm on a motion RNG state. Increasing to three compute warpgroups, splitting reductions and changing descriptor fetch sizes also ran as isolated experiments. The two-warpgroup 32-query path passed both 32-state fixtures. [Camera lowering](../../../app/python/uma/vision.py) · [Attention](../../../include/task/uma_rows.cuh)
+
+### Matched frame benchmark
+
+The controls ran before the external owner started on one H100 80 GB HBM3. The released predictor used 21 warm trials. CUDA Graph and the VM used 51. All paths used the same checkpoint, raw recorded observation and ten solver steps. The graph batched its camera views. Controls time prediction through stream completion. VDCores times acquisition of a prefilled raw frame through submission, output completion and release. Physical sensor acquisition and actuation are outside these intervals. Each VDCores generation recomputes noise, observation-dependent encoders, Euler state and both outputs. [Benchmark entry point](../../../app/python/uma/bench_prediction.py)
+
+| Warm median in ms | B1 motion | B2 language | Speedup over graph, B1 / B2 |
+| --- | ---: | ---: | ---: |
+| Released upstream | 317.95 | 325.85 | — |
+| Camera-batched CUDA Graph | 21.51 | 26.44 | — |
+| VDCores, 256 threads (4 compute / 4 memory warps) | 15.74 | 20.99 | 1.37× / 1.26× |
+| VDCores default, 384 threads (8 / 4) | 13.63 | 14.67 | 1.58× / 1.80× |
+| VDCores, 288 threads (8 / 1) | 12.82 | 13.89 | 1.68× / 1.90× |
+
+The 288-thread layout cut latency by 40.4% and 47.4% against CUDA Graph. Its gaps to half of the graph latency were 2.07 ms for B1 and 0.68 ms for B2. Against released upstream its speedups were 24.8× and 23.5×. The median submission on a freshly refilled frame was 12.91 / 13.94 ms. One-time client preparation took 2.81 / 2.75 s. The first execution after preparation took 17.85 / 23.42 ms.
+
+| Independently measured control phase (ms) | Upstream B1 / B2 | CUDA Graph B1 / B2 |
+| --- | ---: | ---: |
+| Inputs and EMA | 1.70 / 1.75 | 1.54 / 1.57 |
+| Preprocessing and encoders | 30.98 / 31.32 | 6.93 / 8.53 |
+| Solve call | 276.71 / 282.64 | 11.32 / 14.58 |
+| Output conversion | 2.10 / 2.11 | 1.87 / 1.93 |
+
+| Resident GPU stage (ms) | 256 threads B1 / B2 | 384 threads B1 / B2 | 288 threads B1 / B2 |
+| --- | ---: | ---: | ---: |
+| Text prefix | 0.17 / 0.16 | 0.20 / 0.17 | 0.20 / 0.17 |
+| Observation and noise | 0.15 / 0.25 | 0.16 / 0.21 | 0.16 / 0.21 |
+| Through vision completion | 2.74 / 4.68 | 2.89 / 3.42 | 2.84 / 3.23 |
+| Remaining geometry and prompt | 3.17 / 1.65 | 1.74 / 0.78 | 1.75 / 0.38 |
+| Decoder masks | 0.07 / 0.10 | 0.06 / 0.08 | 0.06 / 0.08 |
+| Context and ten Euler steps | 9.25 / 13.86 | 7.85 / 10.02 | 7.82 / 9.85 |
+| Output conversion | 0.03 / 0.03 | 0.03 / 0.03 | 0.03 / 0.03 |
+
+Timings for individual phases use separate instrumented runs. The vision and remaining-geometry intervals count concurrent work once. All three shapes passed the two-process restart regression with one launch and 67 executions. Both two-warpgroup layouts passed 32 RNG states per workload, changed frames, strided crops, missing sensors and ring-wrap checks. The worst future-point component error was 0.913 mm at B1 and 0.773 mm at B2. After the final rebuild, independent 51-frame runs measured 13.65 / 14.67 ms on the default and 12.84 / 13.83 ms on the compact layout. Each completed a warm frame with the owner CPU stopped. Client-side CUPTI traces saw zero kernel and copy activities, and the positive controls saw one of each. [Frame verification](../../../app/python/uma/verify.py) · [Restart regression](../../../tests/script/check_resident.py) · [Standalone camera layout regression](../../../tests/script/check_row_tasks.py)
+
+### Changing the seed on every frame
+
+On the same two recorded workloads, each backend ran three warmups and then 32 timed predictions with explicit seeds 0 through 31. A separate pass compared both outputs for each seed to released upstream. The controls ran with the resident owner stopped. Each VDCores owner launched once for 134 executions. Timed VM frames acquired prefilled raw inputs, submitted one GPU generation and released the outputs. [Frame entry point](../../../app/python/uma/prepared.py) · [Action tolerances](../../../app/python/uma/verify.py)
+
+| Backend | Median ms, B1 / B2 | Worst future-point component error in mm, B1 / B2 |
+| --- | ---: | ---: |
+| Released upstream | 312.84 / 320.37 | 0 / 0 |
+| Released decoder captured in CUDA Graph | 43.68 / 58.38 | 0 / 0 |
+| Camera-batched CUDA Graph, scaled FP16 | 21.52 / 26.39 | 0.764 / 1.567 |
+| Camera-batched CUDA Graph, TF32 | 23.59 / 31.35 | 0.764 / 1.546 |
+| VDCores default, four memory warps | 13.65 / 14.67 | 0.571 / 0.679 |
+| VDCores, one memory warp | 12.92 / 13.96 | 0.571 / 0.679 |
+
+Against the faster, scaled-FP16 graph, speedups were 1.58× / 1.80× for the default and 1.67× / 1.89× for the compact layout. Both VDCores layouts passed the action and point tolerances for all seeds, with bitwise-identical outputs across layouts. The scaled-FP16 graph exceeded 1 mm at B2 on seeds 14, 15 and 23. The TF32 graph exceeded it on 15, 16 and 23. The released-decoder graph reproduced upstream exactly on these inputs. The two extra graph controls used separate H100 allocations. [Graph implementations](../../../app/python/uma/bench_prediction.py)
+
+## Earlier one-block-per-SM comparison
+
+Both resident shapes launch 132 cooperative blocks once on a 132-SM H100. The default has four compute warps and the original four memory warps. The faster shape adds four compute warps inside the same CTA. Both compute warpgroups execute the same instruction on different tiles and publish one completion per CTA. Physical occupancy from the final sm_90a cubin was one block per SM at both launch settings. Static shared memory was 14,656 bytes per block. The default used 202 KiB of dynamic shared memory and 255 registers per thread. The faster shape used 212 KiB and 168 registers. The UMA memory program issues descriptor TMA loads on port 0. Port 1 and the store warp participate in termination. [Kernel](../../../include/dae/dae2.cuh) · [Memory instructions](../../../python/dae/resident.py)
+
+| Warm median wall time in ms | B1 motion | B2 language |
+| --- | ---: | ---: |
+| Released upstream | 316.30 | 321.44 |
+| Camera-batched CUDA Graph | 22.16 | 26.73 |
+| VDCores, 256 threads | 16.76 | 22.00 |
+| VDCores, 384 threads | 14.69 | 15.73 |
+
+The 384-thread layout reduced latency by 33.7% / 41.1% against the graph. The original 256-thread layout remains the default. Use `--compute-warpgroups 2` on the owner to select the faster layout. The controls ran first with the owner stopped on the same allocation. Upstream used 21 warm samples. CUDA Graph and each prepared VDCores loop used 51. VDCores wall time covers acquisition through completion and release on prefilled frames. The controls time prediction through stream completion. The measurements exclude physical acquisition and actuation. [Benchmark commands](../../../app/python/uma/README.md)
+
+| Independently timed phase in ms | Upstream B1 / B2 | CUDA Graph B1 / B2 |
+| --- | ---: | ---: |
+| Input and EMA | 1.72 / 1.68 | 1.82 / 1.50 |
+| Preprocessing and encoding | 32.05 / 31.26 | 7.15 / 8.53 |
+| Solve call | 282.14 / 278.13 | 11.39 / 14.57 |
+| Output conversion | 2.14 / 2.09 | 2.21 / 1.95 |
+
+| Resident GPU stage in ms | 256 threads B1 / B2 | 384 threads B1 / B2 |
+| --- | ---: | ---: |
+| Cached or inactive text prefix | 0.18 / 0.16 | 0.20 / 0.17 |
+| Observation and Gaussian noise | 0.15 / 0.25 | 0.15 / 0.21 |
+| Vision completion | 3.19 / 6.14 | 2.55 / 3.92 |
+| Remaining geometry and prompt | 3.16 / 1.14 | 3.01 / 0.82 |
+| Decoder masks | 0.07 / 0.11 | 0.06 / 0.07 |
+| Context and ten Euler steps | 9.27 / 13.82 | 8.97 / 9.98 |
+| Output conversion | 0.03 / 0.03 | 0.03 / 0.03 |
+
+Stage timestamps come from separate instrumented frames and count overlapped work once. Both shapes execute all 1,424 bound instruction occurrences in the same external VM generation, including traversal of cached and zero-extent operations. The benchmark’s `--placement-csv` option exports the first VDCore, the block count and the reload-only flag for each occurrence. [Placement export](../../../app/python/uma/bench_prediction.py) · [Descriptor binding](../../../python/dae/resident.py)
+
+In the 384-thread schedule, the recorded B1 motion fixture assigns 132 blocks to dense image preprocessing, one to Philox initialization, 11 to flow noise and 2 to action noise. Two blocks take depth sampling through farthest-point selection while 130 are eligible for SigLIP. PointNet can then use all 132. For B2 language the full geometry branch has 24 blocks and vision has 108. Flow and action noise use 21 and 3 blocks. The final action and point transforms use 1 / 3 blocks at B1 and 1 / 6 at B2. Eligible blocks with no tile advance to the next instruction. [Perception assignment](../../../app/python/uma/vision.py) · [Tile counts](../../../python/dae/row_tasks.py)
+
+The placement sweep compared serial perception with geometry subsets of 2–48 blocks, caps on input, normalization, projection and PointNet operations, and decoder tile widths. The measured original-layout B1 baseline fell from 17.83 to 16.76 ms when QKV, GELU and gated residual tiles changed from 64/64/16 to 96/128/32 output columns. This same width set serves both workloads. Larger groups of K panels, 16–48 descriptors per transfer, alternate prefetch distances and register caps of 168/208 on the 256-thread block gave no consistent gain. An experimental 288-thread shape used a single descriptor warp and measured 12.83 / 14.33 ms at 204 KiB. Both delivered layouts keep the original allocation, store and two load warps.
+
+Both delivered shapes passed the two-process 67-generation restart regression. In the final comparison one launch of the 256-thread owner served 332 executions, and one launch of the 384-thread owner served 509. A warm prepared frame completed with the owner CPU suspended and the optional host dispatcher disabled. CUPTI recorded zero client kernels and zero client memory copies, and the positive control recorded one of each. The faster layout passed changed and cropped frames, missing sensors and 32 independent motion RNG states with a worst future-point coordinate error of 0.913 mm against upstream. [Restart tests](../../../tests/script/check_resident.py) · [Prediction verification](../../../app/python/uma/verify.py)
+
+The final rebuild repeated the full-grid restart checks and returned 16.757 / 22.000 ms and 15.655 / 15.738 ms in independent 41-frame confirmation runs of the 256-thread and 384-thread layouts, respectively.
+
+## Earlier direct GPU instruction program with two blocks per SM
 
 After preparation, `with program.frame() as frame` leases raw input and output storage. One `frame.submit(seed=...)` issues one GPU generation. The new `OP_PREPARE_PHILOX` prepares the depth, action and flow RNG states from 32 bytes of frame input and bound draw layouts. The two `OP_FLOW_NOISE` instructions draw and apply Gaussian noise. Depth sampling, vision and geometry, prompt encoding, masks, all Euler steps and both robot-frame output conversions follow their dependencies inside the image. Physical capture and actuation are external. New language text is tokenized at bind time. Unseeded calls reserve ranges in the two process-owned PyTorch generators before restart. [Direct loop](../../../app/python/uma/README.md) · [GPU state and noise](../../../include/task/flow_prepare.cuh)
 
@@ -68,7 +172,7 @@ UMA calls the robot policy an *actor*. The encoder conditions that policy on the
 | Task | Encode reference geometry and motion with temporal, spatial and cross-attention, or run the text transformer and language aggregator | 16 specification tokens, decoder masks and attention topology |
 | Flow and outputs | Compute each layer's isolated context K/V, perform ten Euler steps, unnormalize and transform coordinates | Independent action and future-point tensors in the robot base frame |
 
-All phases can use the same 264 CTAs on the H100's 132 SMs. Data-dependent work sizes determine how many CTAs have useful tiles. A producer writes into the owner's GPU arena and publishes to sharded counters. Consumer CTAs acquire those counters before reading. The frame API reads observations and writes results in a leased GPU slot. The ordinary-tensor adapter stages inputs and takes independent output snapshots. Both use the shared control ring. One terminal `BarrierThenJumpTo` reports completion and parks the grid. The host validates shapes, tokenizes new text, reserves RNG offsets and selects weights. A newly acquired language binding computes its text features once and reuses them until another binding overwrites the arena. [Static image](../../../app/python/uma/worker.py) · [Scheduling and IPC](../../../python/dae/resident.py) · [Raw observation and noise](../../../app/python/uma/observation.py) · [Text](../../../app/python/uma/text.py)
+All phases use the same 132 VDCores on the 132-SM H100. Data-dependent work sizes determine how many CTAs have useful tiles. A producer writes into the owner's GPU arena and publishes to sharded counters. Consumer CTAs acquire those counters before reading. The frame API reads observations and writes results in a leased GPU slot. The ordinary-tensor adapter stages inputs and takes independent output snapshots. Both use the shared control ring. One terminal `BarrierThenJumpTo` reports completion and parks the grid. The host validates shapes, tokenizes new text, reserves RNG offsets and selects weights. A newly acquired language binding computes its text features once and reuses them until another binding overwrites the arena. [Static image](../../../app/python/uma/worker.py) · [Scheduling and IPC](../../../python/dae/resident.py) · [Raw observation and noise](../../../app/python/uma/observation.py) · [Text](../../../app/python/uma/text.py)
 
 The direct entry point is `VDCoresActor.predict(observation, ...)`. The released input format uses CUDA uint8 RGB and FP32 depth, camera, pose and point tensors. Scene and prompt depth normally share the camera resolution. An already-224-pixel scene paired with unresized, differently sized prompt depth uses the compatibility path. Calling the upstream free function on the wrapper also uses upstream public input assembly and its final point transform. Binding new shapes, prompts or weights can run client-side CUDA setup. On repeated direct calls, CUPTI found only input/output or workspace memory transfers in the client. [Public adapter](../../../app/python/uma/backend.py) · [Operand staging](../../../src/torch_runtime.cu)
 
@@ -122,7 +226,9 @@ With a declared downstream CUDA stream, the producer publishes one restart epoch
 
 On H100 the 21-call public medians were 15.577 ms for batch-one motion and 17.419 ms for batch-two language, including the final synchronization. Against the earlier matched batched graph this reduces latency by 30.0% and 35.5%. The median CPU time through submission was 0.732 / 0.716 ms. Separate instrumented GPU intervals were 14.747 / 16.620 ms. These runs also tiled SigLIP projections across contiguous tokens from different views. An interleaved base/changed/changed/base comparison isolated savings of about 0.25 / 0.45 ms from the tiling change. Both benchmark outputs were bit-identical across the two tilings. Attention continues to respect the boundaries between camera views. [Benchmark](../../../app/python/uma/bench_prediction.py) · [Vision lowering](../../../app/python/uma/vision.py)
 
-## Perception placement
+## Earlier perception placement with two blocks per SM
+
+The placement unit of this earlier UMA row image was one resident CUDA block (CTA), containing a compute warpgroup and a descriptor-loading warp. The H100 grid had 264 such workers on 132 SMs. An instruction's CTA range defaults to the entire grid. The binding caps participation by its tile count. For the 27-time-position, 24-point recording, RGB preprocessing uses 264 workers, Philox setup uses one, and action/flow noise uses 3/21 workers at B1 and 5/41 at B2. The final action/point transforms use 1/6 and 1/11, respectively. The decoder and ten Euler steps reuse the pool, with participation set separately for each instruction. Between frames the grid parks at its restart gate. These counts describe scheduled work. Hardware SM utilization requires a separate measurement. [Tile counts](../../../python/dae/row_tasks.py) · [Descriptor binding](../../../python/dae/resident.py)
 
 On the 264-CTA H100 owner, the batch-one motion binding reserves four CTAs for depth sampling through farthest-point selection while the remaining CTAs run SigLIP. The entire grid is eligible for the subsequent motion PointNet. The batch-two language binding assigns 48 CTAs to depth and PointNet through the final center projection. Patch sampling joins the geometry and visual outputs using their descriptor dependencies. Each supported PointNet neighborhood fits in one 64-row matrix tile, so its final projection can apply the validity mask and max reduction before writing the per-center feature. The two-query-tile SigLIP attention shares key and value loads across 32 query rows. [Placement](../../../app/python/uma/vision.py) · [PointNet lowering](../../../app/python/uma/pointnet.py)
 

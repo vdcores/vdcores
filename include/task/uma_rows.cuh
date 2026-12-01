@@ -5,7 +5,7 @@
 namespace row_tasks {
 // NCHW RGB pixels to convolution rows in the checkpoint's C, patch-Y, patch-X order.
 __device__ inline void vision_patchify(const Task &t, float *) {
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * 196 * 768; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * 196 * 768; i += t.stride() * 128) {
     int inner = i % 768, patch = (i / 768) % 196, b = i / (196 * 768);
     int c = inner / 256, y = (patch / 14) * 16 + (inner / 16) % 16,
         x = (patch % 14) * 16 + inner % 16;
@@ -21,7 +21,7 @@ __device__ inline void vision_patchify(const Task &t, float *) {
 __device__ __noinline__ void vision_sample(const Task &t, float *) {
   int bsz = t.a[0], rows = t.a[1], stride = t.a[2], d = stride - 1;
   int ph = t.a[3], pw = t.a[4], height = t.a[5], width = t.a[6];
-  for (int i = t.rank() * 128 + threadIdx.x; i < bsz * rows * stride; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < bsz * rows * stride; i += t.stride() * 128) {
     int c = i % stride, item = i / stride, b = item / rows;
     float2 pixel = reinterpret_cast<const float2 *>(t.p[0])[item];
     bool finite = isfinite(pixel.x) && isfinite(pixel.y);
@@ -62,7 +62,7 @@ __device__ __noinline__ void dense_attention(const Task &t, float *tile) {
   constexpr int column_warps = TwoTiles ? 2 : 4, parts = 1 + int(Compensate);
   int rows = t.a[1], heads = t.a[2], keys = TwoTiles ? 196 : t.a[11];
   int padded = (keys + 15) / 16 * 16, qtiles = (rows + qrows - 1) / qrows;
-  int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  int tid = row_thread(), lane = tid % 32, warp = tid / 32;
   int qr = 16 * (warp / column_warps), wc = warp % column_warps;
   auto *q = reinterpret_cast<__half *>(tile);
   auto *kv = q + parts * qrows * d, *prob = kv + parts * padded * d;
@@ -98,9 +98,28 @@ __device__ __noinline__ void dense_attention(const Task &t, float *tile) {
         }
       }
     };
-    int head_offset = TwoTiles && t.a[13] == 2 ? h * rows : h;
-    fill(t.ptr(0) + b * t.a[3] + head_offset, t.a[4], qrows, rows, q, row);
-    fill(t.ptr(1) + b * t.a[5] + head_offset, t.a[6], padded, keys, kv, 0);
+    const bool planes = TwoTiles && t.a[13] == 3;
+    const int head_offset = TwoTiles && t.a[13] == 2 ? h * rows : h;
+    auto &state = row_stages();
+    auto *bar = state.bar + 2;
+    int phase = state.phases[1];
+    auto load_planes = [&](int operand, __half *dst, int start, int count) {
+      auto *src = t.ptr<__half>(operand) + 2 * (b * t.a[3 + 2 * operand] +
+                                                 (h / d) * t.a[4 + 2 * operand]) + start * d;
+      cute::SM90_BULK_COPY_G2S::copy(src, bar, dst, count * d * sizeof(__half));
+      cute::SM90_BULK_COPY_G2S::copy(src + 224 * d, bar, dst + count * d, count * d * sizeof(__half));
+    };
+    if (planes) {
+      if (!tid) {
+        cute::set_barrier_transaction_bytes(*bar, 4 * d * (qrows + padded));
+        load_planes(0, q, row, qrows);
+        load_planes(1, kv, 0, padded);
+      }
+      cute::wait_barrier(*bar, phase);
+    } else {
+      fill(t.ptr(0) + b * t.a[3] + head_offset, t.a[4], qrows, rows, q, row);
+      fill(t.ptr(1) + b * t.a[5] + head_offset, t.a[6], padded, keys, kv, 0);
+    }
     group_sync();
     Query a[4], a_lo[4];
     for (int z = 0; z < 4; ++z) {
@@ -130,6 +149,10 @@ __device__ __noinline__ void dense_attention(const Task &t, float *tile) {
       store_matrix_sync(s + qr * padded + col, dots, padded, mem_row_major);
     }
     group_sync();
+    if (planes && !tid) {
+      cute::set_barrier_transaction_bytes(*bar, 4 * d * padded);
+      load_planes(2, kv, 0, padded);
+    }
     for (int r = warp; r < qrows; r += 4) {
       float *score = s + r * padded;
       float mx = -CUDART_INF_F, sum = 0.f;
@@ -173,7 +196,10 @@ __device__ __noinline__ void dense_attention(const Task &t, float *tile) {
         }
       }
     }
-    fill(t.ptr(2) + b * t.a[7] + head_offset, t.a[8], padded, keys, kv, 0);
+    if (planes)
+      cute::wait_barrier(*bar, phase ^ 1);
+    else
+      fill(t.ptr(2) + b * t.a[7] + head_offset, t.a[8], padded, keys, kv, 0);
     group_sync();
     float *result = TwoTiles ? tile : s + 16 * padded;
     const int prob_stride = TwoTiles ? 2 * padded : padded;
@@ -206,7 +232,7 @@ __device__ __noinline__ void dense_attention(const Task &t, float *tile) {
     }
     group_sync();
     if constexpr (TwoTiles) {
-      if (t.a[13] == 2) {
+      if (t.a[13] >= 2) {
         for (int i = 2 * tid; i < qrows * d; i += 256) {
           int r = row + i / d;
           if (r < rows) {
@@ -279,7 +305,7 @@ __device__ inline float base_coordinate(Camera camera, const float *xyz, int row
 __device__ __noinline__ void uma_output(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2], points = t.a[3];
   const bool action = t.a[4] == 1, world_points = t.a[4] == 2;
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows; i += t.stride() * 128) {
     int batch = i / rows, time = (i % rows) / points, point = i % points;
     const float *src = t.ptr(0) + i * width;
     const float *mean = t.ptr(1) + (batch * points + point) * t.a[5];
@@ -335,7 +361,7 @@ __device__ __noinline__ void uma_output(const Task &t, float *) {
 // coordinates. Their contribution and the missing-camera projection are bound once.
 __device__ inline void wrist_context(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     const int b = i / (rows * width), j = i % (rows * width);
     t.ptr(2)[b * t.a[3] + j] = t.ptr<bool>(1)[b] ? t.ptr(0)[i] + t.ptr(3)[j] : t.ptr(4)[j];
   }
@@ -344,7 +370,7 @@ __device__ inline void wrist_context(const Task &t, float *) {
 // Mode 1 writes the projected rows into their slice of the decoder context.
 __device__ inline void point_context(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     int row = i / width, c = i % width;
     if (t.a[4]) {
       int b = row / rows, r = row % rows;

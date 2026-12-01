@@ -13,19 +13,20 @@ from threading import Event, Timer
 import torch
 from dae import host_ring, runtime
 from dae.resident import ResidentClient, RowBinding, serve
-from dae.row_tasks import NarrowRows, RowTasks, pack_scaled_weight
+from dae.row_tasks import NarrowRows, RowTasks, pack_scaled_weight, scaled_tile_width
 
 
-def owner(path):
+def owner(path, groups=1, memory_warps=4):
     add = "OP_MASKED_AXPY_F32"
     serve(
         path,
         ["OP_TILED_LINEAR_TF32"],
         [add],
         4 << 20,
-        8,
         frontend=[add] * 2,
         suffix=[add] * 3,
+        compute_groups=groups,
+        memory_warps=memory_warps,
     )
 
 
@@ -70,7 +71,7 @@ def check_scaled_projection(client):
                     gates,
                 ),
             )
-        tile = 64 if qkv else 16
+        tile = scaled_tile_width(1, qkv, False)
         t.weights = {(w, tile): pack_scaled_weight(w, tile)}
         t.narrow_linear()
         t.combine(zeros, zeros, zeros)
@@ -292,6 +293,10 @@ def check_concurrent(path):
 def check(path):
     client = ResidentClient(path)
     assert client.info["pid"] != os.getpid()
+    assert (
+        client.info["sms"]
+        == torch.cuda.get_device_properties(client.arena.device).multi_processor_count
+    )
     for epoch in range(1, 12):
         n = 64 + epoch
         x = torch.randn(1, n, 64, device="cuda")
@@ -336,38 +341,47 @@ def check(path):
     return client, a[0]
 
 
-if __name__ == "__main__":
-    if len(sys.argv) == 2:
-        owner(sys.argv[1])
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = str(Path(tmp) / "worker.sock")
-            proc = subprocess.Popen(
-                [sys.executable, __file__, path], stdout=subprocess.PIPE, text=True
-            )
+def check_grid(groups, memory_warps):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = str(Path(tmp) / "worker.sock")
+        proc = subprocess.Popen(
+            [sys.executable, __file__, path, str(groups), str(memory_warps)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = proc.stdout.readline()
+            assert ready.startswith("READY"), ready
+            print(ready, end="", flush=True)
+            client, _ = check(path)
+            assert client.info["compute_groups"] == groups
+            assert client.info["memory_warps"] == memory_warps
+            check_concurrent(path)
+            check_frame_backpressure(client)
+            check_direct_operands(client)
+            # A claimed workspace remains valid while the owner drains on termination.
+            client.ring.acquire_execution()
+            proc.terminate()
             try:
-                ready = proc.stdout.readline()
-                assert ready.startswith("READY"), ready
-                print(ready, end="", flush=True)
-                client, _ = check(path)
-                check_concurrent(path)
-                check_frame_backpressure(client)
-                check_direct_operands(client)
-                # A claimed workspace remains valid while the owner drains on termination.
-                client.ring.acquire_execution()
+                proc.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                raise AssertionError("owner exited with an active publisher")
+            client.ring.release_execution()
+        except BaseException:
+            if proc.poll() is None:
                 proc.terminate()
-                try:
-                    proc.wait(timeout=0.1)
-                except subprocess.TimeoutExpired:
-                    pass
-                else:
-                    raise AssertionError("owner exited with an active publisher")
-                client.ring.release_execution()
-            except BaseException:
-                if proc.poll() is None:
-                    proc.terminate()
-                raise
-            finally:
-                tail, _ = proc.communicate(timeout=15)
-                print(tail, end="")
-            assert proc.returncode == 0 and "launches=1 executions=67" in tail
+            raise
+        finally:
+            tail, _ = proc.communicate(timeout=15)
+            print(tail, end="")
+        assert proc.returncode == 0 and "launches=1 executions=67" in tail
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        owner(sys.argv[1], *(int(arg) for arg in sys.argv[2:]))
+    else:
+        for groups, memory_warps in ((1, 4), (2, 4), (2, 1)):
+            check_grid(groups, memory_warps)

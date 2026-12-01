@@ -11,8 +11,8 @@ __device__ inline void prompt_attention(const Task &t, float *scratch) {
   if (!t.a[12] && t.a[11] >= 32 && t.a[11] <= 256)
     return dense_attention<false>(t, scratch);
   const int rows = t.a[1], heads = t.a[2], keys = t.a[11], axis = t.a[12], columns = t.a[13];
-  const int lane = threadIdx.x % 32;
-  for (int job = t.rank() * 4 + threadIdx.x / 32; job < t.a[0] * rows * heads;
+  const int lane = row_thread() % 32;
+  for (int job = t.rank() * 4 + row_thread() / 32; job < t.a[0] * rows * heads;
        job += t.stride() * 4) {
     int b = job / (rows * heads), row = job / heads % rows, h = job % heads * 64 + lane;
     const float *q = t.ptr(0) + b * t.a[3] + row * t.a[4] + h;
@@ -48,7 +48,7 @@ __device__ inline void prompt_attention(const Task &t, float *scratch) {
 // the motion or language latent and writes the specification context slice.
 __device__ inline void prompt_layout(const Task &t, float *) {
   int rows = t.a[1], width = t.a[2];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     int b = i / (rows * width), row = i / width % rows, c = i % width;
     if (t.a[4]) {
       if (t.a[5]) {

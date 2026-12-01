@@ -117,13 +117,10 @@ def packable_vision_layers(layers):
 
 def siglip_layers(ts, layers, final_norm, h, destination, text_mask=None):
     b, r, d = h.shape
-    tmp, attout, hidden, qkv = [
-        h.new_empty(b, r, width) for width in (d, d, 4 * d, 3 * d)
-    ]
+    tmp, attout, hidden = [h.new_empty(b, r, width) for width in (d, d, 4 * d)]
     # All projections apply the same weights to every token. Tile rows across
     # adjacent views; attention still addresses each view independently.
     tmp_rows = tmp.view(1, -1, d)
-    qkv_rows = qkv.view(1, -1, 3 * d)
     att_rows = attout.view(1, -1, d)
     h_rows = h.view(1, -1, d)
     hidden_rows = hidden.view(1, -1, 4 * d)
@@ -136,13 +133,21 @@ def siglip_layers(ts, layers, final_norm, h, destination, text_mask=None):
         packable_vision_layers(layers) if camera_panels else [False] * len(layers)
     )
 
-    def pack_projection():
+    camera_qkv = None
+    if any(eligible):
+        camera_qkv = h.new_empty(b, 3, 12, 224, 64)
+        qkv = camera_qkv.flatten()[: b * r * 3 * d].view(b, r, 3 * d)
+    else:
+        qkv = h.new_empty(b, r, 3 * d)
+    qkv_rows = qkv.view(1, -1, 3 * d)
+
+    def pack_projection(*, qkv_planes=False):
         if packed:
             task = ts.tasks[-1]
             weight = task.tensors[1]
             task.narrow_weight = pack_scaled_weight(weight, 64)
             args = list(task.args)
-            args[9] = 8 if packed_heads else 5
+            args[9] = 10 if qkv_planes else 5
             task.args = tuple(args)
 
     def layernorm(src, dst, layer):
@@ -167,16 +172,16 @@ def siglip_layers(ts, layers, final_norm, h, destination, text_mask=None):
         )
 
     for block, packed in zip(layers, eligible, strict=True):
-        packed_heads = packed and b <= 3
         a = block.self_attn
         layernorm(h, tmp, block.layer_norm1)
         w = torch.cat([p.weight for p in (a.q_proj, a.k_proj, a.v_proj)], 0)
         bias = torch.cat([p.bias for p in (a.q_proj, a.k_proj, a.v_proj)], 0)
         ts.linear(tmp_rows, w, bias, qkv_rows)
-        pack_projection()
-        q, k, val = qkv.chunk(3, -1)
-        if packed_heads:
-            q, k, val = qkv.view(b, 3, 12, r, 64).unbind(1)
+        pack_projection(qkv_planes=packed)
+        if packed:
+            q, k, val = camera_qkv.unbind(1)
+        else:
+            q, k, val = qkv.chunk(3, -1)
         ts._add(
             ATTENTION if text_mask is None else "OP_PROMPT_ATTENTION_D64",
             (q, k, val, attout, text_mask),
@@ -190,7 +195,7 @@ def siglip_layers(ts, layers, final_norm, h, destination, text_mask=None):
                 *attout.stride()[:2],
                 r,
                 0,
-                2 if packed_heads else 1,
+                3 if packed else 1,
                 32 if text_mask is None and r == 196 else 0,
             ],
         )
@@ -202,8 +207,7 @@ def siglip_layers(ts, layers, final_norm, h, destination, text_mask=None):
             residual=(h_rows, mask, one, one),
             gates=gate,
         )
-        if packed_heads:
-            pack_projection()
+        pack_projection()
         layernorm(h, tmp, block.layer_norm2)
         ts.linear(
             tmp_rows, block.mlp.fc1.weight, block.mlp.fc1.bias, hidden_rows, "gelu_tanh"
@@ -245,14 +249,19 @@ class PerceptionInputs:
         )
 
 
-def place_perception(tasks, vision_end, ctas, motion, clouds):
+def place_perception(tasks, vision_end, ctas, motion, clouds, compute_groups=1):
     """Place independent camera and geometry operators up to their first join."""
     if ctas < 2:
         return
-    if motion:
+    if compute_groups == 2:
+        # On 132 SMs, 32 geometry CTAs overlap the complete PointNet with
+        # camera encoding. Each selected CTA has two compute warpgroups.
+        split = min(ctas - 1, max(1, round(ctas * 32 / 132)))
+        end = len(tasks)
+    elif motion:
         # Depth selection and the sequential per-cloud FPS occupy only a few
         # CTAs. The much larger motion PointNet reuses the full grid afterward.
-        split = min(ctas - 1, 2 * clouds)
+        split = min(ctas - 1, (2 * clouds + compute_groups - 1) // compute_groups)
         end = next(
             i
             for i in range(vision_end, len(tasks))
@@ -269,7 +278,7 @@ def place_perception(tasks, vision_end, ctas, motion, clouds):
         task.cta_slice = slice(None, split)
 
 
-def perception_rows(perception, operands, context, ctas=1):
+def perception_rows(perception, operands, context, ctas=1, compute_groups=1):
     encoder, missing = perception.encoder, perception.missing
     (
         scene,
@@ -312,7 +321,7 @@ def perception_rows(perception, operands, context, ctas=1):
     geometry = pointnet_rows(
         program, encoder.pointcloud_encoder, cloud[:count], centers[:count]
     )
-    place_perception(program.tasks, vision_end, ctas, need_motion, count)
+    place_perception(program.tasks, vision_end, ctas, need_motion, count, compute_groups)
     _, rows, geo_dim = geometry.shape
     sampled = geometry.new_empty(count, rows, 769)
     program._add(

@@ -8,7 +8,7 @@ namespace row_tasks {
 __device__ inline void mask_words(const Task &t, float *scratch) {
   const int rows = t.a[1], keys = t.a[2], total = t.a[3], live = t.a[4];
   const int qr = (rows + 15) / 16, kc = (keys + 63) / 64;
-  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  const int tid = row_thread(), lane = tid % 32, warp = tid / 32;
   auto *words = t.ptr<unsigned>(2);
   auto *occupied = t.ptr<unsigned char>(2) + t.a[8];
   auto *flags = reinterpret_cast<int *>(scratch);
@@ -47,8 +47,8 @@ __device__ inline void mask_panels(const Task &t, float *) {
       panels = (rows + 63) / 64;
   if (kc > 32 || !keys)
     return;
-  int lane = threadIdx.x % 32;
-  for (int job = t.rank() * 4 + threadIdx.x / 32; job < t.a[0] * panels; job += t.stride() * 4) {
+  int lane = row_thread() % 32;
+  for (int job = t.rank() * 4 + row_thread() / 32; job < t.a[0] * panels; job += t.stride() * 4) {
     int b = job / panels, q0 = job % panels * 64;
     bool used = false, full = lane < kc;
     if (lane < kc)

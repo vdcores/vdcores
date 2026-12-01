@@ -24,7 +24,7 @@ from .instructions import (
 from .launcher import Launcher
 from .row_tasks import OUTPUT, RECORD, _linear_maps, _pack_records
 
-ROW_ABI = 13
+ROW_ABI = 15
 COUNTER_SHARDS = 16
 
 
@@ -73,15 +73,22 @@ class ResidentGrid:
     """Only the owner process constructs this object. Its instruction arrays stay immutable."""
 
     def __init__(
-        self, prefix, body, arena_bytes, sms, frontend, suffix, ring, frame_bytes
+        self,
+        prefix,
+        body,
+        arena_bytes,
+        sms,
+        frontend,
+        suffix,
+        ring,
+        frame_bytes,
+        compute_groups,
+        memory_warps,
     ):
         self.prefix, self.body = list(prefix), list(body)
         device = torch.cuda.current_device()
         props = torch.cuda.get_device_properties(device)
-        max_blocks = 2 * min(132, props.multi_processor_count)
-        self.sms = sms or max_blocks
-        if not 0 < self.sms <= max_blocks:
-            raise ValueError("invalid resident CTA count")
+        self.sms = sms
         builder = Launcher(1, device=device)
         self.frontend, self.suffix = list(frontend), list(suffix)
         sections = [self.frontend, self.prefix, self.body, self.suffix]
@@ -139,7 +146,7 @@ class ResidentGrid:
                     builder.i(
                         ComputeInstruction(
                             getattr(runtime.opcode, op),
-                            [offset, 2 | int(keep), prefetch],
+                            [offset, int(keep), prefetch],
                         )
                     )
                 position += len(segment)
@@ -183,6 +190,8 @@ class ResidentGrid:
             "descriptor_group": self.group,
             "body": self.body,
             "sms": self.sms,
+            "compute_groups": compute_groups,
+            "memory_warps": memory_warps,
             "handle": handle.hex(),
             "address": self.arena.data_ptr(),
             "size": self.arena.numel(),
@@ -194,12 +203,16 @@ class ResidentGrid:
         }
         self.stream = torch.cuda.Stream()
         torch.cuda.synchronize()
-        runtime.start_resident_rows(
+        launch = runtime.start_resident_rows
+        shared = builder.smem_size
+        if compute_groups == 2:
+            launch = runtime.start_resident_rows_wide
+            shared = runtime.config.row_wide_shared_bytes
+            if memory_warps == 1:
+                launch = runtime.start_resident_rows_compact
+        launch(
             self.sms,
-            # Both the descriptor base and the MMA tile base require 1 KiB alignment.
-            2048
-            + runtime.config.row_descriptor_slots * 4096
-            + runtime.config.row_scratch_slots * runtime.config.slot_size,
+            shared,
             self.compute,
             self.memory,
             self.maps,
@@ -225,19 +238,32 @@ class ResidentGrid:
 
 
 def serve(
-    path, prefix, body, arena_bytes, sms=0, *, frontend=(), suffix=(), frame_bytes=None
+    path,
+    prefix,
+    body,
+    arena_bytes,
+    sms=0,
+    *,
+    frontend=(),
+    suffix=(),
+    frame_bytes=None,
+    compute_groups=1,
+    memory_warps=4,
 ):
     """Own one GPU grid and its mapped ring until active producers and consumers retire."""
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     start = time.perf_counter()
-    if not sms:
-        sms = 2 * min(
-            132,
-            torch.cuda.get_device_properties(
-                torch.cuda.current_device()
-            ).multi_processor_count,
-        )
+    physical_sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    sms = sms or physical_sms
+    if not 0 < sms <= physical_sms:
+        raise ValueError(f"resident grid requested {sms} blocks for {physical_sms} SMs")
+    if compute_groups not in (1, 2):
+        raise ValueError("a resident block supports one or two compute warpgroups")
+    if memory_warps not in (1, 4) or (memory_warps == 1 and compute_groups != 2):
+        raise ValueError("the one-memory-warp row image requires two compute warpgroups")
     ring = host.HostRing.create(sms)
     grid = None
     published = False
@@ -246,12 +272,21 @@ def serve(
         if frame_bytes is None:
             frame_bytes = min(16 << 20, max(64 << 10, arena_bytes // host.CAPACITY))
         grid = ResidentGrid(
-            prefix, body, arena_bytes, sms, frontend, suffix, ring, frame_bytes
+            prefix,
+            body,
+            arena_bytes,
+            sms,
+            frontend,
+            suffix,
+            ring,
+            frame_bytes,
+            compute_groups,
+            memory_warps,
         )
         ring.publish(path, grid.info)
         published = True
         print(
-            f"READY {path} pid={os.getpid()} launches=1 startup_ms={1000 * (time.perf_counter() - start):.2f}",
+            f"READY {path} pid={os.getpid()} launches=1 blocks={sms} compute_warpgroups={compute_groups} memory_warps={memory_warps} startup_ms={1000 * (time.perf_counter() - start):.2f}",
             flush=True,
         )
         stopping = False
@@ -806,7 +841,9 @@ class RowBinding:
                 raise ValueError("placed task exceeds the descriptor dependency count")
             sizes[i], starts[i] = end - start, start
         # Dependencies already serialize writers to this output storage, so their
-        # temporary attention partials may share a buffer. Both CTAs must be resident.
+        # temporary attention partials may share a buffer. An even CTA stride
+        # keeps each producer/consumer pair together on a second pass.
+        groups = info.get("compute_groups", 1)
         partitions = {}
         for i, t in enumerate(tasks):
             if (
@@ -817,7 +854,13 @@ class RowBinding:
                 continue
             batch, rows, heads = t.args[:3]
             tiles = batch * ((rows + 63) // 64) * heads
-            if not tiles or 2 * tiles > sizes[i] or t.args[14] < 8:
+            ctas = sizes[i]
+            if (
+                not tiles
+                or tiles > ctas
+                or (groups == 1 and 2 * tiles > ctas and ctas % 2)
+                or t.args[14] < 8
+            ):
                 continue
             key = storage_key(t.tensors[3]), tiles
             if key not in partitions:
@@ -827,7 +870,9 @@ class RowBinding:
                 partitions[key] = pointer(partials), pointer(ready)
             records["p"][i, 5], records["p"][i, 8] = partitions[key]
             records["a"][i, 15] += tiles << 16
-        active = np.minimum(sizes, records["a"][:, 15] >> 16)
+        tiles = records["a"][:, 15] >> 16
+        active = np.minimum(sizes, (tiles + groups - 1) // groups)
+        records["a"][:, 15] = (records["a"][:, 15] & 65535) | (active << 16)
         placed = sizes != info["sms"]
         records["a"][placed, 15] = (
             (records["a"][placed, 15] & 255)
@@ -866,6 +911,8 @@ class RowBinding:
         invariant = np.fromiter(
             (i < once or t.once for i, t in enumerate(tasks)), dtype=bool
         )
+        self.instruction_placement = starts, active, invariant
+        self.instruction_tiles = np.where([t.args[0] != 0 for t in tasks], tiles, 0)
         records["p"][invariant, 9] |= np.uint64(2)
         padded = np.zeros(sum(slots), dtype=RECORD)
         src = dst = 0

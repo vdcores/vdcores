@@ -7,9 +7,9 @@ namespace row_tasks {
 // Both point arrays contain XYZ and a validity flag. Indices -1 mark padding.
 __device__ inline void point_neighbors(const Task &t, float *) {
   const int queries = t.a[1], k = t.a[2], points = t.a[3];
-  const int lane = threadIdx.x % 32;
+  const int lane = row_thread() % 32;
   const float radius = __int_as_float(t.a[6]);
-  for (int row = t.rank() * 4 + threadIdx.x / 32; row < t.a[0] * queries; row += t.stride() * 4) {
+  for (int row = t.rank() * 4 + row_thread() / 32; row < t.a[0] * queries; row += t.stride() * 4) {
     const int b = row / queries, q = row % queries;
     float4 query = t.ptr<float4>(1)[b * t.a[5] + q];
     int *indices = t.ptr<int>(2) + row * k;
@@ -41,7 +41,7 @@ __device__ inline void point_neighbors(const Task &t, float *) {
 __device__ inline void point_group(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2], k = t.a[3], channels = t.a[4];
   const float radius = __int_as_float(t.a[8]);
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     int row = i / width, c = i % width, b = row / rows, q = (row % rows) / k;
     int point = t.ptr<int>(0)[row];
     float value = 0.f;
@@ -58,7 +58,7 @@ __device__ inline void point_group(const Task &t, float *) {
 
 __device__ inline void point_max(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2], k = t.a[3];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     int row = i / width, c = i % width;
     const int *indices = t.ptr<int>(1) + row * k;
     float value = 0.f;

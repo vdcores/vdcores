@@ -17,12 +17,47 @@ def check_philox_state(device):
     assert state.tolist() == [[seed, 20, 12, 256], [42, seed - 3, 8, 512], [42, 4, 4, 768]]
 
 
+def check_camera_planes(device):
+    batch, rows, heads, channels = 2, 196, 2, 64
+    qkv = torch.randn(3, batch, rows, heads * channels, device=device)
+    tasks = RowTasks()
+    results = []
+    for packed in (False, True):
+        q, k, v = qkv.unbind()
+        if packed:
+            # Each head has two aligned half planes, including the tail rows.
+            storage = qkv.new_zeros(3, batch, heads, 224, channels)
+            planes = storage.view(torch.float16).view(3, batch, heads, 2, 224, channels)
+            src = qkv.view(3, batch, rows, heads, channels).transpose(2, 3)
+            high = src.half()
+            planes[:, :, :, 0, :rows] = high
+            planes[:, :, :, 1, :rows] = ((src - high.float()) * 1024).half()
+            q, k, v = storage.unbind()
+        out = torch.empty_like(qkv[0])
+        args = [batch, rows, heads, *q.stride()[:2], *k.stride()[:2],
+                *v.stride()[:2], *out.stride()[:2], rows, 0, 3 if packed else 1, 32]
+        tasks._add("OP_DENSE_ATTENTION_D64_F32", (q, k, v, out, None), args)
+        results.append(out)
+    RowProgram(tasks.tasks).launch()
+    # The packed opcode emits scaled, SW128-swizzled 64x64 activation tiles
+    # for the next projection. Compare just the valid rows of each head.
+    r = torch.arange(batch * rows, device=device)[:, None]
+    c = torch.arange(heads * channels, device=device)
+    within = (r % 64) * 64 + c % 64
+    offset = ((r // 64) * heads + c // 64) * 4096 + (within ^ ((within >> 3) & 56))
+    actual = results[1].view(torch.float16).flatten()[offset]
+    expected = (4 * results[0].view(batch * rows, -1)).half()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @torch.no_grad()
 def main():
     torch.manual_seed(351)
     device = torch.device("cuda")
     if "OP_PREPARE_PHILOX" in runtime.supported_compute_ops:
         check_philox_state(device)
+    if "OP_DENSE_ATTENTION_D64_F32" in runtime.supported_compute_ops:
+        check_camera_planes(device)
 
     def rand(*shape):
         return torch.randn(shape, device=device)

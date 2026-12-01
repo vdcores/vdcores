@@ -8,6 +8,17 @@
 
 namespace row_tasks {
 
+// The first one or two 128-thread warpgroups execute row tiles. The
+// remaining warps independently execute the memory instruction image.
+__device__ inline unsigned compute_groups() { return blockDim.x > numThreads ? 2 : 1; }
+__device__ inline unsigned instruction_thread() { return threadIdx.x; }
+__device__ inline unsigned compute_group() { return threadIdx.x / 128; }
+__device__ inline unsigned row_thread() { return threadIdx.x % 128; }
+__device__ inline void instruction_sync() {
+  if (compute_groups() == 2) __sync_barrier<10, 256>();
+  else __sync_compute_group(128);
+}
+
 // One TMA-loaded descriptor per task. The remainder of its shared allocation
 // is private tile scratch. Python's row_tasks.py packs this 160-byte ABI.
 struct alignas(16) Task {
@@ -19,11 +30,12 @@ struct alignas(16) Task {
   __device__ unsigned active() const {
     return (unsigned(a[15]) >> 16) & (placed() ? 0x1fff : 0x3fff);
   }
-  __device__ unsigned rank() const {
+  __device__ unsigned cta_rank() const {
     unsigned start = ((unsigned(a[15]) >> 8) & 255) | ((unsigned(a[15]) >> 21) & 256);
     return blockIdx.x - (placed() ? start : 0u);
   }
-  __device__ unsigned stride() const { return placed() ? active() : gridDim.x; }
+  __device__ unsigned rank() const { return cta_rank() * compute_groups() + compute_group(); }
+  __device__ unsigned stride() const { return (placed() ? active() : gridDim.x) * compute_groups(); }
 
   template <class T = float> __device__ T *ptr(int i) const { return static_cast<T *>(p[i]); }
 };
@@ -66,11 +78,11 @@ struct StageBarriers {
   unsigned phases[2];
 };
 __device__ inline StageBarriers &row_stages() {
-  __shared__ StageBarriers state;
-  return state;
+  __shared__ StageBarriers state[2];
+  return state[compute_group()];
 }
 __device__ inline void initialize_stages() {
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0 && compute_group() < compute_groups()) {
     auto &state = row_stages();
     for (int i = 0; i < 3; ++i)
       cute::initialize_barrier(state.bar[i]);
@@ -78,7 +90,10 @@ __device__ inline void initialize_stages() {
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
 }
-__device__ inline void group_sync() { __sync_compute_group(128); }
+__device__ inline void group_sync() {
+  if (compute_group() == 0) __sync_compute_group(128);
+  else __sync_barrier<9, 128>();
+}
 
 __device__ inline float warp_sum(float x) {
 #pragma unroll
@@ -144,7 +159,7 @@ __device__ inline void linear_unaligned(const Task &t, float *shared) {
   int batches = t.a[0], rows = t.a[1], k = t.a[2], n = t.a[3];
   int xb = t.a[4], xr = t.a[5];
   constexpr int M = 32, N = 64, K = 32;
-  const int tid = threadIdx.x, warp = tid / 32;
+  const int tid = row_thread(), warp = tid / 32;
   float *sa = shared, *sw = sa + M * K;
   int mt = (rows + M - 1) / M, nt = (n + N - 1) / N;
   for (int tile = t.rank(); tile < batches * mt * nt; tile += t.stride()) {
@@ -203,8 +218,8 @@ __device__ inline void load_operand_pair(const Task &t, float *tile, uint64_t *b
 // every eight columns. Reuse the row predicate and load/store channel pairs.
 template <int N, class Fragment>
 __device__ inline void write_tile(const Task &t, Fragment &acc, int b, int row, int col) {
-  const int sub = threadIdx.x % 4;
-  const int first_row = row + threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+  const int sub = row_thread() % 4;
+  const int first_row = row + row_thread() / 32 * 16 + row_thread() / 4 % 8;
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     int r = first_row + 8 * j;
@@ -261,7 +276,7 @@ template <int N, class Fragment>
 __device__ __forceinline__ void write_neighbor_max(const Task &t, Fragment &acc, int batch,
                                                 int row, int col, float *tile) {
   const int rows = t.a[1], width = t.a[3], neighbors = t.a[10];
-  const int tid = threadIdx.x, first = tid / 32 * 16 + tid / 4 % 8;
+  const int tid = row_thread(), first = tid / 32 * 16 + tid / 4 % 8;
   const int *indices = t.ptr<int>(6) + batch * rows + row;
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
@@ -298,8 +313,8 @@ __device__ __forceinline__ void write_neighbor_max(const Task &t, Fragment &acc,
 template <int N, class Fragment>
 __device__ inline void write_panels(const Task &t, Fragment &acc, int b, int row, int col,
                                     float *tile) {
-  int sub = threadIdx.x % 4;
-  int first = row + threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+  int sub = row_thread() % 4;
+  int first = row + row_thread() / 32 * 16 + row_thread() / 4 % 8;
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     int r = first + 8 * j;
@@ -317,7 +332,7 @@ __device__ inline void write_panels(const Task &t, Fragment &acc, int b, int row
   }
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   group_sync();
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
 #pragma unroll
     for (int j = 0; j < N / 32; ++j) {
       if (col + j * 32 < t.a[3]) {
@@ -340,7 +355,7 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
   auto layout = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _32>{});
   auto weight_layout = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<Int<N>, _32>{});
   auto mma = make_tiled_mma(MMA_Atom<Atom>{});
-  auto thr = mma.get_slice(threadIdx.x);
+  auto thr = mma.get_slice(row_thread());
   auto coords = make_identity_tensor(Shape<_64, Int<N>>{});
   auto accum = thr.partition_fragment_C(coords);
   auto *bar = reinterpret_cast<uint64_t *>(scratch);
@@ -351,7 +366,7 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
     return;
   constexpr int stages = 4;
   unsigned phases = 0;
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     if (t.p[9]) {
       // A persistent grid can see a new tensor map at the same mailbox address.
       asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(t.p[4])
@@ -367,7 +382,7 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
   for (int work = t.rank(); work < t.a[0] * mt * nt; work += t.stride()) {
     int b = work / (mt * nt), row = work / nt % mt * 64, col = work % nt * N;
     const int chunks = (k + depth - 1) / depth;
-    if (threadIdx.x == 0)
+    if (row_thread() == 0)
       for (int j = 0; j < stages && j < chunks; ++j)
         load_operand_pair<N>(t, tiles + j * panel, bar + j, b, row, col, j * depth);
     clear(accum);
@@ -390,7 +405,7 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
       }
       warpgroup_commit_batch();
       warpgroup_wait<0>();
-      if (threadIdx.x == 0) {
+      if (row_thread() == 0) {
 #pragma unroll
         for (int lane = 0; lane < 2; ++lane) {
           int next = pair + stages + lane;
@@ -407,7 +422,7 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
     else
       write_tile<N>(t, accum, b, row, col);
   }
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     for (int i = 0; i < stages; ++i)
       asm volatile(
           "mbarrier.inval.shared::cta.b64 [%0];" ::"r"((uint32_t)__cvta_generic_to_shared(bar + i))
@@ -418,8 +433,8 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
 template <int N, bool Qkv, class Fragment>
 __device__ inline void write_dense_projection(const Task &t, Fragment &acc, int batch, int row,
                                               int col, float *tiles) {
-  int sub = threadIdx.x % 4;
-  int first = threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+  int sub = row_thread() % 4;
+  int first = row_thread() / 32 * 16 + row_thread() / 4 % 8;
   bool transpose = Qkv && col >= 2 * (t.a[3] / 3);
 #pragma unroll
   for (int i = 0; i < N / 8; ++i) {
@@ -443,7 +458,7 @@ __device__ inline void write_dense_projection(const Task &t, Fragment &acc, int 
   }
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   group_sync();
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     if constexpr (Qkv) {
 #pragma unroll
       for (int h = 0; h < N / 32; ++h)
@@ -463,7 +478,7 @@ __device__ inline void write_dense_projection(const Task &t, Fragment &acc, int 
 template <int N, class Fragment>
 __device__ inline void write_gated_projection(const Task &t, Fragment &acc, int b, int row, int col,
                                               float *tiles) {
-  int sub = threadIdx.x % 4, first = threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+  int sub = row_thread() % 4, first = row_thread() / 32 * 16 + row_thread() / 4 % 8;
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     int r = first + 8 * j;
@@ -485,7 +500,7 @@ __device__ inline void write_gated_projection(const Task &t, Fragment &acc, int 
   }
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   group_sync();
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     const char *map = static_cast<const char *>(t.p[5]) + 128 * (t.a[13] >> 1);
     cute::SM90_TMA_STORE_4D::copy(map, tiles, 0, row, col / 32, b);
     cuda::ptx::cp_async_bulk_commit_group();
@@ -506,7 +521,7 @@ __device__ __noinline__ void linear_grouped(const Task &t, float *scratch) {
   auto la = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _32>{});
   auto lw = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<Int<N>, _32>{});
   auto mma = make_tiled_mma(MMA_Atom<Atom>{});
-  auto thr = mma.get_slice(threadIdx.x);
+  auto thr = mma.get_slice(row_thread());
   auto accum = thr.partition_fragment_C(make_identity_tensor(Shape<_64, Int<N>>{}));
   auto &persistent = row_stages();
   auto *bar = persistent.bar;
@@ -514,7 +529,7 @@ __device__ __noinline__ void linear_grouped(const Task &t, float *scratch) {
   constexpr int ap = 64 * 32, wp = N * 32, stage = Group * (ap + wp);
   int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 63) / 64, nt = (n + N - 1) / N;
   const int count = N >= 96 ? 384 / (32 * Group) : k / (32 * Group);
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(t.p[4]) : "memory");
     asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(t.p[5]) : "memory");
     if (N == 128 || (t.a[14] & 256)) {
@@ -526,7 +541,7 @@ __device__ __noinline__ void linear_grouped(const Task &t, float *scratch) {
   for (int work = t.rank(); work < t.a[0] * mt * nt; work += t.stride()) {
     int b = work / (mt * nt), row = work / nt % mt * 64, col = work % nt * N;
     auto load = [&](int i) {
-      if (threadIdx.x != 0)
+      if (row_thread() != 0)
         return;
       int idx = i % 2;
       float *dst = tiles + idx * stage;
@@ -570,7 +585,7 @@ __device__ __noinline__ void linear_grouped(const Task &t, float *scratch) {
     else
       write_tile<N>(t, accum, b, row, col);
   }
-  if (threadIdx.x == 0)
+  if (row_thread() == 0)
     persistent.phases[0] = phases;
 }
 
@@ -590,7 +605,7 @@ __device__ inline float gelu_scaled(float x) {
 template <bool Qkv, int N, class Fragment>
 __device__ void store_half_strips(const Task &t, Fragment &acc, int row, int col,
                                   cute::half_t *tiles) {
-  int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, sub = lane % 4;
+  int tid = row_thread(), lane = tid % 32, warp = tid / 32, sub = lane % 4;
   bool transpose = Qkv && col >= 2 * (t.a[3] / 3);
 #pragma unroll
   for (int start = 0; start < N; start += 16) {
@@ -637,7 +652,7 @@ __device__ void write_qkv_half(const Task &t, Fragment &acc, int b, int row, int
   store_half_strips<true, N>(t, acc, row, col, tiles);
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   group_sync();
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
 #pragma unroll
     for (int j = 0; j < N / 32; ++j)
       cute::SM90_BULK_COPY_S2G::copy(
@@ -655,7 +670,7 @@ __device__ void write_half_gelu(const Task &t, Fragment &acc, int b, int row, in
   store_half_strips<false, N>(t, acc, row, col, tiles);
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   group_sync();
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     cute::SM90_BULK_COPY_S2G::copy(tiles, half_panel(t.p[3], b, t.a[6], row, col, t.a[3]),
                                    64 * N * 2);
     cuda::ptx::cp_async_bulk_commit_group();
@@ -667,13 +682,13 @@ __device__ void write_half_gelu(const Task &t, Fragment &acc, int b, int row, in
 // activation panels between the two MLP projections.
 template <int N, class Fragment>
 __device__ __forceinline__ void write_vision_half(const Task &t, Fragment &acc, int row, int col) {
-  int first = threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+  int first = row_thread() / 32 * 16 + row_thread() / 4 % 8;
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     int r = row + first + j * 8;
 #pragma unroll
     for (int i = 0; i < N / 8; ++i) {
-      int c = col + i * 8 + 2 * (threadIdx.x % 4);
+      int c = col + i * 8 + 2 * (row_thread() % 4);
       float2 bias = t.ptr<float2>(2)[c / 2];
       float scale = t.p[6] ? 0x1p-16f : 0x1p-20f;
       float x = fmaf(acc(4 * i + 2 * j), scale, bias.x);
@@ -682,7 +697,7 @@ __device__ __forceinline__ void write_vision_half(const Task &t, Fragment &acc, 
         __half2 v = r < t.a[1] ? __floats2half2_rn(4.f * vision_gelu(x), 4.f * vision_gelu(y))
                                : __float2half2_rn(0.f);
         *reinterpret_cast<__half2 *>(half_panel(t.p[3], 0, 0, r, c, t.a[3])) = v;
-      } else if (r < t.a[1] && t.a[9] == 8 && !t.p[6]) {
+      } else if (r < t.a[1] && (t.a[9] == 8 || t.a[9] == 10) && !t.p[6]) {
         // Keep the high and first-order residual for each channel together,
         // and make each head's keys and values contiguous across all pixels.
         constexpr int patches = 196;
@@ -692,8 +707,23 @@ __device__ __forceinline__ void write_vision_half(const Task &t, Fragment &acc, 
           __half hi = __float2half_rn(v);
           return __halves2half2(hi, __float2half_rn((v - __half2float(hi)) * 1024.f));
         };
-        t.ptr<__half2>(3)[index] = parts(x);
-        t.ptr<__half2>(3)[index + 1] = parts(y);
+        if (t.a[9] == 10) {
+          // Separate high and residual planes can each be loaded by one TMA.
+          // Pad the final 32-query tile of the 196-token camera head.
+          constexpr int pitch = 224 * 64;
+          auto *hi = t.ptr<__half>(3) + (view * (t.a[3] / 64) + c / 64) * (2 * pitch);
+          const int at = token * 64 + c % 64;
+          __half2 px = parts(x), py = parts(y);
+          *reinterpret_cast<__half2 *>(hi + at) = __lows2half2(px, py);
+          *reinterpret_cast<__half2 *>(hi + pitch + at) = __highs2half2(px, py);
+          if (token < 224 - patches) {
+            *reinterpret_cast<__half2 *>(hi + at + patches * 64) = __float2half2_rn(0.f);
+            *reinterpret_cast<__half2 *>(hi + pitch + at + patches * 64) = __float2half2_rn(0.f);
+          }
+        } else {
+          t.ptr<__half2>(3)[index] = parts(x);
+          t.ptr<__half2>(3)[index + 1] = parts(y);
+        }
       } else if (r < t.a[1]) {
         if (t.p[6]) {
           float2 base = *reinterpret_cast<const float2 *>(t.ptr(6) + r * t.a[11] + c);
@@ -720,7 +750,7 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
   auto la = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, Shape<_64, _64>{});
   auto lw = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, Shape<Int<N>, _64>{});
   auto mma = make_tiled_mma(MMA_Atom<Atom>{});
-  auto thr = mma.get_slice(threadIdx.x);
+  auto thr = mma.get_slice(row_thread());
   auto accum = thr.partition_fragment_C(make_identity_tensor(Shape<_64, Int<N>>{}));
   auto &state = row_stages();
   auto *bar = state.bar;
@@ -729,7 +759,7 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
   constexpr int ap = 64 * 64, wp = N * 64, stage = Group * (ap + wp);
   int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 63) / 64, nt = (n + N - 1) / N;
   const int count = N >= 96 ? 384 / (64 * Group) : k / (64 * Group);
-  if (threadIdx.x == 0) {
+  if (row_thread() == 0) {
     if (t.a[14] & 256) {
       const char *map = static_cast<const char *>(t.p[5]) + 128 * (t.a[13] >> 1);
       asm volatile("fence.proxy.tensormap::generic.acquire.gpu [%0], 128;" ::"l"(map) : "memory");
@@ -739,7 +769,7 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
   for (int work = t.rank(); work < t.a[0] * mt * nt; work += t.stride()) {
     int b = work / (mt * nt), row = work / nt % mt * 64, col = work % nt * N;
     auto load = [&](int i) {
-      if (threadIdx.x != 0)
+      if (row_thread() != 0)
         return;
       int idx = i % 2;
       half_t *dst = tiles + idx * stage;
@@ -784,7 +814,7 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
       } else if constexpr (N == 128)
         write_half_gelu<N>(t, accum, b, row, col, tiles);
       else if constexpr (N == 16) {
-        int sub = threadIdx.x % 4, first = threadIdx.x / 32 * 16 + threadIdx.x / 4 % 8;
+        int sub = row_thread() % 4, first = row_thread() / 32 * 16 + row_thread() / 4 % 8;
   #pragma unroll
         for (int j = 0; j < 2; ++j) {
           int r = row + first + 8 * j;
@@ -813,14 +843,14 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
         write_gated_projection<N>(t, accum, b, row, col, reinterpret_cast<float *>(tiles));
     }
   }
-  if (threadIdx.x == 0)
+  if (row_thread() == 0)
     state.phases[0] = phases;
 }
 
 // Small output heads expose parallelism across rows and output channels.
 template <bool FullPrecision = false> __device__ inline void linear_skinny(const Task &t) {
-  int rows = t.a[1], k = t.a[2], n = t.a[3], lane = threadIdx.x % 32;
-  for (int job = t.rank() * 4 + threadIdx.x / 32; job < t.a[0] * rows * n; job += t.stride() * 4) {
+  int rows = t.a[1], k = t.a[2], n = t.a[3], lane = row_thread() % 32;
+  for (int job = t.rank() * 4 + row_thread() / 32; job < t.a[0] * rows * n; job += t.stride() * 4) {
     int c = job % n, r = job / n % rows, b = job / (n * rows);
     const float *x = t.ptr(0) + b * t.a[4] + r * t.a[5], *w = t.ptr(1) + c * k;
     float sum = 0.f;
@@ -840,8 +870,8 @@ template <bool FullPrecision = false> __device__ inline void linear_skinny(const
 // operands avoid a CTA-wide shared-memory exchange on each eight input channels.
 __device__ inline void linear_warp(const Task &t) {
   int rows = t.a[1], k = t.a[2], n = t.a[3], mt = (rows + 15) / 16, nt = (n + 7) / 8;
-  int lane = threadIdx.x % 32, quad = lane % 4, group = lane / 4;
-  for (int job = t.rank() * 4 + threadIdx.x / 32; job < t.a[0] * mt * nt; job += t.stride() * 4) {
+  int lane = row_thread() % 32, quad = lane % 4, group = lane / 4;
+  for (int job = t.rank() * 4 + row_thread() / 32; job < t.a[0] * mt * nt; job += t.stride() * 4) {
     int b = job / (mt * nt), r0 = (job / nt % mt) * 16, c0 = job % nt * 8;
     const float *x = t.ptr(0) + b * t.a[4], *w = t.ptr(1);
     float acc[4] = {};
@@ -877,7 +907,7 @@ __device__ inline void linear_warp(const Task &t) {
 __device__ __noinline__ void patch_linear(const Task &t, float *scratch) {
   constexpr int side = 32;
   float *pixels = scratch, *weights = pixels + side * side;
-  int tid = threadIdx.x, r0 = tid / 16 * 4, c0 = tid % 16;
+  int tid = row_thread(), r0 = tid / 16 * 4, c0 = tid % 16;
   int rows = t.a[1], k = t.a[2], n = t.a[3];
   int row_tiles = (rows + 31) / 32, col_tiles = n / 32;
   for (int job = t.rank(); job < t.a[0] * row_tiles * col_tiles; job += t.stride()) {
@@ -913,7 +943,7 @@ __device__ __noinline__ void patch_linear(const Task &t, float *scratch) {
 // anchor and its evolving four channels enter the per-step dot product.
 __device__ __noinline__ void token_input_projection(const Task &t) {
   int rows = t.a[1], n = t.a[3], points = t.a[10], anchors = t.a[12];
-  for (int j = t.rank() * 128 + threadIdx.x; j < t.a[0] * rows * (n / 4); j += t.stride() * 128) {
+  for (int j = t.rank() * 128 + row_thread(); j < t.a[0] * rows * (n / 4); j += t.stride() * 128) {
     int col = j % (n/4), row = j / (n/4) % rows, b = j / (rows * (n/4));
     int full = row + t.a[11];
     bool pred = t.ptr<bool>(6)[b * rows + row];
@@ -939,7 +969,7 @@ __device__ inline void linear(const Task &t, float *scratch) {
   if (t.a[9] == 4) return linear_grouped<64, 2, true>(t, scratch);
   if (t.a[9] && !t.a[12] && t.a[1] % 64 && t.rank() == 0) {
     int pad = 64 - t.a[1] % 64, width = t.a[3];
-    for (int i = threadIdx.x; i < t.a[0] * pad * width; i += 128) {
+    for (int i = row_thread(); i < t.a[0] * pad * width; i += 128) {
       int r = t.a[1] + (i / width) % pad, c = i % width;
       t.ptr(3)[(i / (pad * width)) * t.a[6] + (c / 32) * t.a[7] + (r / 64) * 2048 +
                panel_offset(r, c, width, t.a[9] == 2)] = 0.f;
@@ -984,8 +1014,8 @@ __device__ inline void linear(const Task &t, float *scratch) {
 }
 
 __device__ __noinline__ void norm_half(const Task &t) {
-  int lane = threadIdx.x % 32, step = t.stride() * 4;
-  for (int item = t.rank() * 4 + threadIdx.x / 32; item < t.a[0] * t.a[1]; item += step) {
+  int lane = row_thread() % 32, step = t.stride() * 4;
+  for (int item = t.rank() * 4 + row_thread() / 32; item < t.a[0] * t.a[1]; item += step) {
     int b = item / t.a[1], r = item % t.a[1];
     int packed = t.a[9] ? t.ptr<int>(4)[item] : int(t.ptr<bool>(4)[item]);
     int target = t.a[9] ? packed >> 1 : r;
@@ -1029,8 +1059,8 @@ __device__ __noinline__ void norm_half(const Task &t) {
 
 // Keep a complete 384-channel row in registers across both reductions.
 __device__ inline void norm384(const Task &t) {
-  const int lane = threadIdx.x % 32;
-  for (int i = t.rank() * 4 + threadIdx.x / 32; i < t.a[0] * t.a[1]; i += t.stride() * 4) {
+  const int lane = row_thread() % 32;
+  for (int i = t.rank() * 4 + row_thread() / 32; i < t.a[0] * t.a[1]; i += t.stride() * 4) {
     int b = i / t.a[1], r = i % t.a[1];
     auto *x = reinterpret_cast<const float4 *>(t.ptr(0) + b * t.a[3] + r * t.a[4]);
     int target = r;
@@ -1089,7 +1119,7 @@ __device__ inline Moments merge_moments(Moments low, Moments high) {
   return {wh * high.mean + wl * low.mean, high.m2 + low.m2 + diff * diff * high.count * wl, count};
 }
 __device__ __noinline__ void siglip_norm(const Task &t, float *scratch) {
-  int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  int tid = row_thread(), lane = tid % 32, warp = tid / 32;
   auto *warps = reinterpret_cast<Moments *>(scratch);
   for (int i = t.rank(); i < t.a[0] * t.a[1]; i += t.stride()) {
     int b = i / t.a[1], r = i % t.a[1], width = t.a[2];
@@ -1140,8 +1170,8 @@ __device__ inline void norm(const Task &t, float *scratch) {
     return norm_half(t);
   if (t.a[8])
     return norm384(t);
-  int rows = t.a[1], width = t.a[2], lane = threadIdx.x % 32;
-  for (int i = t.rank() * 4 + threadIdx.x / 32; i < t.a[0] * rows; i += t.stride() * 4) {
+  int rows = t.a[1], width = t.a[2], lane = row_thread() % 32;
+  for (int i = t.rank() * 4 + row_thread() / 32; i < t.a[0] * rows; i += t.stride() * 4) {
     int b = i / rows, r = i % rows;
     const float *x = t.ptr(0) + b * t.a[3] + r * t.a[4];
     int entry = t.a[9] ? t.ptr<int>(4)[i] : int(t.ptr<bool>(4)[i]);
@@ -1165,7 +1195,7 @@ __device__ inline void norm(const Task &t, float *scratch) {
 // preserves base without propagating NaNs from an unselected value.
 __device__ inline void combine(const Task &t, float *) {
   int rows = t.a[1], width = t.a[2];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     int b = i / (rows * width), r = i / width % rows, c = i % width;
     bool selected = !t.p[3] || t.ptr<bool>(3)[i / width];
     int sel = selected ? 0 : 1;
@@ -1186,9 +1216,9 @@ __device__ inline void combine(const Task &t, float *) {
 // Bit masks are shared across heads, with one word per 32 keys and a
 // nonempty flag per 16-query x 64-key tile. Tail bits are cleared by the packer.
 __device__ inline void attention_simt(const Task &t) {
-  int rows = t.a[1], heads = t.a[2], words = 2 * t.a[14], lane = threadIdx.x % 32;
+  int rows = t.a[1], heads = t.a[2], words = 2 * t.a[14], lane = row_thread() % 32;
   int padded_rows = (rows + 15) / 16 * 16;
-  for (int i = t.rank() * 4 + threadIdx.x / 32; i < t.a[0] * rows * heads; i += t.stride() * 4) {
+  for (int i = t.rank() * 4 + row_thread() / 32; i < t.a[0] * rows * heads; i += t.stride() * 4) {
     int row = i / heads, b = row / rows, r = row % rows, h = i % heads * 32 + lane;
     float q = t.ptr(0)[b * t.a[3] + r * t.a[4] + h];
     float mx = -CUDART_INF_F, denom = 0.f, out = 0.f;
@@ -1223,7 +1253,7 @@ __device__ inline void attention_wmma(const Task &t, float *tile) {
   using Bcol = fragment<matrix_b, 16, 16, 8, precision::tf32, col_major>;
   using Brow = fragment<matrix_b, 16, 16, 8, precision::tf32, row_major>;
   using Acc = fragment<accumulator, 16, 16, 8, float>;
-  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int tid = row_thread(), warp = tid / 32, lane = tid % 32;
   const int rows = t.a[1], heads = t.a[2], keys = t.a[13], kt = t.a[14], qt = (rows + 15) / 16;
   float *scores = tile + 64 * 32;
   for (int work = t.rank(); work < t.a[0] * qt * heads; work += t.stride()) {
@@ -1332,8 +1362,8 @@ __device__ inline void attention_tiled(const Task &t, float *scratch) {
       conditional_t<Indexed, SM90_64x32x8_F32TF32TF32_RS_TN<>, SM90_64x32x8_F32TF32TF32_SS_TN<>>;
   auto qk = make_tiled_mma(MMA_Atom<QK>{});
   auto pv = make_tiled_mma(MMA_Atom<PV>{});
-  auto qthr = qk.get_slice(threadIdx.x);
-  auto vthr = pv.get_slice(threadIdx.x);
+  auto qthr = qk.get_slice(row_thread());
+  auto vthr = pv.get_slice(row_thread());
   auto lq = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _32>{});
   auto lv = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_32, _64>{});
   auto lp = tile_to_shape(GMMA::Layout_K_SW128_Atom<tfloat32_t>{}, Shape<_64, _64>{});
@@ -1342,7 +1372,7 @@ __device__ inline void attention_tiled(const Task &t, float *scratch) {
   auto *bar = reinterpret_cast<uint64_t *>(scratch);
   int phase[2] = {};
   if constexpr (Packed) {
-    if (threadIdx.x == 0) {
+    if (row_thread() == 0) {
       initialize_barrier(bar[0]);
       initialize_barrier(bar[1]);
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -1357,7 +1387,7 @@ __device__ inline void attention_tiled(const Task &t, float *scratch) {
   auto prob = make_tensor(operand(sp), lp);
   auto dots = qthr.partition_fragment_C(make_identity_tensor(Shape<_64, _64>{}));
   auto out = vthr.partition_fragment_C(make_identity_tensor(Shape<_64, _32>{}));
-  int tid = threadIdx.x, sub = tid % 4, row = tid / 32 * 16 + tid / 4 % 8;
+  int tid = row_thread(), sub = tid % 4, row = tid / 32 * 16 + tid / 4 % 8;
   int rows = t.a[1], heads = t.a[2], keys = t.a[13], kt = t.a[14];
   int qt = (rows + 63) / 64, mask_qt = (rows + 15) / 16;
   for (int work = t.rank(); work < t.a[0] * qt * heads; work += t.stride()) {
@@ -1535,7 +1565,7 @@ __device__ inline void attention_tiled(const Task &t, float *scratch) {
     group_sync();
   }
   if constexpr (Packed) {
-    if (threadIdx.x == 0)
+    if (row_thread() == 0)
       for (int i = 0; i < 2; ++i)
         asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(
                          (uint32_t)__cvta_generic_to_shared(bar + i))
@@ -1549,7 +1579,7 @@ __device__ __noinline__ void attention_half(const Task &t, float *scratch) {
   using PV = SM90_64x32x16_F32F16F16_RS<GMMA::Major::K, GMMA::Major::K>;
   auto qk = make_tiled_mma(MMA_Atom<QK>{});
   auto pv = make_tiled_mma(MMA_Atom<PV>{});
-  auto tid = threadIdx.x;
+  auto tid = row_thread();
   auto qthr = qk.get_slice(tid);
   auto vthr = pv.get_slice(tid);
   auto lq = tile_to_shape(GMMA::Layout_K_SW64_Atom<half_t>{}, Shape<_64, _32>{});
@@ -1767,13 +1797,11 @@ __device__ inline void await_counter(int *address, bool resident) {
 
 template <auto work, class M2C, class C2M>
 __device__ inline void execute(void *smem, M2C &in, C2M &free, const CInst &inst) {
+  const int tid = instruction_thread();
   int offset = inst.args[0];
   int mask = offset ? in.data[(in.ptr - 1) % 32] : in.pop();
-  auto *t = static_cast<Task *>(
-                (inst.args[1] & 2 ? static_cast<char *>(smem) + extract(mask) * rowDescriptorBytes
-                                  : get_slot_address(smem, extract(mask)))) +
-            offset;
-  if (inst.args[2] && threadIdx.x == 0) {
+  auto *t = static_cast<Task *>(get_slot_address(smem, extract(mask))) + offset;
+  if (inst.args[2] && tid == 0) {
     const Task &next = t[inst.args[2]];
     bool cold_only = reinterpret_cast<uintptr_t>(next.p[9]) & 2;
     unsigned bytes = cold_only && !row_binding_reload() ? 0 :
@@ -1791,26 +1819,26 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free, const CInst &inst
   }
   auto flags = reinterpret_cast<uintptr_t>(t->p[9]);
   auto *timeline = reinterpret_cast<uint64_t *>(flags & ~uintptr_t(3));
-  bool trace = timeline != nullptr && threadIdx.x == 0;
+  bool trace = timeline != nullptr && tid == 0;
   if (trace)
     timeline[3 * blockIdx.x] = cuda::ptx::get_sreg_globaltimer();
   // Each resident producer releases one shard. Standalone programs use a single
   // grid-sized counter, with CTA zero also accounting for idle CTAs.
   unsigned active = min(gridDim.x, t->active());
-  if (active && t->rank() >= active) {
+  if (active && t->cta_rank() >= active) {
     if (trace) {
       auto now = cuda::ptx::get_sreg_globaltimer();
       timeline[3 * blockIdx.x + 1] = timeline[3 * blockIdx.x + 2] = now;
     }
-    group_sync();
+    instruction_sync();
     if (!(inst.args[1] & 1))
-      free.push(threadIdx.x, mask);
+      free.push(tid, mask);
     return;
   }
-  if (t->a[15] < 0 && threadIdx.x < 9) {
-    uint64_t address = reinterpret_cast<uintptr_t>(t->p[threadIdx.x]);
-    const bool input = threadIdx.x == 0 || threadIdx.x == 1 || threadIdx.x == 4;
-    int layout = threadIdx.x == 4 ? 2 : threadIdx.x;
+  if (t->a[15] < 0 && tid < 9) {
+    uint64_t address = reinterpret_cast<uintptr_t>(t->p[tid]);
+    const bool input = tid == 0 || tid == 1 || tid == 4;
+    int layout = tid == 4 ? 2 : tid;
     if (input) row_input_layouts().strided[layout] = false;
     if (address >> 63) {
       const auto &operand = row_packet()[(address >> 48) & 15];
@@ -1818,12 +1846,12 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free, const CInst &inst
         row_input_layouts().view[layout] = operand;
         row_input_layouts().strided[layout] = true;
       }
-      t->p[threadIdx.x] = reinterpret_cast<void *>(operand.address + (address & 0xffffffffffffull));
+      t->p[tid] = reinterpret_cast<void *>(operand.address + (address & 0xffffffffffffull));
     }
   }
   int dependencies = t->a[15] & (t->placed() ? 255 : 65535);
-  int lane = t->p[9] ? threadIdx.x : 0;
-  if (threadIdx.x < (t->p[9] ? rowCounterShards : 1) && t->before) {
+  int lane = t->p[9] ? tid : 0;
+  if (tid < (t->p[9] ? rowCounterShards : 1) && t->before) {
     if (dependencies == 1)
       await_counter(t->before + lane, t->p[9] != nullptr);
     else {
@@ -1831,21 +1859,22 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free, const CInst &inst
         await_counter(t->after + t->before[i] + lane, t->p[9] != nullptr);
     }
   }
-  group_sync();
+  instruction_sync();
   if (trace)
     timeline[3 * blockIdx.x + 1] = cuda::ptx::get_sreg_globaltimer();
-  auto *scratch = t->p[9] ? reinterpret_cast<Task *>(static_cast<char *>(smem) +
-                                                     rowDescriptorSlots * rowDescriptorBytes) +
-                                1
-                          : t + 1;
-  if (t->a[0] && (!(flags & 2) || row_binding_reload())) work(*t, reinterpret_cast<float *>(scratch));
+  auto *scratch = reinterpret_cast<char *>(t + 1);
+  if (t->p[9])
+    scratch = static_cast<char *>(get_slot_address(smem, rowDescriptorSlots)) +
+              compute_group() * rowScratchStride + sizeof(Task);
+  if (t->a[0] && (!(flags & 2) || row_binding_reload()))
+    work(*t, reinterpret_cast<float *>(scratch));
   asm volatile("fence.proxy.async.global;" ::: "memory");
-  group_sync();
-  if (threadIdx.x == 0) {
+  instruction_sync();
+  if (tid == 0) {
     if (trace)
       timeline[3 * blockIdx.x + 2] = cuda::ptx::get_sreg_globaltimer();
     cuda::atomic_ref<int, cuda::thread_scope_device> pending(
-        t->after[t->p[9] ? t->rank() % rowCounterShards : 0]);
+        t->after[t->p[9] ? t->cta_rank() % rowCounterShards : 0]);
     if (t->p[9])
       pending.fetch_add(1, cuda::memory_order_release);
     else
@@ -1853,6 +1882,6 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free, const CInst &inst
                         cuda::memory_order_release);
   }
   if (!(inst.args[1] & 1))
-    free.push(threadIdx.x, mask);
+    free.push(tid, mask);
 }
 } // namespace row_tasks

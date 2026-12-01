@@ -11,7 +11,7 @@ python -m pip install -e ../UMA
 make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt
 ```
 
-Start the owner in its own terminal, or under the job supervisor that owns the GPU allocation. Wait for `READY`. The default image has the released model's six decoder pairs. The default row image uses two resident CTAs per H100 SM. Use `--sms` to set the total CTA count and `--arena-mib` to size its GPU workspace.
+The UMA owner defaults to one 384-thread block per SM. Two compute warpgroups take distinct tiles of each instruction and share the four VM memory warps. Use `--compute-warpgroups 1` for the original 256-thread layout. With two compute warpgroups, `--memory-warps 1` selects a 288-thread block whose memory warp executes the row program’s descriptor loads, repeat and restart. Both memory layouts use the same ring, instruction image and per-block dependency publication. Use `--sms` to select fewer SMs and `--arena-mib` to size the workspace.
 
 ```sh
 python -m app.python.uma.worker
@@ -79,6 +79,8 @@ python -m app.python.uma.bench_prediction ../UMA/examples/sample_insertion.npz v
 ```
 
 For a prepared frame, `warm_ms` times submission through completed GPU output. On the dedicated benchmark owner, `resident_loop_ms` measures slot acquisition, one GPU program execution and slot release on prefilled inputs. Add `--compare-host-cores` to interleave that measurement with the earlier CPU dispatcher (`virtual_core_loop_ms`) and explicit stream adapter (`ring_loop_ms`). Physical capture and actuation are outside these timers. The benchmark reports one-time preparation and fixture loading separately. Add `--stream-completion` to time completed output on the calling CUDA stream for upstream, CUDA Graph and VDCores. By default the populated-input wall samples synchronize the client device. The matched graph uses cuBLAS, FlexAttention and compiled elementwise operations. `--batch-views` additionally batches the upstream SigLIP camera calls. `upstream-cudagraph` captures the released decoder and Euler recurrence. For the second benchmark case, add `--batch 2 --language 'insert the key' --seed 7` to each command and use a separate reference file. Set the OpenMP, MKL and OpenBLAS thread counts to four to reproduce the comparison. [Integrated prediction measurements and stage timings](../../../agents/knowledge/uma/full-gpu-port.md)
+
+Add `--placement-csv FILE` to export every bound instruction, including the repeated Euler steps. Each row gives the first VDCore, participating block count, logical tile count, compute warpgroups per block and tile passes. A tile pass is one grid-stride iteration. Zero-extent instructions have zero tiles and still relay dependencies. The binding-reload flag identifies work executed only when the binding changes.
 
 To measure the resident vision, geometry, decoder and output stages, add `--resident-phases` in a separate benchmark run. Its trace transfers affect wall time. The `resident_executor_wall_ms` interval includes execution of the whole resident program. The `gpu_ms` interval uses the timestamps inside the resident grid.
 

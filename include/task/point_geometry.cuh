@@ -19,7 +19,7 @@ __device__ inline void farthest_in_warp(float &distance, int &index) {
 // their coordinates and nearest distances in registers across all centers.
 __device__ __noinline__ void farthest2048(const float4 *points, float4 *out, int k,
                                          int length, float *scratch) {
-  const int tid = threadIdx.x, lane = tid % 32;
+  const int tid = row_thread(), lane = tid % 32;
   float3 coords[16];
   float nearest[16];
   auto *cached = reinterpret_cast<float4 *>(scratch + 16);
@@ -68,7 +68,7 @@ __device__ __noinline__ void farthest2048(const float4 *points, float4 *out, int
 // One CTA follows the sequential FPS recurrence per prefix-valid cloud. At the
 // checkpoint size all coordinates and nearest distances fit in compute scratch.
 __device__ __noinline__ void point_farthest(const Task &t, float *scratch) {
-  const int n = t.a[1], k = t.a[2], tid = threadIdx.x;
+  const int n = t.a[1], k = t.a[2], tid = row_thread();
   float *distances = scratch + 16;
   auto *indices = reinterpret_cast<int *>(scratch + 4);
   auto *control = indices + 4;
@@ -160,7 +160,7 @@ __device__ __noinline__ void point_farthest(const Task &t, float *scratch) {
 // The batched path uses ordinary FP32 FMAs. Match the selected math at borders.
 __device__ __noinline__ void point_project(const Task &t, float *scratch) {
   using namespace nvcuda::wmma;
-  const int rows = t.a[1], tid = threadIdx.x, tiles = (rows + 15) / 16;
+  const int rows = t.a[1], tid = row_thread(), tiles = (rows + 15) / 16;
   const int count = t.a[0] * rows;
   float *xyz = t.ptr(2);
   float2 *xy = reinterpret_cast<float2 *>(xyz + ((3 * count + 1) & ~1));

@@ -49,11 +49,24 @@ cudaError_t launch_dae(
 }
 
 cudaError_t launch_resident(int sms, size_t shared, CInst *c, MInst *m, CUtensorMap *t,
-                            int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots, int64_t stream, bool descriptor_loads) {
-  const auto kernel = descriptor_loads ? dae2_resident_rows : dae2_resident;
-  const int threads = descriptor_loads ? 160 : numThreads;
+                            int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots, int64_t stream, int row_groups, bool direct_loads) {
+  const bool wide = row_groups == 2;
+  if (direct_loads && !wide) return cudaErrorInvalidConfiguration;
+  const auto kernel = direct_loads ? dae2_resident_rows_compact : wide ? dae2_resident_rows_wide : row_groups ? dae2_resident_rows : dae2_resident;
+  const int threads = direct_loads ? 288 : wide ? numThreads + 128 : numThreads;
+
+  // Two standard descriptor slots precede the row operators' aligned tile scratch.
+  constexpr size_t row_min_shared = (rowDescriptorSlots + rowScratchSlots) * slotSizeKb * 1024 + 2048;
+  if (row_groups && shared < (wide ? rowWideShared : row_min_shared)) return cudaErrorInvalidConfiguration;
   auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
   if (status != cudaSuccess) return status;
+  if (row_groups) {
+    // A cooperative grid with this occupancy places each VDCore on a distinct SM.
+    int blocks_per_sm;
+    status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, threads, shared);
+    if (status != cudaSuccess) return status;
+    if (blocks_per_sm != 1) return cudaErrorInvalidConfiguration;
+  }
   void *args[] = {&c, &m, &t, &bars, &events, &control, &gate, &device_epoch, &active_slots};
   return cudaLaunchCooperativeKernel(reinterpret_cast<void *>(kernel), sms, threads,
                                      args, shared, reinterpret_cast<cudaStream_t>(stream));

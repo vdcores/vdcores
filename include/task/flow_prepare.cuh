@@ -7,7 +7,7 @@ namespace row_tasks {
 // Build the depth, action and flow states from two (seed, base offset) inputs.
 // The action and flow draws occupy consecutive ranges of the same generator.
 __device__ inline void prepare_philox(const Task &t, float *) {
-  const int bank = threadIdx.x;
+  const int bank = row_thread();
   if (t.rank() == 0 && bank < 3) {
     const auto *base = t.ptr<unsigned long long>(0) + (bank == 0 ? 0 : 2);
     auto *state = t.ptr<unsigned long long>(2) + 4 * bank;
@@ -22,7 +22,7 @@ __device__ inline void flow_noise(const Task &t, float *) {
   const int rows = t.a[1], width = t.a[2];
   const float start = __int_as_float(t.a[3]);
   const auto *state = t.ptr<unsigned long long>(1);
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width; i += t.stride() * 128) {
     const int row = i / width;
     float value = t.ptr(0)[i];
     bool valid = t.ptr<bool>(3)[row], predicted = t.ptr<bool>(4)[row];
@@ -43,7 +43,7 @@ __device__ inline void flow_noise(const Task &t, float *) {
 __device__ inline void flow_inputs(const Task &t, float *) {
   int rows = t.a[1], width = t.a[2], clock = t.a[4], anchors = t.a[5];
   int pos_start = clock + anchors + t.a[6];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows * width * t.a[3];
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows * width * t.a[3];
        i += t.stride() * 128) {
     int c = i % width, row = i / width % rows, b = i / (rows * width) % t.a[0];
     int step = i / (rows * width * t.a[0]), full = row + t.a[8];

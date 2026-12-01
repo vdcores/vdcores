@@ -27,7 +27,7 @@ __device__ __noinline__ void depth_runs(const Task &t, float *scratch) {
     const int b = job / runs, base = job % runs * depthRun;
     const int view = b / t.a[3], batch = b % t.a[3];
     const float *depth = t.ptr(view ? 3 : 0) + batch * n;
-    for (int j = threadIdx.x; j < depthRun; j += 128) {
+    for (int j = row_thread(); j < depthRun; j += 128) {
       int i = base + j;
       SampleKey key = ~0ull;
       if (i < n && depth[i] > 0.f) {
@@ -39,7 +39,7 @@ __device__ __noinline__ void depth_runs(const Task &t, float *scratch) {
     group_sync();
     for (int span = 2; span <= depthRun; span *= 2) {
       for (int offset = span / 2; offset; offset /= 2) {
-        for (int pair = threadIdx.x; pair < depthRun / 2; pair += 128) {
+        for (int pair = row_thread(); pair < depthRun / 2; pair += 128) {
           int i = pair * 2 - (pair & (offset - 1));
           SampleKey x = keys[i], y = keys[i + offset];
           if ((i & span) ? x < y : x > y) {
@@ -50,7 +50,7 @@ __device__ __noinline__ void depth_runs(const Task &t, float *scratch) {
         group_sync();
       }
     }
-    for (int j = threadIdx.x; j < depthRun; j += 128)
+    for (int j = row_thread(); j < depthRun; j += 128)
       t.ptr<SampleKey>(2)[job * depthRun + j] = keys[j];
     group_sync();
   }
@@ -60,7 +60,7 @@ __device__ __noinline__ void depth_runs(const Task &t, float *scratch) {
 // Keeping K keys per merged run suffices for the final K smallest pixels.
 __device__ __noinline__ void depth_merge(const Task &t, float *) {
   const int runs = t.a[1], width = t.a[2], prior = t.a[3], count = t.a[4];
-  for (int pos = t.rank() * 128 + threadIdx.x; pos < t.a[0] * runs * width;
+  for (int pos = t.rank() * 128 + row_thread(); pos < t.a[0] * runs * width;
        pos += t.stride() * 128) {
     int run = pos / width, rank = pos % width;
     int pair = 2 * (run % runs), b = run / runs;
@@ -87,7 +87,7 @@ __device__ __noinline__ void depth_merge(const Task &t, float *) {
 
 __device__ inline void depth_points(const Task &t, float *) {
   const int n = t.a[3] * t.a[4], k = t.a[1];
-  for (int pos = t.rank() * 128 + threadIdx.x; pos < t.a[0] * k; pos += t.stride() * 128) {
+  for (int pos = t.rank() * 128 + row_thread(); pos < t.a[0] * k; pos += t.stride() * 128) {
     const int b = pos / k, batch = b % t.a[5];
     SampleKey key = t.ptr<SampleKey>(0)[b * t.a[6] + pos % k];
     bool valid = key != ~0ull;

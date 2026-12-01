@@ -15,9 +15,11 @@ constexpr bool dae2LoadInstructions = true;
 static constexpr int slotSizeKb = 8;
 static constexpr int numSlots = 24;
 static constexpr int rowDescriptorSlots = 2;
-static constexpr int rowDescriptorBytes = 4096;
 static constexpr int rowCounterShards = 16;
 static constexpr int rowScratchSlots = 12;
+// Private tile workspace per compute warpgroup, including its 1 KiB alignment.
+static constexpr int rowScratchStride = (rowScratchSlots * slotSizeKb + 1) * 1024;
+static constexpr int rowWideShared = rowDescriptorSlots * slotSizeKb * 1024 + 2 * rowScratchStride + 2048;
 // The binding generation starts at one after a reload. At the restart gate
 // each CTA takes one snapshot for all sharded dependencies in that run.
 __device__ inline unsigned &row_generation() {

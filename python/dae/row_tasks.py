@@ -284,12 +284,15 @@ class RowTasks:
         )
 
 
-def scaled_tile_width(batch, packed_qkv, gelu):
+def scaled_tile_width(batch, packed_qkv, gelu, compute_groups=1):
+    """Output columns per resident decoder tile on the full Hopper grid."""
+    if batch == 1 and compute_groups == 2:
+        return 64 if packed_qkv or gelu else 16
     if packed_qkv:
-        return 64 if batch == 1 else 96
+        return 96
     if gelu:
-        return 64 if batch == 1 else 128
-    return 16 if batch == 1 else 32
+        return 128
+    return 32
 
 
 def pack_scaled_weight(w, width):
@@ -303,6 +306,8 @@ def pack_scaled_weight(w, width):
 class NarrowRows(RowTasks):
     """Internal FP16 panels with FP32 accumulation for the 384-wide UMA decoder."""
 
+    compute_groups = 1
+
     def narrow_norm(self, folded):
         t = self.tasks[-1]
         t.tensors = (*t.tensors[:5], *folded)
@@ -310,7 +315,7 @@ class NarrowRows(RowTasks):
 
     def narrow_linear(self):
         t = self.tasks[-1]
-        width = scaled_tile_width(t.args[0], t.args[9], t.args[8] == 2)
+        width = scaled_tile_width(t.args[0], t.args[9], t.args[8] == 2, self.compute_groups)
         t.narrow_weight = self.weights[t.tensors[1], width]
 
 
@@ -377,7 +382,7 @@ def _dependencies(tasks, tensors):
 
 
 def _tile_count(task, tma_width):
-    """Number of CTAs with output tiles, before clamping to the actual grid."""
+    """Number of logical compute-warpgroup tiles, before assignment to CTAs."""
     b, r, d = task.args[:3]
 
     def blocks(size, tile):
@@ -504,8 +509,8 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
                 width = 128
         narrow = t.narrow_weight is not None
         if narrow:
-            width = scaled_tile_width(b, t.args[9], t.args[8] == 2)
-        if t.args[9] in (4, 5, 8):
+            width = t.narrow_weight.size(-1) // 64
+        if t.args[9] in (4, 5, 8, 10):
             width = 64
         records["a"][i, 12] = width
         # A contiguous channel pair permits vector loads and stores in the epilogue.
@@ -530,7 +535,7 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
             records["p"][i, 1] = pointer(t.narrow_weight)
             # The scaled A/W panels are loaded with flat bulk copies.
             a = weight = None
-            records["a"][i, 14] = (4096 if t.args[9] in (5,8) else 512) | group
+            records["a"][i, 14] = (4096 if t.args[9] in (5, 8, 10) else 512) | group
         elif (upload is not None or pooled) and k % (32 * group) == 0:
             a = descriptor(x, [32, rows, k // 32, b], [4 * rs, 128, 4 * bs], [32, 64, group, 1])
             weight = descriptor(w, [32, w.shape[0], k // 32], [4 * k, 128], [32, width, group])
@@ -644,6 +649,13 @@ class RowProgram:
                 lambda cpu: cpu.to(self.device),
             )
             self.tma, slots = _linear_maps(tasks, self.device, records)
+            # A standalone row keeps scratch after its descriptor in the same
+            # allocation. The 32-query camera tile holds both K/V components.
+            if any(
+                t.op == "OP_DENSE_ATTENTION_D64_F32" and len(t.args) > 14 and t.args[14] == 32
+                for t in tasks
+            ):
+                slots = max(slots, runtime.config.row_scratch_slots)
             self.records = torch.from_numpy(records.view(np.uint8)).to(self.device)
             # All CTAs execute the same instruction stream, taking grid-strided tiles.
             # Serialize it once, then broadcast its bytes to the resident blocks.

@@ -24,7 +24,7 @@ static __device__ __forceinline__ void * align_to(void *ptr, size_t align) {
 
 // TODO(zhiyuang): decide this maxnreg size.
 // Also with setnreg for computation and memory separately?
-template<bool Resident, bool DescriptorLoads = false>
+template<bool Resident, bool RowProgram = false, int ComputeGroups = 1, bool DirectLoads = false>
 static __device__ __forceinline__ void run_dae2(
   const CInst* __restrict__ compute_instructions,
   const MInst* __restrict__ memory_instructions,
@@ -34,12 +34,13 @@ static __device__ __forceinline__ void run_dae2(
 ) {
 
   int sm_id = blockIdx.x;
-  int thread_id = threadIdx.x;
+  const int thread_id = row_tasks::instruction_thread();
+  const int block_threads = blockDim.x;
   int warp_id = (thread_id % 128) / 32;
   int lane_id = thread_id % 32;
 
 
-  __kprint("[DAE2 SM %d] Kernel launched with %d threads (%d warps)\n", sm_id, blockDim.x, blockDim.x / 32);
+  __kprint("[DAE2 SM %d] Kernel launched with %d threads (%d warps)\n", sm_id, block_threads, block_threads / 32);
 
 
   const CInst* __restrict__ cinsts;
@@ -48,16 +49,18 @@ static __device__ __forceinline__ void run_dae2(
   // local datastructures
   if constexpr (dae2LoadInstructions) {
     __shared__ CInst smem_cinsts[numInsts];
-    constexpr int memory_slots=DescriptorLoads ? 8 : numInsts;
-    __shared__ MInst smem_minsts[memory_slots];
+    // A row image normally contains just Repeat, TmaLoad1D and the restart gate.
+    constexpr int cached_memory_insts = RowProgram ? 8 : numInsts;
+    __shared__ MInst smem_minsts[cached_memory_insts];
 
-    for (int i = thread_id; i < numInsts; i += blockDim.x) {
+    for (int i = thread_id; i < numInsts; i += block_threads) {
       smem_cinsts[i] = compute_instructions[sm_id * numInsts + i];
-      if(i<memory_slots) smem_minsts[i] = memory_instructions[sm_id * numInsts + i];
+      if (i < cached_memory_insts) smem_minsts[i] = memory_instructions[sm_id * numInsts + i];
     }
 
     cinsts = smem_cinsts;
-    minsts = DescriptorLoads && first_gate>=memory_slots ? memory_instructions + sm_id*numInsts : smem_minsts;
+    minsts = RowProgram && first_gate >= cached_memory_insts
+                 ? memory_instructions + sm_id * numInsts : smem_minsts;
   } else {
     cinsts = compute_instructions + sm_id * numInsts;
     minsts = memory_instructions + sm_id * numInsts;
@@ -76,7 +79,7 @@ static __device__ __forceinline__ void run_dae2(
       const MInst restart = minsts[gate];
       if (thread_id == 0) {
         cuda::atomic_ref<int, cuda::thread_scope_system> request(control[0]);
-        if constexpr (DescriptorLoads) {
+        if constexpr (RowProgram) {
           // Every CTA has fenced its frame writes at the terminal instruction.
           // The last arrival publishes one completion word for the consumer.
           cuda::atomic_ref<int, cuda::thread_scope_device> arrivals(device_epoch[1]);
@@ -120,7 +123,7 @@ static __device__ __forceinline__ void run_dae2(
       records = control[3];
       if (thread_id == 0) {
         gate = -1;
-        if constexpr (DescriptorLoads) {
+        if constexpr (RowProgram) {
           const int *invocation = control + 5;
           row_generation() = invocation[0];
           row_binding_reload() = (loop_seed & (1 << 18)) != 0;
@@ -143,12 +146,12 @@ static __device__ __forceinline__ void run_dae2(
     // Init the queues
     #pragma nv_diag_suppress static_var_with_dynamic_init
     __shared__ cuda::barrier<cuda::thread_scope_block> barriers[4][numQueueElements];
-    assert(numQueueElements <= blockDim.x && "Too many slots for barriers");
-    if (threadIdx.x < numQueueElements) {
-      init(&barriers[0][threadIdx.x], numThreadsM2CBarrier);
-      init(&barriers[1][threadIdx.x], numThreadsC2MBarrier);
-      init(&barriers[2][threadIdx.x], numThreadsLDBarrier);
-      init(&barriers[3][threadIdx.x], numThreadsLDBarrier);
+    assert(numQueueElements <= block_threads && "Too many slots for barriers");
+    if (thread_id < numQueueElements) {
+      init(&barriers[0][thread_id], numThreadsM2CBarrier + (ComputeGroups - 1) * 128);
+      init(&barriers[1][thread_id], numThreadsC2MBarrier + (ComputeGroups - 1) * 128);
+      init(&barriers[2][thread_id], numThreadsLDBarrier);
+      init(&barriers[3][thread_id], numThreadsLDBarrier);
     }
 
     __shared__ int m2c_data[numQueueElements];
@@ -174,7 +177,7 @@ static __device__ __forceinline__ void run_dae2(
     // argmax uses this
     __shared__ uint64_t scratch_space[32]; // 8-bytes aligned
 
-    if (threadIdx.x == 0) {
+    if (thread_id == 0) {
       int event_base = sm_id * numProfileEvents;
       g_events[event_base + 0] = cuda::ptx::get_sreg_globaltimer();
     }
@@ -182,12 +185,12 @@ static __device__ __forceinline__ void run_dae2(
     __syncthreads();
 
     // start memory and computation execution
-    if (threadIdx.x < numComputeWarps * 32) {
+    if (thread_id < ComputeGroups * numComputeWarps * 32) {
       CInst inst;
       uint32_t pc = compute_entry;
       uint32_t count[numComputeLoopCounters] = {};
       count[0] = loop_seed & 0xffff;
-      if constexpr (DescriptorLoads) {
+      if constexpr (RowProgram) {
         // A count of one falls through LoopC(2, target), a zero takes the branch.
         count[1] = (loop_seed >> 16) & 1;
         count[2] = (loop_seed >> 17) & 1;
@@ -212,7 +215,7 @@ static __device__ __forceinline__ void run_dae2(
           c2m,
           g_events
         );
-        // if (blockIdx.x == 0 && threadIdx.x == 0) {
+        // if (blockIdx.x == 0 && thread_id == 0) {
         //   printf("[COMP] after execution: pc=%d, opcode=%04x\n", pc-1, inst.opcode);
         // }
       }
@@ -221,16 +224,15 @@ static __device__ __forceinline__ void run_dae2(
       // TODO(zhiyuang): reduce the register usage in memory warps
       // cuda::ptx::set_max_nreg();
 
-      // TODO(zhiyuang): change this to threadIdx.x predicates. will be faster than lane_id based?
+      // TODO(zhiyuang): change this to thread_id predicates. will be faster than lane_id based?
       if (warp_id == 0) {
-        allocwarp_execute<DescriptorLoads>(
+        allocwarp_execute<DirectLoads>(
           lane_id,
           m2c, m2ld, minsts, &slot_avail,
           st_insts, smem_base, tma_descs, bars, memory_entry, records, Resident ? &gate : nullptr
         );
-        if constexpr(DescriptorLoads) {
-          // The row image has no global stores in its memory program. Drain the compute terminator.
-          if (!lane_id) c2m.pop();
+        if constexpr (DirectLoads) {
+          if (lane_id == 0) c2m.pop(); // Acknowledge the compute terminator.
         }
       } else if (warp_id == 1) {
         if (lane_id == 0) {
@@ -267,6 +269,9 @@ static __device__ __forceinline__ void run_dae2(
 
 static __global__ void dae2(const CInst *c, const MInst *m, const CUtensorMap *t,
                             int *bars, uint64_t *events) {
+  // Standalone row programs can also use packed camera panels. The startup
+  // block barrier in run_dae2 publishes these barriers before the first op.
+  row_tasks::initialize_stages();
   run_dae2<false>(c, m, t, bars, events, nullptr, -1, nullptr, numSlots);
 }
 
@@ -277,9 +282,23 @@ static __global__ void dae2_resident(const CInst *c, const MInst *m, const CUten
   run_dae2<true>(c, m, t, bars, events, control, gate, device_epoch, active_slots);
 }
 
-static __global__ __launch_bounds__(160,2) void dae2_resident_rows(const CInst *c, const MInst *m, const CUtensorMap *t,
+static __global__ __launch_bounds__(numThreads, 1) void dae2_resident_rows(const CInst *c, const MInst *m, const CUtensorMap *t,
                                      int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots) {
   row_tasks::initialize_stages();
   __syncthreads();
   run_dae2<true,true>(c, m, t, bars, events, control, gate, device_epoch, active_slots);
+}
+
+static __global__ __launch_bounds__(numThreads + 128, 1) void dae2_resident_rows_wide(const CInst *c, const MInst *m, const CUtensorMap *t,
+                                     int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots) {
+  row_tasks::initialize_stages();
+  __syncthreads();
+  run_dae2<true,true,2>(c, m, t, bars, events, control, gate, device_epoch, active_slots);
+}
+
+static __global__ __launch_bounds__(288, 1) void dae2_resident_rows_compact(const CInst *c, const MInst *m, const CUtensorMap *t,
+                                     int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots) {
+  row_tasks::initialize_stages();
+  __syncthreads();
+  run_dae2<true,true,2,true>(c, m, t, bars, events, control, gate, device_epoch, active_slots);
 }

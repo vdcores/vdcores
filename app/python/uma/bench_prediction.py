@@ -1,6 +1,7 @@
 """Compare complete predictions in fresh client processes, with a separate phase-timing pass."""
 
 import argparse
+import csv
 import json
 import os
 from collections import defaultdict
@@ -207,6 +208,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--reference", help="upstream output NPZ to check")
     parser.add_argument("--save", help="write the measured prediction to NPZ")
+    parser.add_argument(
+        "--placement-csv", help="write the bound VDCore range for each instruction"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument(
@@ -253,6 +257,8 @@ def main():
         args.resident_frame = True
     if args.resident_frame and args.backend != "vdcores":
         parser.error("--resident-frame requires vdcores")
+    if args.placement_csv and args.backend != "vdcores":
+        parser.error("--placement-csv requires vdcores")
     if args.resident_phases:
         if args.backend != "vdcores":
             parser.error("--resident-phases requires vdcores")
@@ -432,6 +438,32 @@ def main():
             for k, v in executor.stats.items():
                 if k.endswith("_ms"):
                     report[k].append(v)
+    if args.placement_csv:
+        plan = executor.plan
+        with open(args.placement_csv, "w", newline="") as dest:
+            writer = csv.writer(dest)
+            writer.writerow(
+                (
+                    "instruction_index",
+                    "opcode",
+                    "first_vdcore",
+                    "participating_blocks",
+                    "zero_extent",
+                    "binding_reload_only",
+                    "logical_tiles",
+                    "compute_warpgroups_per_block",
+                    "tile_passes",
+                )
+            )
+            groups = plan.client.info.get("compute_groups", 1)
+            for i, (task, first, count, once, tiles) in enumerate(
+                zip(plan.tasks, *plan.binding.instruction_placement,
+                    plan.binding.instruction_tiles, strict=True)
+            ):
+                writer.writerow(
+                    (i, task.op, first, count, int(task.args[0] == 0), int(once),
+                     tiles, groups, (tiles + count * groups - 1) // (count * groups))
+                )
     print(
         json.dumps(
             {

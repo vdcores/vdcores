@@ -8,7 +8,7 @@ namespace row_tasks {
 __device__ __noinline__ void observation_image(const Task &t, float *) {
   int height = t.a[3], width = t.a[4], mode = t.a[5];
   const int side = 224, channels = mode == 0 ? 3 : 1;
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * channels * side * side;
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * channels * side * side;
        i += t.stride() * 128) {
     int x = i % side, y = i / side % side, c = i / (side * side) % channels,
         b = i / (side * side * channels);
@@ -45,7 +45,7 @@ __device__ __noinline__ void observation_image(const Task &t, float *) {
 }
 
 __device__ inline void observation_camera(const Task &t, float *) {
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * 18; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * 18; i += t.stride() * 128) {
     int view = i / (t.a[0] * 9), row = (i / 3) % 3;
     int size = t.a[(view ? 5 : 3) + (row == 0)];
     float scale = row < 2 && size != 224 ? 223.f / (size - 1) : 1.f;
@@ -85,7 +85,7 @@ __device__ inline bool frame_valid(Frame raw, int points) {
 // observation of that point, and a sinusoid of its normalized frame index.
 __device__ __noinline__ void observation_motion(const Task &t, float *) {
   int times = t.a[3], points = t.a[4], width = t.a[2], mode = t.a[5];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * t.a[1]; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * t.a[1]; i += t.stride() * 128) {
     int b = i / t.a[1], r = i % t.a[1];
     auto raw = row_input(t, 0) + b * times * points * 4;
     if (mode == 1) {
@@ -145,7 +145,7 @@ __device__ inline void camera_pose(Pose raw, Camera camera, bool tf32,
 __device__ __noinline__ void observation_state(const Task &t, float *) {
   int rows = t.a[1], points = t.a[3], history = t.a[4], mode = t.a[5], cs = t.a[6];
   const float zero[10] = {};
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * rows; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * rows; i += t.stride() * 128) {
     int b = i / rows, row = i % rows, p = row % points, time = row / points;
     auto source = row_input(t, 0) + b * history * points * t.a[8];
     auto camera = row_input(t, 1) + b * cs;
@@ -193,7 +193,7 @@ __device__ __noinline__ void observation_state(const Task &t, float *) {
 // from geometric validity by mask_words later, after projection completes.
 __device__ inline void observation_valid(const Task &t, float *) {
   int total = t.a[1], cls = t.a[3], flow = t.a[4], skip = t.a[5], actions = t.a[6], spec = t.a[7];
-  for (int i = t.rank() * 128 + threadIdx.x; i < t.a[0] * total; i += t.stride() * 128) {
+  for (int i = t.rank() * 128 + row_thread(); i < t.a[0] * total; i += t.stride() * 128) {
     int b = i / total, r = i % total;
     bool valid = true;
     if (r >= cls && r < cls + flow - skip)

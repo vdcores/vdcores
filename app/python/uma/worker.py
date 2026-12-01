@@ -49,7 +49,23 @@ def main():
     parser.add_argument("--arena-mib", type=int, default=1536)
     parser.add_argument("--frame-mib", type=int, default=16)
     parser.add_argument("--layers", type=int, default=6)
-    parser.add_argument("--sms", type=int, default=0)
+    parser.add_argument(
+        "--sms",
+        type=int,
+        default=0,
+        help="SMs to use, one resident block each (default: all)",
+    )
+    parser.add_argument(
+        "--compute-warpgroups",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="compute warpgroups per block, sharing the memory instruction stream",
+    )
+    parser.add_argument(
+        "--memory-warps", type=int, choices=(1, 4), default=4,
+        help="four VM memory warps or one descriptor-load warp with two compute warpgroups",
+    )
     args = parser.parse_args()
     prefix, body = instruction_image(args.layers)
     serve(
@@ -59,6 +75,8 @@ def main():
         args.arena_mib << 20,
         args.sms,
         frame_bytes=args.frame_mib << 20,
+        compute_groups=args.compute_warpgroups,
+        memory_warps=args.memory_warps,
         frontend=TEXT_IMAGE
         + RAW_IMAGE
         + ["OP_FLOW_NOISE", "OP_FLOW_INPUTS"] * 2
