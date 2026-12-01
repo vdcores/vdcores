@@ -1,6 +1,9 @@
 #pragma once
 
+#ifdef DAE_ENABLE_NVSHMEM
 #include <nvshmem.h>
+#endif
+
 #include "virtualcore.cuh"
 
 static __device__ __forceinline__ void prefetch_inst_window(
@@ -217,7 +220,7 @@ __device__ __forceinline__ void allocwarp_execute(
           }
           break;
         }
-
+        #ifdef DAE_ENABLE_NVSHMEM
         case op(OP_NVSHMEM_PUT): {
           if (lane_id == 0) {
             void *symm_addr =
@@ -274,6 +277,7 @@ __device__ __forceinline__ void allocwarp_execute(
           __syncwarp();
           break;
         }
+        #endif
         default:
           // opcode we do not want to handle
           __mprint("Unknown mem opcode: %04x op=%d\n", inst.opcode, op(inst.opcode));
