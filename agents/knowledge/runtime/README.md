@@ -2,10 +2,10 @@
 
 Start here for the VDCores runtime and VM model.
 
-Experiment-only prototypes and their adapters are now kept in
-[experiments/docs/knowledge/embedded-loop-native.md](../../../experiments/docs/knowledge/embedded-loop-native.md)
-and [experiments/docs/knowledge/python-task-graphs.md](../../../experiments/docs/knowledge/python-task-graphs.md).
-They are separate from the Hopper instruction encoding and core runtime.
+CPU/GPU handoff experiments are separate from the Hopper instruction encoding
+and core runtime. Start with [experiments/README.md](../../../experiments/README.md).
+The former native worker and Python graph prototypes were removed during the
+October 25 scope cleanup.
 
 ## Recommended Load Order
 

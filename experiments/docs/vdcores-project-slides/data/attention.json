@@ -1,0 +1,1993 @@
+{
+  "experiment": "vdcores_conventional_attention_feedback",
+  "created_at_utc": "2026-11-01T20:46:54.309316+00:00",
+  "scope": "CPU query -> blocking VDCores attention -> full output readback -> CPU control",
+  "timing": "Python perf_counter_ns around query preparation/copy, output clear, Launcher.launch, float32 full output readback, RMS and control update",
+  "reference_limit": 0.05,
+  "environment": {
+    "python": "3.10.12 (main, Jan 26 2026, 14:55:28) [GCC 11.4.0]",
+    "platform": "Linux-6.8.0-1046-nvidia-64k-aarch64-with-glibc2.35",
+    "gpu": "NVIDIA GH200 480GB",
+    "torch": "2.7.0",
+    "torch_cuda": "12.8",
+    "gpu_status_before": "name, driver_version, utilization.gpu [%], memory.used [MiB]\nNVIDIA GH200 480GB, 580.105.08, 0 %, 6 MiB\n",
+    "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Fri_Feb_21_20:26:18_PST_2025\nCuda compilation tools, release 12.8, V12.8.93\nBuild cuda_12.8.r12.8/compiler.35583870_0\n",
+    "source_sha256": {
+      "Makefile": "53405fa40692c7d9fd0ccdbddcb33b5cf5d92eaf9e893fdb0f8b4a6b0949e13a",
+      "app/python/argmax.py": "8b8a8352f11d56dec800ae5ce013a181035cc727f368c33b0ebd7d04c84c24d0",
+      "app/python/attention.py": "f7bafd41414e3d3cfde8af2dcdaee0c2de2f1dde97cb0861455a54ba8c381186",
+      "app/python/attention_debug.py": "e82d2dfa289abc83c3e62f1ced40f0b80ad2706baf4a84c5cbc0fdd7609e8cf3",
+      "app/python/attention_linear.py": "18af70c0d2659047359d1b7c27fd72220ad12224ee6d3880b890075a0709829d",
+      "app/python/attention_new_layer.py": "8445cff1f6188b5fc4d0efd9446a9bf0840a2d48af7c1d372dd9e6e504f16c4d",
+      "app/python/attention_new_layout.py": "5ddfdc675afc7335ffc806ab2574bc48080853011511102ecf390a5f57163b9a",
+      "app/python/attention_simple_decoding.py": "c39336fd9338da0ed23fde4eee157a0e365dc2d0fcb3c7c02eb0e520885d5070",
+      "app/python/attention_split_kv.py": "790a2711cc9c7ab698d5322e9a55e9a299455703373a943b0e34b21bb7f871e7",
+      "app/python/dae3.py": "f8798ad99f7861178219ea2823f3062c2db3cec23c9cd34959403c19455003d0",
+      "app/python/gemm.py": "3ed1b2d48951ac49b19fd43a6ebac7a213b28e447cdd7e5d72c3bf032091fb97",
+      "app/python/gemm_prefetch.py": "e8b8d816f8d1a9f9d0a79b949a1d38ad11a3448ae376713ea896cca9fb0481e7",
+      "app/python/gemv.py": "46ef1315e8a919ba5cb8827b51a060c72277a662fd385a6411b8a3fbd7c084ea",
+      "app/python/gemv_fuse_rope.py": "c7f1cacdafb5fd01fa61d647e12e854d4fee2c645ee951c9172571b36c9c3a8a",
+      "app/python/gemv_kvq_proj.py": "37692d434a404f276f5a4f5b523680e3e861634f137d67995ae7704f7d925233",
+      "app/python/gemv_kvq_proj_m64.py": "9b1bd8ac1342e905daa73f75963b53cde76e2b53618bbe1139b76c2ec8910f26",
+      "app/python/gemv_logits.py": "348d527c0c40a6818c9f4e082f43b8571499b875e7392ac7a7036801747ba02c",
+      "app/python/gemv_mlp.py": "fccf4a2bb17821586910de8ba7ed088561d7db7c1178ef7b753f9649b494c712",
+      "app/python/gemv_mlp_block.py": "61aff018d5095f86c581c4444115f31c3b71c314335316ce86b0169ba5227763",
+      "app/python/gemv_mlp_mixed.py": "6c117c53c5cf5c94339f1f990f2f078cfe579c645f33fe87f901083d625bb413",
+      "app/python/gemv_mlp_nosync.py": "4f1ed4bbc875ee5e0749447f003f2dfa3d3886996106a4c8602c4266ab36be0a",
+      "app/python/gemv_mlp_silu_no_cric_sync.py": "6a194efd323a5465d81173d02104033cbfe76ebf8e2f607c0475593defc17e80",
+      "app/python/gemv_mma_out.py": "83c5f0f2bcb8dc5601d810ac48cb1d86ef5b615ca97a07b051b05d43c366a978",
+      "app/python/gemv_new_layout.py": "60b29bda232896ba8f0029f893217679cb2b7234f41f6e51d191b2cdf55a9305",
+      "app/python/gemv_out.py": "857162a4c9f93c4f54cb49251baef65d0b96c9c8017e73dc2bf94a295498708d",
+      "app/python/gemv_rope.py": "c50e445ef9dfbd301a586ebc2973b878a7691426e810e40ab1a46ffb41d9fb89",
+      "app/python/global_barrier.py": "ee03de592dbec32e4117ff3beb5dadab365ac52ef2f33e101b687c30502af71c",
+      "app/python/llama3/llama_attention_reference.py": "ddf0fdc576f0c934a868e5c6352923bbf18d71e21a75858571b1a5e660de89c3",
+      "app/python/llama3/reference.py": "8aef86f83adbceba03698e13ba0338f62e9eac9c059401a3034be371841439e3",
+      "app/python/llama3/sched.py": "7bbc1dd6c6a18c872a9c42c4cbca267a008472132f9d2089f4e3f03f820af257",
+      "app/python/llama32_1b/debug_utils.py": "228ea5ea87d6d69c7e5f2009c6ef3c5fdfd29ef8d47a6cee8e1f3b16f19670d8",
+      "app/python/llama32_1b/reference.py": "899c506050dada95cb82e50b95bbc73a6024cfbef8ec906f4661319e8dfe2df9",
+      "app/python/llama32_1b/sched.py": "305c79b71b4aae078414073c7ddd20a42ff4fcac466a02e362a69cbf1072b215",
+      "app/python/lora/lora_baseline.py": "9fb0e456835ba81bff771c0a001dba5ba8584d4703f1a2ec8fb8122ebc77d584",
+      "app/python/lora/lora_fixed_rank_demo.py": "051212ca15d14adf9e9aff56dbb63212aa0e6517cfb1b36fe06e9796583ec2f1",
+      "app/python/mistral_small_24b/debug_utils.py": "d77f9c5b672617835d627bb08a1052208d24435ad6d7abae09381a32bf94b264",
+      "app/python/mistral_small_24b/reference.py": "b600254079d1b78145c19d35936fac5a1f06abea71204e386828a724e6743abe",
+      "app/python/mistral_small_24b/sched.py": "27109bc42dfef0923c571a39ecebb0622c5be2686c12dec4ba36dfc3836ad8ee",
+      "app/python/qwen3/cli.py": "ac83899086d2fda204a4b8ab1380fa54595acd664625d42f7c7fc50d83cd580d",
+      "app/python/qwen3/client.py": "4abc6d7e2f3bd2620ceaba2579e94d704c9d11a4df266bf3c413c390704fb03d",
+      "app/python/qwen3/correctness.py": "ecbe04eb25d3e88b8688b629bcbf0375637d159431a6b563aefbe204ee4bdb79",
+      "app/python/qwen3/layer.py": "a38203ddccf88bc8b1b0993589adc7e9971ca2ff230466838440572f07b97613",
+      "app/python/qwen3/reference.py": "0b4fc0db51441cfdbdf0e5e3ce48cfe3a25493ba6566d01f969b5292d437334a",
+      "app/python/qwen3/runtime_context.py": "bd0d697518a16195d345c307a8e6c8a92be688d95f248c048e8f1760b337e7f4",
+      "app/python/qwen3/sched.py": "d17eddfd422b164e9033f25c9ad2293c45c991333b9c157f48394f907f2a7eaf",
+      "app/python/qwen3/utils.py": "dda9bb6ea5eb2bfb09a854e9b94885360333049a0f6fe8e3a6a72fd3ba9d16d6",
+      "app/python/qwen3_1p7b/cli.py": "702e17f3005905a6debbf79c831d1af3d20c4c1935d8d8a0d7e15b7a4edbafa3",
+      "app/python/qwen3_1p7b/correctness.py": "b06423a678da6c2f78fc1bbe70e7e2a5e65c5f8464c7d21290233fe8350f374d",
+      "app/python/qwen3_1p7b/reference.py": "fba2fd6f122262cabe38abd5e40fa3237894c17f3ec9227b2f9a0fc14370dea7",
+      "app/python/qwen3_1p7b/runtime_context.py": "6cb5f10fa82aa13ba1443ed181d752320368064a972980ff0052110d53a0244f",
+      "app/python/qwen3_1p7b/sched.py": "e01823d87b756e338166c0daed013643fd06f1552845714ca7db9edb5d4d0653",
+      "app/python/qwen3_1p7b/utils.py": "69d172bd2b9534ee8f0d9284392f94e6b5d9bf313bc4670d99c12e6099fdebe6",
+      "app/python/register.py": "e5a2188ef2f55238dc2f613455559a6b6023f2c222fe5954ccc3f6161ba57948",
+      "app/python/rmsnorm.py": "ed4efe209e1fd23382c86431a9804616b670bda6fad5611459b71f66690b06ac",
+      "app/python/silu_mul.py": "b9a0613312634ff1016d09732ed7f949d788d72077ed7761f9b0b41d61e70698",
+      "app/python/silu_mul_smem.py": "0a8a9f9fb9c626b9dbdffb1b20a0ecee0c4001f50961764e32190b6d904930bb",
+      "app/python/tma1d.py": "eb1f7a6f509a421169dd5f62ff133ea9545d0fb52143a26e62ccb7a876f54c30",
+      "app/python/tma2block.py": "fba2d5b31c63c028997f102374112bd80ff3eddd60373c3c8071cdc7208e27ad",
+      "app/python/tma2d.py": "f61ad3e2a0a385b1dd33f1e2896a45eb01a1397f8ba9d785854d6a2288c69b2e",
+      "app/python/tmacopy.py": "1d73bf63b5f97da93e1c8cd3bbc110a9ef504afd78e04451a26a5cce79f1e800",
+      "app/python/tmand.py": "b7382092a71412764ed50a211763a99968ffefa6c5f81ea9e5ff2c1682da7d9a",
+      "app/python/tmatensor.py": "f39397021fdcb75f73d46ef488a777ce81687e42e6b9f3baf3db43f532493efa",
+      "app/python/wgmma.py": "ada774e2a3afcc85e3e968971ed149780288b7036e117aaaff32e4f729e0d4f9",
+      "app/python/wgmma_loop.py": "0fabbd1bc37793e5d82c25a4d401575ab0667edade1aead3bc974b7cd202a5d0",
+      "build/generated/dae/compute_opcode_order.inc": "aa0827071693e90e04a84520930cee63ad141516d8b66b7a446cdc114828175d",
+      "build/generated/dae/dynamic_compute_handlers.inc": "9cb17ba1a18768894a8d5f129ddf03b53145a08e28c78a13d62695f329fe7434",
+      "build/generated/dae/selected_compute_ops.inc": "f34360618c3a0c6e83ee5b41923d218064e776d785c2b5aaecafb4cefb6f4822",
+      "experiments/python/dae_experiments/attention_feedback.py": "7952518cea8906b65b2e4f68b767933d3d977d1a9d9bba62c81ad790f0622918",
+      "experiments/scripts/run_vdcores_feedback.py": "eedf5e800d350ad1b5ef7ea3403b45818a8d526034a004a1c73201e98c03cf8b",
+      "include/dae/allocator.cuh": "347705868fe0641d77aeb215ed870989a844bab5d41f83e4d7bde734345def27",
+      "include/dae/compute_dispatch.cuh": "7ce68283b199a3deded940979583461c59f5eed8f75947794956e981524911d7",
+      "include/dae/context.cuh": "ee9ae99efd9cc4f57d042113c57420f1aba52e499c9d675965ab9f2939108f0e",
+      "include/dae/dae2.cuh": "f909b2d491fb9cc82bb7cb817cc982021f14e41ae7c516f3d11f63f08d7ef303",
+      "include/dae/launcher.cuh": "b85684937c4abbe1732580bbad9b3c6077946b4ec6e5c0f923b30d02c85280e3",
+      "include/dae/opcode.cuh.inc": "cb2df146e0a535411c63a0a711cdeec44c25c50d7bd07f61049b5965b5ca8efb",
+      "include/dae/pipeline/allocwarp.cuh": "6981d3791a00bcf35859561ef553740624a1b796f1377b7e290b7e11082ee1c7",
+      "include/dae/pipeline/ldwarp.cuh": "bc47903077ea8fa9201eb6b77fc97158cd0ada413780373ff2ff64f717c130a8",
+      "include/dae/pipeline/stwarp.cuh": "43e05aa56c95d0568035907ec162834331fdbcf4bd7f5482647b4dfb2968b62d",
+      "include/dae/queue.cuh": "9632528dd3af7a09840822303cf99edeae05d2aa683634e6fbb9d81084f19273",
+      "include/dae/runtime.cuh": "56eebe37a50f18acffd92e3d2b29a74584777d7a11183641a6e599218d7687cc",
+      "include/dae/type.cuh": "25733619e867f0ec25f6019627cb19619e9c9efdeabecae5987bbef237f3b43a",
+      "include/dae/virtualcore.cuh": "5bfbea5747449444b9f32d7c5798c49c13159ec7ccd469cc509efd562d7cb43d",
+      "include/task/argmax.cuh": "343daa71cdcd6411f69cd97479f96da28a42f8ba78bc304909be92081850d184",
+      "include/task/attention.cuh": "baf5761dd8cb6fe495c0b205bdf583c2a33462989c765a61423370f358ce99b1",
+      "include/task/gemv.cuh": "9f44e18239374f9f85cfc8308c6e50cf9d087bc454d6d26db7199fc0cc84f970",
+      "include/task/rms_norm.cuh": "22fc40232f863f7239527041eaff6dfa0e29d3eacfb01328524017a44dca017f",
+      "include/task/rope.cuh": "3ad1d400ff5ba36426e297c8e6edd7fd7ab2caaf609afe14d83853717bcecfea",
+      "include/task/silu.cuh": "c069e5536cfc8f59e80d2b4e76e782153c8352b3744b3675bd632f04a7fde140",
+      "include/task/wgmma.cuh": "398b986265bf50c609de3b4688823639e540116ce9e6a276e54effb221116e8c",
+      "python/dae/__init__.py": "e344ba5ca8b2ebc377ad6495f1fc16ac2338b63508139ac79f90f54bfed11a56",
+      "python/dae/instruction_utils.py": "158c477070b052c3a7e5c725143863a22926fe1e4b3b5bd0337aa51c1d1c1296",
+      "python/dae/instructions.py": "7872f30cf2f21c044637baeafc30c2f6fb0b4fc929bb23b214022031ebb4cc60",
+      "python/dae/launcher.py": "13403e8a1a939f06081cc6ca40df504a7eb009390bad9f79b1813bac0b725ec7",
+      "python/dae/model.py": "40b25939a512a0fdd0cf2d7f88460bfb4cf9ac0b7f57608cdded5122886fbd36",
+      "python/dae/op_families.py": "225d267428116a3dc5f77fc337facdc23c8587671bff8c3fa9b51c492e57d7a2",
+      "python/dae/op_family_specs.py": "ef2b4969316d5b91e7512fe0e5e70fd432af9ae47bf7c23e4228db21f5738c84",
+      "python/dae/schedule.py": "ed2d3e44605133c83f0780b3106d8c522d6a4751a8ad812a95d7a693c467f6be",
+      "python/dae/tma_utils.py": "7ad1d4379905f767c59512876d3a3703ccbdcd99c1a13d0e692639738116d228",
+      "python/dae/util.py": "132a76f668da7a06f3f04fd3fce1b694d887f641cfbbf300e8e125fcf922baff",
+      "setup.py": "72a4abcdaf7e661497439bd22d4aa9c6d17be8726b84d3c8d6c567d5f334564b",
+      "src/runtime.cu": "0ab73e983677bd67489102225ebbf355752f5b659e70f9bd9bac332e367e016e",
+      "src/torch_handoff.cu": "21083a0cdfa66cf69b567a6b735d7b0f8667d93b9f36e3de3c602aee2e5f251f",
+      "src/torch_runtime.cu": "7ad70d0f4d1590991d7938e5c2557c589bbcff151675285032c0f657c4ed34fc",
+      "tools/generate_selected_compute_ops.py": "c3c1d28577bc696b021c04a8b4719d6fd68c83d5912d81dc4199ff5d4f4bd3ee"
+    },
+    "extension_sha256": "0416f80aeef23bd3b8da8a63b3d04e6a1a5fba282e348d47655fc0398e18758d",
+    "supported_compute_ops": [
+      "OP_ATTENTION_M64N64K16_F16_F32_64_64_hdim_split",
+      "OP_ATTN_SPLIT_POST_REDUCE",
+      "OP_TERMINATEC"
+    ]
+  },
+  "configuration": {
+    "iterations": 100,
+    "warmup": 10,
+    "trials": 3
+  },
+  "validation": [
+    {
+      "frame": 0,
+      "latency_ns": 13289544,
+      "rms": 0.0024975148211216908,
+      "control": 0.0316986904318716,
+      "attention_normalized_mean_error": 0.002002375346003815
+    },
+    {
+      "frame": 1,
+      "latency_ns": 3511738,
+      "rms": 0.0024974461963036907,
+      "control": 0.05705678644460506,
+      "attention_normalized_mean_error": 0.001959383709480177
+    },
+    {
+      "frame": 2,
+      "latency_ns": 2749017,
+      "rms": 0.0024976184248998875,
+      "control": 0.07734541240198224,
+      "attention_normalized_mean_error": 0.0019614839717403774
+    }
+  ],
+  "runs": [
+    {
+      "trial": 1,
+      "median_ns": 2883182.5,
+      "p95_ns": 3015268,
+      "final_attention_normalized_mean_error": 0.002063272661479303,
+      "frames": [
+        {
+          "frame": 10,
+          "latency_ns": 2873278,
+          "rms": 0.00249759530285071,
+          "control": 0.1448816768121398
+        },
+        {
+          "frame": 11,
+          "latency_ns": 2882943,
+          "rms": 0.0024977902526148433,
+          "control": 0.1476074688333377
+        },
+        {
+          "frame": 12,
+          "latency_ns": 2884095,
+          "rms": 0.0024976452349444577,
+          "control": 0.14978629286029038
+        },
+        {
+          "frame": 13,
+          "latency_ns": 2880798,
+          "rms": 0.002497579550031675,
+          "control": 0.1515285324368021
+        },
+        {
+          "frame": 14,
+          "latency_ns": 2879807,
+          "rms": 0.002497814746771706,
+          "control": 0.15292525898068357
+        },
+        {
+          "frame": 15,
+          "latency_ns": 2884735,
+          "rms": 0.002497735778169348,
+          "control": 0.15404165481431015
+        },
+        {
+          "frame": 16,
+          "latency_ns": 2890367,
+          "rms": 0.0024975392112147137,
+          "control": 0.15493231863408774
+        },
+        {
+          "frame": 17,
+          "latency_ns": 3005732,
+          "rms": 0.00249771818022075,
+          "control": 0.1556470829426499
+        },
+        {
+          "frame": 18,
+          "latency_ns": 2878142,
+          "rms": 0.002497589430060897,
+          "control": 0.15621728779008237
+        },
+        {
+          "frame": 19,
+          "latency_ns": 2891967,
+          "rms": 0.0024976276035924266,
+          "control": 0.15667392801407662
+        },
+        {
+          "frame": 20,
+          "latency_ns": 3149579,
+          "rms": 0.0024976469992802285,
+          "control": 0.15703948222101932
+        },
+        {
+          "frame": 21,
+          "latency_ns": 3023749,
+          "rms": 0.0024977059400106655,
+          "control": 0.1573326610738128
+        },
+        {
+          "frame": 22,
+          "latency_ns": 3002884,
+          "rms": 0.0024977358082068353,
+          "control": 0.15756757686363349
+        },
+        {
+          "frame": 23,
+          "latency_ns": 2864510,
+          "rms": 0.002497560465335058,
+          "control": 0.1577533214920861
+        },
+        {
+          "frame": 24,
+          "latency_ns": 2880063,
+          "rms": 0.002497600094877433,
+          "control": 0.15790241170992092
+        },
+        {
+          "frame": 25,
+          "latency_ns": 2883263,
+          "rms": 0.002497505616395179,
+          "control": 0.15802050493896974
+        },
+        {
+          "frame": 26,
+          "latency_ns": 2882943,
+          "rms": 0.0024975881724165804,
+          "control": 0.15811600969369527
+        },
+        {
+          "frame": 27,
+          "latency_ns": 2880286,
+          "rms": 0.0024975078521320333,
+          "control": 0.1581914112245507
+        },
+        {
+          "frame": 28,
+          "latency_ns": 3015269,
+          "rms": 0.002497718345333458,
+          "control": 0.15825435907536436
+        },
+        {
+          "frame": 29,
+          "latency_ns": 3013445,
+          "rms": 0.002497781787260574,
+          "control": 0.15830550900989898
+        },
+        {
+          "frame": 30,
+          "latency_ns": 3045062,
+          "rms": 0.0024976456516394175,
+          "control": 0.15834473020123774
+        },
+        {
+          "frame": 31,
+          "latency_ns": 2846141,
+          "rms": 0.0024976639031402555,
+          "control": 0.1583763349043175
+        },
+        {
+          "frame": 32,
+          "latency_ns": 2884191,
+          "rms": 0.00249749791629128,
+          "control": 0.15839954740900947
+        },
+        {
+          "frame": 33,
+          "latency_ns": 2880735,
+          "rms": 0.0024975091047991903,
+          "control": 0.15841825702816328
+        },
+        {
+          "frame": 34,
+          "latency_ns": 2907871,
+          "rms": 0.0024974674052218697,
+          "control": 0.15843270437662454
+        },
+        {
+          "frame": 35,
+          "latency_ns": 2853565,
+          "rms": 0.0024978001975698248,
+          "control": 0.15844841498196005
+        },
+        {
+          "frame": 36,
+          "latency_ns": 2924257,
+          "rms": 0.0024977151997118553,
+          "control": 0.15845992282893379
+        },
+        {
+          "frame": 37,
+          "latency_ns": 2840221,
+          "rms": 0.0024977001515037035,
+          "control": 0.15846894132875736
+        },
+        {
+          "frame": 38,
+          "latency_ns": 2882975,
+          "rms": 0.002497663333977958,
+          "control": 0.15847569670408462
+        },
+        {
+          "frame": 39,
+          "latency_ns": 2883102,
+          "rms": 0.0024975285641180944,
+          "control": 0.1584794192865706
+        },
+        {
+          "frame": 40,
+          "latency_ns": 2881183,
+          "rms": 0.0024974897625738837,
+          "control": 0.15848191316891785
+        },
+        {
+          "frame": 41,
+          "latency_ns": 2882911,
+          "rms": 0.002497498629405331,
+          "control": 0.15848401891925915
+        },
+        {
+          "frame": 42,
+          "latency_ns": 2879359,
+          "rms": 0.0024978001975698248,
+          "control": 0.15848946661606775
+        },
+        {
+          "frame": 43,
+          "latency_ns": 2882143,
+          "rms": 0.002497720116782282,
+          "control": 0.15849282549344276
+        },
+        {
+          "frame": 44,
+          "latency_ns": 2876607,
+          "rms": 0.0024977001515037035,
+          "control": 0.15849526346036455
+        },
+        {
+          "frame": 45,
+          "latency_ns": 3010788,
+          "rms": 0.002497663333977958,
+          "control": 0.1584967544093704
+        },
+        {
+          "frame": 46,
+          "latency_ns": 2902176,
+          "rms": 0.0024975285641180944,
+          "control": 0.15849626545079923
+        },
+        {
+          "frame": 47,
+          "latency_ns": 2850845,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849539010030075
+        },
+        {
+          "frame": 48,
+          "latency_ns": 2882335,
+          "rms": 0.002497498629405331,
+          "control": 0.15849480046436548
+        },
+        {
+          "frame": 49,
+          "latency_ns": 2882975,
+          "rms": 0.0024978001975698248,
+          "control": 0.1584980918521528
+        },
+        {
+          "frame": 50,
+          "latency_ns": 2882399,
+          "rms": 0.002497720116782282,
+          "control": 0.1584997256823108
+        },
+        {
+          "frame": 51,
+          "latency_ns": 3012356,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850078361145897
+        },
+        {
+          "frame": 52,
+          "latency_ns": 2879998,
+          "rms": 0.002497663333977958,
+          "control": 0.15850117053024593
+        },
+        {
+          "frame": 53,
+          "latency_ns": 2886463,
+          "rms": 0.0024975285641180944,
+          "control": 0.15849979834749964
+        },
+        {
+          "frame": 54,
+          "latency_ns": 3009125,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849821641766107
+        },
+        {
+          "frame": 55,
+          "latency_ns": 2882622,
+          "rms": 0.002497498629405331,
+          "control": 0.15849706151825374
+        },
+        {
+          "frame": 56,
+          "latency_ns": 2892000,
+          "rms": 0.0024978001975698248,
+          "control": 0.1584999006952634
+        },
+        {
+          "frame": 57,
+          "latency_ns": 3011492,
+          "rms": 0.002497720116782282,
+          "control": 0.15850117275679929
+        },
+        {
+          "frame": 58,
+          "latency_ns": 2868478,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850194127104977
+        },
+        {
+          "frame": 59,
+          "latency_ns": 2887455,
+          "rms": 0.002497663333977958,
+          "control": 0.1585020966579186
+        },
+        {
+          "frame": 60,
+          "latency_ns": 2881567,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850053924963778
+        },
+        {
+          "frame": 61,
+          "latency_ns": 3009701,
+          "rms": 0.0024974897625738837,
+          "control": 0.1584988091393716
+        },
+        {
+          "frame": 62,
+          "latency_ns": 2881726,
+          "rms": 0.002497498629405331,
+          "control": 0.15849753569562214
+        },
+        {
+          "frame": 63,
+          "latency_ns": 2882718,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850028003715813
+        },
+        {
+          "frame": 64,
+          "latency_ns": 2884127,
+          "rms": 0.002497720116782282,
+          "control": 0.15850147623031507
+        },
+        {
+          "frame": 65,
+          "latency_ns": 2892319,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850218404986238
+        },
+        {
+          "frame": 66,
+          "latency_ns": 2868766,
+          "rms": 0.002497663333977958,
+          "control": 0.15850229088096868
+        },
+        {
+          "frame": 67,
+          "latency_ns": 3015300,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850069462807784
+        },
+        {
+          "frame": 68,
+          "latency_ns": 2890720,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849893344212362
+        },
+        {
+          "frame": 69,
+          "latency_ns": 3010148,
+          "rms": 0.002497498629405331,
+          "control": 0.15849763513782378
+        },
+        {
+          "frame": 70,
+          "latency_ns": 2870654,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850035959091943
+        },
+        {
+          "frame": 71,
+          "latency_ns": 2884287,
+          "rms": 0.002497720116782282,
+          "control": 0.1585015398733241
+        },
+        {
+          "frame": 72,
+          "latency_ns": 2881855,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850223496426963
+        },
+        {
+          "frame": 73,
+          "latency_ns": 2881919,
+          "rms": 0.002497663333977958,
+          "control": 0.15850233161249444
+        },
+        {
+          "frame": 74,
+          "latency_ns": 2884191,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850072721329847
+        },
+        {
+          "frame": 75,
+          "latency_ns": 2879710,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849895951030013
+        },
+        {
+          "frame": 76,
+          "latency_ns": 2900160,
+          "rms": 0.002497498629405331,
+          "control": 0.15849765599236498
+        },
+        {
+          "frame": 77,
+          "latency_ns": 2862750,
+          "rms": 0.0024978001975698248,
+          "control": 0.1585003762745524
+        },
+        {
+          "frame": 78,
+          "latency_ns": 3012869,
+          "rms": 0.002497720116782282,
+          "control": 0.1585015532202305
+        },
+        {
+          "frame": 79,
+          "latency_ns": 3014980,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224564179471
+        },
+        {
+          "frame": 80,
+          "latency_ns": 2889311,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234015451453
+        },
+        {
+          "frame": 81,
+          "latency_ns": 3011909,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073404691453
+        },
+        {
+          "frame": 82,
+          "latency_ns": 3015268,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896497719299
+        },
+        {
+          "frame": 83,
+          "latency_ns": 2869854,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766036587926
+        },
+        {
+          "frame": 84,
+          "latency_ns": 3013988,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850037977336381
+        },
+        {
+          "frame": 85,
+          "latency_ns": 2881566,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155601927962
+        },
+        {
+          "frame": 86,
+          "latency_ns": 2880575,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224788103404
+        },
+        {
+          "frame": 87,
+          "latency_ns": 2880255,
+          "rms": 0.002497663333977958,
+          "control": 0.158502341945906
+        },
+        {
+          "frame": 88,
+          "latency_ns": 2885631,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073548002772
+        },
+        {
+          "frame": 89,
+          "latency_ns": 2881950,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896612368353
+        },
+        {
+          "frame": 90,
+          "latency_ns": 3013892,
+          "rms": 0.002497498629405331,
+          "control": 0.1584976612830717
+        },
+        {
+          "frame": 91,
+          "latency_ns": 3012133,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038050711776
+        },
+        {
+          "frame": 92,
+          "latency_ns": 2878750,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155660628276
+        },
+        {
+          "frame": 93,
+          "latency_ns": 2908320,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224835063653
+        },
+        {
+          "frame": 94,
+          "latency_ns": 2866814,
+          "rms": 0.002497663333977958,
+          "control": 0.158502342321588
+        },
+        {
+          "frame": 95,
+          "latency_ns": 2871231,
+          "rms": 0.0024975285641180944,
+          "control": 0.1585007357805733
+        },
+        {
+          "frame": 96,
+          "latency_ns": 2881566,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896636412
+        },
+        {
+          "frame": 97,
+          "latency_ns": 2884382,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766147542088
+        },
+        {
+          "frame": 98,
+          "latency_ns": 2878494,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038066099711
+        },
+        {
+          "frame": 99,
+          "latency_ns": 2883327,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155672938626
+        },
+        {
+          "frame": 100,
+          "latency_ns": 3011076,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224844911934
+        },
+        {
+          "frame": 101,
+          "latency_ns": 2883070,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234240037425
+        },
+        {
+          "frame": 102,
+          "latency_ns": 3014405,
+          "rms": 0.0024975285641180944,
+          "control": 0.1585007358436023
+        },
+        {
+          "frame": 103,
+          "latency_ns": 2880927,
+          "rms": 0.0024974897625738837,
+          "control": 0.1584989664145432
+        },
+        {
+          "frame": 104,
+          "latency_ns": 2905375,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766151575942
+        },
+        {
+          "frame": 105,
+          "latency_ns": 2869566,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038069326797
+        },
+        {
+          "frame": 106,
+          "latency_ns": 3006660,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155675520294
+        },
+        {
+          "frame": 107,
+          "latency_ns": 2873375,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224846977268
+        },
+        {
+          "frame": 108,
+          "latency_ns": 3011844,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234241689692
+        },
+        {
+          "frame": 109,
+          "latency_ns": 2884031,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073585682045
+        }
+      ]
+    },
+    {
+      "trial": 2,
+      "median_ns": 2882430.5,
+      "p95_ns": 3012613,
+      "final_attention_normalized_mean_error": 0.002063272661479303,
+      "frames": [
+        {
+          "frame": 10,
+          "latency_ns": 2882143,
+          "rms": 0.00249759530285071,
+          "control": 0.1448816768121398
+        },
+        {
+          "frame": 11,
+          "latency_ns": 3012613,
+          "rms": 0.0024977902526148433,
+          "control": 0.1476074688333377
+        },
+        {
+          "frame": 12,
+          "latency_ns": 2881886,
+          "rms": 0.0024976452349444577,
+          "control": 0.14978629286029038
+        },
+        {
+          "frame": 13,
+          "latency_ns": 3012356,
+          "rms": 0.002497579550031675,
+          "control": 0.1515285324368021
+        },
+        {
+          "frame": 14,
+          "latency_ns": 3014021,
+          "rms": 0.002497814746771706,
+          "control": 0.15292525898068357
+        },
+        {
+          "frame": 15,
+          "latency_ns": 2878974,
+          "rms": 0.002497735778169348,
+          "control": 0.15404165481431015
+        },
+        {
+          "frame": 16,
+          "latency_ns": 2897984,
+          "rms": 0.0024975392112147137,
+          "control": 0.15493231863408774
+        },
+        {
+          "frame": 17,
+          "latency_ns": 2875262,
+          "rms": 0.00249771818022075,
+          "control": 0.1556470829426499
+        },
+        {
+          "frame": 18,
+          "latency_ns": 2872671,
+          "rms": 0.002497589430060897,
+          "control": 0.15621728779008237
+        },
+        {
+          "frame": 19,
+          "latency_ns": 3008548,
+          "rms": 0.0024976276035924266,
+          "control": 0.15667392801407662
+        },
+        {
+          "frame": 20,
+          "latency_ns": 2886239,
+          "rms": 0.0024976469992802285,
+          "control": 0.15703948222101932
+        },
+        {
+          "frame": 21,
+          "latency_ns": 2880511,
+          "rms": 0.0024977059400106655,
+          "control": 0.1573326610738128
+        },
+        {
+          "frame": 22,
+          "latency_ns": 2884287,
+          "rms": 0.0024977358082068353,
+          "control": 0.15756757686363349
+        },
+        {
+          "frame": 23,
+          "latency_ns": 2881791,
+          "rms": 0.002497560465335058,
+          "control": 0.1577533214920861
+        },
+        {
+          "frame": 24,
+          "latency_ns": 2881374,
+          "rms": 0.002497600094877433,
+          "control": 0.15790241170992092
+        },
+        {
+          "frame": 25,
+          "latency_ns": 2883583,
+          "rms": 0.002497505616395179,
+          "control": 0.15802050493896974
+        },
+        {
+          "frame": 26,
+          "latency_ns": 2879711,
+          "rms": 0.0024975881724165804,
+          "control": 0.15811600969369527
+        },
+        {
+          "frame": 27,
+          "latency_ns": 2894975,
+          "rms": 0.0024975078521320333,
+          "control": 0.1581914112245507
+        },
+        {
+          "frame": 28,
+          "latency_ns": 3009957,
+          "rms": 0.002497718345333458,
+          "control": 0.15825435907536436
+        },
+        {
+          "frame": 29,
+          "latency_ns": 2870110,
+          "rms": 0.002497781787260574,
+          "control": 0.15830550900989898
+        },
+        {
+          "frame": 30,
+          "latency_ns": 2881215,
+          "rms": 0.0024976456516394175,
+          "control": 0.15834473020123774
+        },
+        {
+          "frame": 31,
+          "latency_ns": 3012356,
+          "rms": 0.0024976639031402555,
+          "control": 0.1583763349043175
+        },
+        {
+          "frame": 32,
+          "latency_ns": 2884607,
+          "rms": 0.00249749791629128,
+          "control": 0.15839954740900947
+        },
+        {
+          "frame": 33,
+          "latency_ns": 2880127,
+          "rms": 0.0024975091047991903,
+          "control": 0.15841825702816328
+        },
+        {
+          "frame": 34,
+          "latency_ns": 2884447,
+          "rms": 0.0024974674052218697,
+          "control": 0.15843270437662454
+        },
+        {
+          "frame": 35,
+          "latency_ns": 2878623,
+          "rms": 0.0024978001975698248,
+          "control": 0.15844841498196005
+        },
+        {
+          "frame": 36,
+          "latency_ns": 2756409,
+          "rms": 0.0024977151997118553,
+          "control": 0.15845992282893379
+        },
+        {
+          "frame": 37,
+          "latency_ns": 2886591,
+          "rms": 0.0024977001515037035,
+          "control": 0.15846894132875736
+        },
+        {
+          "frame": 38,
+          "latency_ns": 2868286,
+          "rms": 0.002497663333977958,
+          "control": 0.15847569670408462
+        },
+        {
+          "frame": 39,
+          "latency_ns": 2917248,
+          "rms": 0.0024975285641180944,
+          "control": 0.1584794192865706
+        },
+        {
+          "frame": 40,
+          "latency_ns": 2879614,
+          "rms": 0.0024974897625738837,
+          "control": 0.15848191316891785
+        },
+        {
+          "frame": 41,
+          "latency_ns": 2854142,
+          "rms": 0.002497498629405331,
+          "control": 0.15848401891925915
+        },
+        {
+          "frame": 42,
+          "latency_ns": 2879006,
+          "rms": 0.0024978001975698248,
+          "control": 0.15848946661606775
+        },
+        {
+          "frame": 43,
+          "latency_ns": 2883230,
+          "rms": 0.002497720116782282,
+          "control": 0.15849282549344276
+        },
+        {
+          "frame": 44,
+          "latency_ns": 2906304,
+          "rms": 0.0024977001515037035,
+          "control": 0.15849526346036455
+        },
+        {
+          "frame": 45,
+          "latency_ns": 3005316,
+          "rms": 0.002497663333977958,
+          "control": 0.1584967544093704
+        },
+        {
+          "frame": 46,
+          "latency_ns": 2871102,
+          "rms": 0.0024975285641180944,
+          "control": 0.15849626545079923
+        },
+        {
+          "frame": 47,
+          "latency_ns": 2871038,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849539010030075
+        },
+        {
+          "frame": 48,
+          "latency_ns": 2881279,
+          "rms": 0.002497498629405331,
+          "control": 0.15849480046436548
+        },
+        {
+          "frame": 49,
+          "latency_ns": 2884831,
+          "rms": 0.0024978001975698248,
+          "control": 0.1584980918521528
+        },
+        {
+          "frame": 50,
+          "latency_ns": 2883647,
+          "rms": 0.002497720116782282,
+          "control": 0.1584997256823108
+        },
+        {
+          "frame": 51,
+          "latency_ns": 2880670,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850078361145897
+        },
+        {
+          "frame": 52,
+          "latency_ns": 2882302,
+          "rms": 0.002497663333977958,
+          "control": 0.15850117053024593
+        },
+        {
+          "frame": 53,
+          "latency_ns": 3014533,
+          "rms": 0.0024975285641180944,
+          "control": 0.15849979834749964
+        },
+        {
+          "frame": 54,
+          "latency_ns": 2879103,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849821641766107
+        },
+        {
+          "frame": 55,
+          "latency_ns": 2897663,
+          "rms": 0.002497498629405331,
+          "control": 0.15849706151825374
+        },
+        {
+          "frame": 56,
+          "latency_ns": 2876159,
+          "rms": 0.0024978001975698248,
+          "control": 0.1584999006952634
+        },
+        {
+          "frame": 57,
+          "latency_ns": 2868478,
+          "rms": 0.002497720116782282,
+          "control": 0.15850117275679929
+        },
+        {
+          "frame": 58,
+          "latency_ns": 2882047,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850194127104977
+        },
+        {
+          "frame": 59,
+          "latency_ns": 2885055,
+          "rms": 0.002497663333977958,
+          "control": 0.1585020966579186
+        },
+        {
+          "frame": 60,
+          "latency_ns": 2883551,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850053924963778
+        },
+        {
+          "frame": 61,
+          "latency_ns": 2880382,
+          "rms": 0.0024974897625738837,
+          "control": 0.1584988091393716
+        },
+        {
+          "frame": 62,
+          "latency_ns": 2879711,
+          "rms": 0.002497498629405331,
+          "control": 0.15849753569562214
+        },
+        {
+          "frame": 63,
+          "latency_ns": 2890559,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850028003715813
+        },
+        {
+          "frame": 64,
+          "latency_ns": 3009573,
+          "rms": 0.002497720116782282,
+          "control": 0.15850147623031507
+        },
+        {
+          "frame": 65,
+          "latency_ns": 2876510,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850218404986238
+        },
+        {
+          "frame": 66,
+          "latency_ns": 2893247,
+          "rms": 0.002497663333977958,
+          "control": 0.15850229088096868
+        },
+        {
+          "frame": 67,
+          "latency_ns": 2870591,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850069462807784
+        },
+        {
+          "frame": 68,
+          "latency_ns": 2885311,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849893344212362
+        },
+        {
+          "frame": 69,
+          "latency_ns": 2878366,
+          "rms": 0.002497498629405331,
+          "control": 0.15849763513782378
+        },
+        {
+          "frame": 70,
+          "latency_ns": 2882655,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850035959091943
+        },
+        {
+          "frame": 71,
+          "latency_ns": 2883199,
+          "rms": 0.002497720116782282,
+          "control": 0.1585015398733241
+        },
+        {
+          "frame": 72,
+          "latency_ns": 2882655,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850223496426963
+        },
+        {
+          "frame": 73,
+          "latency_ns": 2904768,
+          "rms": 0.002497663333977958,
+          "control": 0.15850233161249444
+        },
+        {
+          "frame": 74,
+          "latency_ns": 3007012,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850072721329847
+        },
+        {
+          "frame": 75,
+          "latency_ns": 2859646,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849895951030013
+        },
+        {
+          "frame": 76,
+          "latency_ns": 3018021,
+          "rms": 0.002497498629405331,
+          "control": 0.15849765599236498
+        },
+        {
+          "frame": 77,
+          "latency_ns": 2889471,
+          "rms": 0.0024978001975698248,
+          "control": 0.1585003762745524
+        },
+        {
+          "frame": 78,
+          "latency_ns": 2869246,
+          "rms": 0.002497720116782282,
+          "control": 0.1585015532202305
+        },
+        {
+          "frame": 79,
+          "latency_ns": 2881503,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224564179471
+        },
+        {
+          "frame": 80,
+          "latency_ns": 2884767,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234015451453
+        },
+        {
+          "frame": 81,
+          "latency_ns": 2883135,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073404691453
+        },
+        {
+          "frame": 82,
+          "latency_ns": 2883902,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896497719299
+        },
+        {
+          "frame": 83,
+          "latency_ns": 2879999,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766036587926
+        },
+        {
+          "frame": 84,
+          "latency_ns": 2902624,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850037977336381
+        },
+        {
+          "frame": 85,
+          "latency_ns": 3006724,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155601927962
+        },
+        {
+          "frame": 86,
+          "latency_ns": 2875103,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224788103404
+        },
+        {
+          "frame": 87,
+          "latency_ns": 3001156,
+          "rms": 0.002497663333977958,
+          "control": 0.158502341945906
+        },
+        {
+          "frame": 88,
+          "latency_ns": 2882559,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073548002772
+        },
+        {
+          "frame": 89,
+          "latency_ns": 2880350,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896612368353
+        },
+        {
+          "frame": 90,
+          "latency_ns": 2886303,
+          "rms": 0.002497498629405331,
+          "control": 0.1584976612830717
+        },
+        {
+          "frame": 91,
+          "latency_ns": 2880479,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038050711776
+        },
+        {
+          "frame": 92,
+          "latency_ns": 3014437,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155660628276
+        },
+        {
+          "frame": 93,
+          "latency_ns": 2881118,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224835063653
+        },
+        {
+          "frame": 94,
+          "latency_ns": 2881183,
+          "rms": 0.002497663333977958,
+          "control": 0.158502342321588
+        },
+        {
+          "frame": 95,
+          "latency_ns": 2882111,
+          "rms": 0.0024975285641180944,
+          "control": 0.1585007357805733
+        },
+        {
+          "frame": 96,
+          "latency_ns": 2893823,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896636412
+        },
+        {
+          "frame": 97,
+          "latency_ns": 2876799,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766147542088
+        },
+        {
+          "frame": 98,
+          "latency_ns": 3009316,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038066099711
+        },
+        {
+          "frame": 99,
+          "latency_ns": 2875839,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155672938626
+        },
+        {
+          "frame": 100,
+          "latency_ns": 2881471,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224844911934
+        },
+        {
+          "frame": 101,
+          "latency_ns": 2885791,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234240037425
+        },
+        {
+          "frame": 102,
+          "latency_ns": 2879102,
+          "rms": 0.0024975285641180944,
+          "control": 0.1585007358436023
+        },
+        {
+          "frame": 103,
+          "latency_ns": 2881535,
+          "rms": 0.0024974897625738837,
+          "control": 0.1584989664145432
+        },
+        {
+          "frame": 104,
+          "latency_ns": 2883007,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766151575942
+        },
+        {
+          "frame": 105,
+          "latency_ns": 2879839,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038069326797
+        },
+        {
+          "frame": 106,
+          "latency_ns": 2882078,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155675520294
+        },
+        {
+          "frame": 107,
+          "latency_ns": 2891871,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224846977268
+        },
+        {
+          "frame": 108,
+          "latency_ns": 3016132,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234241689692
+        },
+        {
+          "frame": 109,
+          "latency_ns": 2864733,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073585682045
+        }
+      ]
+    },
+    {
+      "trial": 3,
+      "median_ns": 2883167.0,
+      "p95_ns": 3014980,
+      "final_attention_normalized_mean_error": 0.002063272661479303,
+      "frames": [
+        {
+          "frame": 10,
+          "latency_ns": 3010788,
+          "rms": 0.00249759530285071,
+          "control": 0.1448816768121398
+        },
+        {
+          "frame": 11,
+          "latency_ns": 2885471,
+          "rms": 0.0024977902526148433,
+          "control": 0.1476074688333377
+        },
+        {
+          "frame": 12,
+          "latency_ns": 2880063,
+          "rms": 0.0024976452349444577,
+          "control": 0.14978629286029038
+        },
+        {
+          "frame": 13,
+          "latency_ns": 2882943,
+          "rms": 0.002497579550031675,
+          "control": 0.1515285324368021
+        },
+        {
+          "frame": 14,
+          "latency_ns": 3014468,
+          "rms": 0.002497814746771706,
+          "control": 0.15292525898068357
+        },
+        {
+          "frame": 15,
+          "latency_ns": 2884991,
+          "rms": 0.002497735778169348,
+          "control": 0.15404165481431015
+        },
+        {
+          "frame": 16,
+          "latency_ns": 2879615,
+          "rms": 0.0024975392112147137,
+          "control": 0.15493231863408774
+        },
+        {
+          "frame": 17,
+          "latency_ns": 3011204,
+          "rms": 0.00249771818022075,
+          "control": 0.1556470829426499
+        },
+        {
+          "frame": 18,
+          "latency_ns": 2896991,
+          "rms": 0.002497589430060897,
+          "control": 0.15621728779008237
+        },
+        {
+          "frame": 19,
+          "latency_ns": 2879039,
+          "rms": 0.0024976276035924266,
+          "control": 0.15667392801407662
+        },
+        {
+          "frame": 20,
+          "latency_ns": 3010180,
+          "rms": 0.0024976469992802285,
+          "control": 0.15703948222101932
+        },
+        {
+          "frame": 21,
+          "latency_ns": 3010564,
+          "rms": 0.0024977059400106655,
+          "control": 0.1573326610738128
+        },
+        {
+          "frame": 22,
+          "latency_ns": 3013988,
+          "rms": 0.0024977358082068353,
+          "control": 0.15756757686363349
+        },
+        {
+          "frame": 23,
+          "latency_ns": 2872030,
+          "rms": 0.002497560465335058,
+          "control": 0.1577533214920861
+        },
+        {
+          "frame": 24,
+          "latency_ns": 2880094,
+          "rms": 0.002497600094877433,
+          "control": 0.15790241170992092
+        },
+        {
+          "frame": 25,
+          "latency_ns": 2882943,
+          "rms": 0.002497505616395179,
+          "control": 0.15802050493896974
+        },
+        {
+          "frame": 26,
+          "latency_ns": 2757273,
+          "rms": 0.0024975881724165804,
+          "control": 0.15811600969369527
+        },
+        {
+          "frame": 27,
+          "latency_ns": 2879615,
+          "rms": 0.0024975078521320333,
+          "control": 0.1581914112245507
+        },
+        {
+          "frame": 28,
+          "latency_ns": 2877503,
+          "rms": 0.002497718345333458,
+          "control": 0.15825435907536436
+        },
+        {
+          "frame": 29,
+          "latency_ns": 2882782,
+          "rms": 0.002497781787260574,
+          "control": 0.15830550900989898
+        },
+        {
+          "frame": 30,
+          "latency_ns": 3040485,
+          "rms": 0.0024976456516394175,
+          "control": 0.15834473020123774
+        },
+        {
+          "frame": 31,
+          "latency_ns": 2867102,
+          "rms": 0.0024976639031402555,
+          "control": 0.1583763349043175
+        },
+        {
+          "frame": 32,
+          "latency_ns": 3012069,
+          "rms": 0.00249749791629128,
+          "control": 0.15839954740900947
+        },
+        {
+          "frame": 33,
+          "latency_ns": 3030853,
+          "rms": 0.0024975091047991903,
+          "control": 0.15841825702816328
+        },
+        {
+          "frame": 34,
+          "latency_ns": 3250415,
+          "rms": 0.0024974674052218697,
+          "control": 0.15843270437662454
+        },
+        {
+          "frame": 35,
+          "latency_ns": 2889727,
+          "rms": 0.0024978001975698248,
+          "control": 0.15844841498196005
+        },
+        {
+          "frame": 36,
+          "latency_ns": 3012900,
+          "rms": 0.0024977151997118553,
+          "control": 0.15845992282893379
+        },
+        {
+          "frame": 37,
+          "latency_ns": 3001828,
+          "rms": 0.0024977001515037035,
+          "control": 0.15846894132875736
+        },
+        {
+          "frame": 38,
+          "latency_ns": 2881887,
+          "rms": 0.002497663333977958,
+          "control": 0.15847569670408462
+        },
+        {
+          "frame": 39,
+          "latency_ns": 2891807,
+          "rms": 0.0024975285641180944,
+          "control": 0.1584794192865706
+        },
+        {
+          "frame": 40,
+          "latency_ns": 3013381,
+          "rms": 0.0024974897625738837,
+          "control": 0.15848191316891785
+        },
+        {
+          "frame": 41,
+          "latency_ns": 3013764,
+          "rms": 0.002497498629405331,
+          "control": 0.15848401891925915
+        },
+        {
+          "frame": 42,
+          "latency_ns": 3008549,
+          "rms": 0.0024978001975698248,
+          "control": 0.15848946661606775
+        },
+        {
+          "frame": 43,
+          "latency_ns": 2872574,
+          "rms": 0.002497720116782282,
+          "control": 0.15849282549344276
+        },
+        {
+          "frame": 44,
+          "latency_ns": 3015429,
+          "rms": 0.0024977001515037035,
+          "control": 0.15849526346036455
+        },
+        {
+          "frame": 45,
+          "latency_ns": 2915072,
+          "rms": 0.002497663333977958,
+          "control": 0.1584967544093704
+        },
+        {
+          "frame": 46,
+          "latency_ns": 2976803,
+          "rms": 0.0024975285641180944,
+          "control": 0.15849626545079923
+        },
+        {
+          "frame": 47,
+          "latency_ns": 2883775,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849539010030075
+        },
+        {
+          "frame": 48,
+          "latency_ns": 2881567,
+          "rms": 0.002497498629405331,
+          "control": 0.15849480046436548
+        },
+        {
+          "frame": 49,
+          "latency_ns": 3014980,
+          "rms": 0.0024978001975698248,
+          "control": 0.1584980918521528
+        },
+        {
+          "frame": 50,
+          "latency_ns": 2748825,
+          "rms": 0.002497720116782282,
+          "control": 0.1584997256823108
+        },
+        {
+          "frame": 51,
+          "latency_ns": 2774234,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850078361145897
+        },
+        {
+          "frame": 52,
+          "latency_ns": 2869023,
+          "rms": 0.002497663333977958,
+          "control": 0.15850117053024593
+        },
+        {
+          "frame": 53,
+          "latency_ns": 3014916,
+          "rms": 0.0024975285641180944,
+          "control": 0.15849979834749964
+        },
+        {
+          "frame": 54,
+          "latency_ns": 2869471,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849821641766107
+        },
+        {
+          "frame": 55,
+          "latency_ns": 2881694,
+          "rms": 0.002497498629405331,
+          "control": 0.15849706151825374
+        },
+        {
+          "frame": 56,
+          "latency_ns": 2881791,
+          "rms": 0.0024978001975698248,
+          "control": 0.1584999006952634
+        },
+        {
+          "frame": 57,
+          "latency_ns": 2892543,
+          "rms": 0.002497720116782282,
+          "control": 0.15850117275679929
+        },
+        {
+          "frame": 58,
+          "latency_ns": 2874207,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850194127104977
+        },
+        {
+          "frame": 59,
+          "latency_ns": 2879647,
+          "rms": 0.002497663333977958,
+          "control": 0.1585020966579186
+        },
+        {
+          "frame": 60,
+          "latency_ns": 2895583,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850053924963778
+        },
+        {
+          "frame": 61,
+          "latency_ns": 2869726,
+          "rms": 0.0024974897625738837,
+          "control": 0.1584988091393716
+        },
+        {
+          "frame": 62,
+          "latency_ns": 2890303,
+          "rms": 0.002497498629405331,
+          "control": 0.15849753569562214
+        },
+        {
+          "frame": 63,
+          "latency_ns": 3014469,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850028003715813
+        },
+        {
+          "frame": 64,
+          "latency_ns": 2871102,
+          "rms": 0.002497720116782282,
+          "control": 0.15850147623031507
+        },
+        {
+          "frame": 65,
+          "latency_ns": 2880639,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850218404986238
+        },
+        {
+          "frame": 66,
+          "latency_ns": 2881087,
+          "rms": 0.002497663333977958,
+          "control": 0.15850229088096868
+        },
+        {
+          "frame": 67,
+          "latency_ns": 2881375,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850069462807784
+        },
+        {
+          "frame": 68,
+          "latency_ns": 2882366,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849893344212362
+        },
+        {
+          "frame": 69,
+          "latency_ns": 2885439,
+          "rms": 0.002497498629405331,
+          "control": 0.15849763513782378
+        },
+        {
+          "frame": 70,
+          "latency_ns": 3011173,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850035959091943
+        },
+        {
+          "frame": 71,
+          "latency_ns": 2903392,
+          "rms": 0.002497720116782282,
+          "control": 0.1585015398733241
+        },
+        {
+          "frame": 72,
+          "latency_ns": 2858589,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850223496426963
+        },
+        {
+          "frame": 73,
+          "latency_ns": 2878335,
+          "rms": 0.002497663333977958,
+          "control": 0.15850233161249444
+        },
+        {
+          "frame": 74,
+          "latency_ns": 2881855,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850072721329847
+        },
+        {
+          "frame": 75,
+          "latency_ns": 2885631,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849895951030013
+        },
+        {
+          "frame": 76,
+          "latency_ns": 2883647,
+          "rms": 0.002497498629405331,
+          "control": 0.15849765599236498
+        },
+        {
+          "frame": 77,
+          "latency_ns": 2884319,
+          "rms": 0.0024978001975698248,
+          "control": 0.1585003762745524
+        },
+        {
+          "frame": 78,
+          "latency_ns": 2753081,
+          "rms": 0.002497720116782282,
+          "control": 0.1585015532202305
+        },
+        {
+          "frame": 79,
+          "latency_ns": 2892127,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224564179471
+        },
+        {
+          "frame": 80,
+          "latency_ns": 2874975,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234015451453
+        },
+        {
+          "frame": 81,
+          "latency_ns": 3013060,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073404691453
+        },
+        {
+          "frame": 82,
+          "latency_ns": 3008420,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896497719299
+        },
+        {
+          "frame": 83,
+          "latency_ns": 3012804,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766036587926
+        },
+        {
+          "frame": 84,
+          "latency_ns": 2874238,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850037977336381
+        },
+        {
+          "frame": 85,
+          "latency_ns": 3011364,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155601927962
+        },
+        {
+          "frame": 86,
+          "latency_ns": 2882111,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224788103404
+        },
+        {
+          "frame": 87,
+          "latency_ns": 3016772,
+          "rms": 0.002497663333977958,
+          "control": 0.158502341945906
+        },
+        {
+          "frame": 88,
+          "latency_ns": 2875518,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073548002772
+        },
+        {
+          "frame": 89,
+          "latency_ns": 2886815,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896612368353
+        },
+        {
+          "frame": 90,
+          "latency_ns": 2880607,
+          "rms": 0.002497498629405331,
+          "control": 0.1584976612830717
+        },
+        {
+          "frame": 91,
+          "latency_ns": 2884415,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038050711776
+        },
+        {
+          "frame": 92,
+          "latency_ns": 2878526,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155660628276
+        },
+        {
+          "frame": 93,
+          "latency_ns": 2768410,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224835063653
+        },
+        {
+          "frame": 94,
+          "latency_ns": 2863902,
+          "rms": 0.002497663333977958,
+          "control": 0.158502342321588
+        },
+        {
+          "frame": 95,
+          "latency_ns": 2883231,
+          "rms": 0.0024975285641180944,
+          "control": 0.1585007357805733
+        },
+        {
+          "frame": 96,
+          "latency_ns": 2880959,
+          "rms": 0.0024974897625738837,
+          "control": 0.15849896636412
+        },
+        {
+          "frame": 97,
+          "latency_ns": 2883103,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766147542088
+        },
+        {
+          "frame": 98,
+          "latency_ns": 2880350,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038066099711
+        },
+        {
+          "frame": 99,
+          "latency_ns": 2885471,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155672938626
+        },
+        {
+          "frame": 100,
+          "latency_ns": 2747193,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224844911934
+        },
+        {
+          "frame": 101,
+          "latency_ns": 2882431,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234240037425
+        },
+        {
+          "frame": 102,
+          "latency_ns": 2883423,
+          "rms": 0.0024975285641180944,
+          "control": 0.1585007358436023
+        },
+        {
+          "frame": 103,
+          "latency_ns": 2881407,
+          "rms": 0.0024974897625738837,
+          "control": 0.1584989664145432
+        },
+        {
+          "frame": 104,
+          "latency_ns": 2879422,
+          "rms": 0.002497498629405331,
+          "control": 0.15849766151575942
+        },
+        {
+          "frame": 105,
+          "latency_ns": 2882847,
+          "rms": 0.0024978001975698248,
+          "control": 0.15850038069326797
+        },
+        {
+          "frame": 106,
+          "latency_ns": 2883807,
+          "rms": 0.002497720116782282,
+          "control": 0.15850155675520294
+        },
+        {
+          "frame": 107,
+          "latency_ns": 2881663,
+          "rms": 0.0024977001515037035,
+          "control": 0.15850224846977268
+        },
+        {
+          "frame": 108,
+          "latency_ns": 3011877,
+          "rms": 0.002497663333977958,
+          "control": 0.15850234241689692
+        },
+        {
+          "frame": 109,
+          "latency_ns": 2901663,
+          "rms": 0.0024975285641180944,
+          "control": 0.15850073585682045
+        }
+      ]
+    }
+  ],
+  "workload": {
+    "KV_SEQ_LEN": 32768,
+    "HEAD_DIM": 128,
+    "NUM_REQ": 1,
+    "NUM_Q_HEAD": 32,
+    "NUM_KV_HEAD": 8,
+    "split_kv": 2,
+    "num_sms": 16
+  },
+  "shared_memory_bytes": 206848,
+  "status": "passed"
+}

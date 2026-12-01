@@ -1,0 +1,10 @@
+[compute-ops] source=env:DAE_COMPUTE_OPS selected=3 dynamic=0 all_compute=32
+nvcc -gencode arch=compute_90a,code=sm_90a -O3 -Iinclude/dae -Iinclude -Ibuild/generated -std=c++20 -Xptxas=-v -use_fast_math -lineinfo -DNDEBUG -Xcompiler -fPIC -c -o runtime.o src/runtime.cu
+In file included from include/dae/compute_dispatch.cuh:6,
+                 from include/dae/dae2.cuh:7,
+                 from src/runtime.cu:1:
+include/task/attention.cuh:10:10: fatal error: cute/algorithm/tensor_reduce.hpp: No such file or directory
+   10 | #include <cute/algorithm/tensor_reduce.hpp>     // cute::reduce
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+compilation terminated.
+make: *** [Makefile:73: runtime.o] Error 1

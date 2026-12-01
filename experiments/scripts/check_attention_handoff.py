@@ -1,4 +1,8 @@
-"""Benchmark a fixed VDCores -> CPU -> GPU dependency chain."""
+"""Historical control-only chain: VDCores attention -> CPU dot -> GPU dot.
+
+The dots use prepared inputs, not attention output or each other's results.
+The blocking comparator still uses the custom waiting-consumer kernel.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +17,7 @@ from pathlib import Path
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 from dae import handoff_runtime
 
 
@@ -63,8 +68,8 @@ def run_blocking_once(
     cpu_result = int(torch.dot(cpu_input, cpu_input).item())
     cpu_done_ns = time.perf_counter_ns()
 
-    # Conventional boundary: after blocking for VDCores and completing CPU
-    # work, launch the same GPU consumer with an already-satisfied dependency.
+    # Legacy blocking comparator: launch the custom wait-and-dot consumer with
+    # its dependency already satisfied. This is not a plain non-waiting kernel.
     handoff_runtime.cpu_atomic_store(counter, 2)
     stream = torch.cuda.current_stream()
     handoff_runtime.gpu_atomic_wait_dot_add(
@@ -234,12 +239,14 @@ def main() -> None:
         )
 
     result = {
+        "scope": "control-only dependency; prepared dot inputs; blocking comparator uses custom consumer",
         "device": capabilities["device_name"],
         "iterations": args.iterations,
         "work_items": WORK_ITEMS,
         "capabilities": capabilities,
         "blocking": aggregate(blocking_measurements),
         "handoff": aggregate(handoff_measurements),
+        "samples": {"blocking": blocking_measurements, "handoff": handoff_measurements},
         "split_kv_normalized_mean_error": normalized_mean_error,
     }
     if args.json:

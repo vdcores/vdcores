@@ -180,3 +180,26 @@ On 2026-03-20:
 - `python app/python/llama3/sched.py -b`: succeeded
 - `python app/python/llama3/sched.py --correctness`: succeeded
 - Put machine-specific verification outcomes and dated run history in `.agentlog/`, then distill only durable conclusions back into `agents/`.
+
+
+## Minimal split-attention feedback build
+
+For a prepared GH200 with matching CUDA 12.8/Torch 2.7.0, the November 1 check
+built the original split-attention app using only these existing compute ops:
+
+```bash
+export DAE_COMPUTE_OPS=OP_ATTENTION_M64N64K16_F16_F32_64_64_hdim_split,OP_ATTN_SPLIT_POST_REDUCE,OP_TERMINATEC
+make PYTHON=python3 pyext
+PYTHONPATH=python python3 app/python/attention_split_kv.py -w build/attention-compute-ops.vdcore.build
+python3 experiments/scripts/run_vdcores_feedback.py --trials 3 --warmup 10 --iterations 100 --output /tmp/feedback-new.json
+```
+
+Use CUTLASS v4.0.0 headers (including `cute/algorithm/tensor_reduce.hpp`) and the
+installed PyBind11 include directory in CPATH. v3.9.2 lacks the required header.
+The original app needs 202 KiB dynamic shared memory plus runtime static shared
+memory. The feedback runner hashes source/generated includes instead of relying
+on `.git`, so an rsynced working snapshot is valid. Preserve a matching source
+archive alongside raw results; a hash without the corresponding bytes cannot
+reconstruct an uncommitted measured source. The current bridge wrapper reuses
+its build log path, so copy the initial build log before invoking it again if
+full verbose compilation evidence is required.

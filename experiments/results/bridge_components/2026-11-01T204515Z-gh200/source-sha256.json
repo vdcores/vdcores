@@ -1,0 +1,8 @@
+{
+  "src/torch_handoff.cu": "21083a0cdfa66cf69b567a6b735d7b0f8667d93b9f36e3de3c602aee2e5f251f",
+  "experiments/native/cpu_gpu_chain.cu": "3ffbd343fb89063471609a870da95d53aa209c4660040ea031b7f8d5fed3e0a9",
+  "setup_handoff.py": "39554ad58cb72e7ed2fc8e5ae9d213e9600b848f6412e3735f5f7695619ccc37",
+  "python/dae/__init__.py": "e344ba5ca8b2ebc377ad6495f1fc16ac2338b63508139ac79f90f54bfed11a56",
+  "experiments/scripts/benchmark_cpu_gpu_chain.py": "ba74dbfd7fc249951804509e1ec3f23ecc311299665543a3c261d747b8ff1419",
+  "experiments/scripts/benchmark_bridge_components.py": "3404637e47fbd5bcb240e59be6dbfb5217f63b41766efba7b93e74ef04aef249"
+}

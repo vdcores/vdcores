@@ -1,7 +1,7 @@
 """VDCores Python package.
 
 The CUDA-backed launcher remains available as ``dae.launcher``, but it is
-loaded lazily so CPU-only planning and placement tools can run without a built
+loaded lazily so the standalone handoff extension can run without a built
 ``dae.runtime`` extension.
 """
 

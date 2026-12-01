@@ -1,100 +1,103 @@
-"""Plan, inspect, or explicitly execute the original-VDCores feedback experiment."""
-from __future__ import annotations
+"""Validate and time a conventional feedback loop on actual VDCores attention.
 
+This is a baseline only. It does not use or benchmark the custom shared counter.
+"""
 import argparse
+from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
+import platform
+import statistics
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "python"))
-sys.path.insert(0, str(ROOT / "experiments" / "python"))
-from dae_experiments.vdcores_readiness import HardwareSnapshot, assess, experiment_plan, probe_local
+sys.path.insert(0, str(ROOT / "experiments/python"))
+from dae_experiments.attention_feedback import check_attention_output, load_split_attention_state, run_feedback
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--plan-only", action="store_true", help="no Torch/CUDA imports or execution")
-    modes.add_argument("--preflight", action="store_true", help="inspect local capabilities without launching kernels")
-    modes.add_argument("--execute", action="store_true", help="explicitly run original VDCores; compatible GPU required")
-    parser.add_argument("--snapshot", type=Path, help="assess saved hardware JSON instead of inspecting this machine")
-    parser.add_argument("--require-coherent", action="store_true", help="also require existing coherent-counter capabilities")
-    parser.add_argument("--iterations", type=int, default=100)
-    parser.add_argument("--warmup", type=int, default=10)
-    parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--device", type=int, default=0)
-    parser.add_argument("--validate-only", action="store_true", help="execute only the untimed all-frame attention validation")
-    parser.add_argument("--validation-frames", type=int, default=5)
-    parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--poll-us", type=float, default=50)
-    parser.add_argument("--timeout-s", type=float, default=60)
-    parser.add_argument("--mean-error-limit", type=float, default=.05)
-    parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-    if args.snapshot is not None and not args.preflight:
-        parser.error("--snapshot is only valid with --preflight")
-    if args.require_coherent and not args.preflight:
-        parser.error("--require-coherent is only a preflight check, not an execution transport")
-    if args.device < 0:
-        parser.error("device must be nonnegative")
-    if args.validate_only and not args.execute:
-        parser.error("--validate-only requires --execute")
-    if args.execute and args.output is None:
-        parser.error("--execute requires --output to preserve results or a failure record")
-    if args.workers not in range(1, 33) or args.validation_frames not in range(1, 101):
-        parser.error("workers must be 1..32 and validation-frames 1..100")
-    if args.iterations + args.warmup > 10_000 or args.repeats > 20:
-        parser.error("experiment exceeds bounded frame/trial limits")
-    if not math.isfinite(args.poll_us) or args.poll_us < 0 or not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
-        parser.error("invalid polling interval or timeout")
-    if not math.isfinite(args.mean_error_limit) or args.mean_error_limit <= 0:
-        parser.error("mean-error-limit must be finite and positive")
-    if args.output is not None and args.output.exists():
-        parser.error("output exists; choose a fresh path")
-    try:
-        experiment_plan(iterations=args.iterations, warmup=args.warmup, repeats=args.repeats)
-    except ValueError as error:
-        parser.error(str(error))
-    return args
-
-
-def write_result(result, output):
-    encoded = json.dumps(result, indent=2, allow_nan=False)
-    if output is not None:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with output.open("x", encoding="utf-8") as stream:
-            stream.write(encoded + "\n")
-    print(encoded)
+def source_hashes():
+    # A working-tree snapshot can be measured without a .git directory.
+    paths = []
+    for directory in ("src", "include", "python/dae", "app/python", "tools", "build/generated"):
+        paths += [p for p in (ROOT / directory).rglob("*")
+                  if p.is_file() and p.suffix in (".py", ".cu", ".cuh", ".h", ".inc")]
+    paths += [ROOT / p for p in ("Makefile", "setup.py",
+              "experiments/scripts/run_vdcores_feedback.py",
+              "experiments/python/dae_experiments/attention_feedback.py")]
+    return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(paths)}
 
 
 def main():
-    args = parse_args()
-    if args.plan_only:
-        write_result(experiment_plan(iterations=args.iterations, warmup=args.warmup, repeats=args.repeats), args.output)
-        return 0
-    if args.snapshot is not None:
-        values = json.loads(args.snapshot.read_text())
-        snapshot = HardwareSnapshot.from_dict(values.get("snapshot", values))
-        source = "supplied_snapshot_not_live_hardware_verification"
-    else:
-        snapshot, source = probe_local(args.device), "local_capability_inspection_no_kernels"
-    result = assess(snapshot)
-    result.update(mode="preflight", hardware_execution_performed=False, inspection_source=source)
-    if args.execute:
-        if not result["stream_feedback_eligible"]:
-            result.update(mode="execution_blocked", experiment_completed=False)
-            write_result(result, args.output)
-            return 2
-        from dae_experiments.vdcores_feedback_experiment import execute_experiment
-        report, status = execute_experiment(args, result, ROOT)
-        write_result(report, args.output)
-        return status
-    write_result(result, args.output)
-    ready_key = "existing_coherent_chain_eligible" if args.require_coherent else "stream_feedback_eligible"
-    return 0 if result[ready_key] else 2
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    if args.iterations <= 0 or args.warmup < 0 or args.trials <= 0:
+        parser.error("iterations/trials must be positive and warmup nonnegative")
+    if args.output is not None and args.output.exists():
+        parser.error("choose a new output path")
+
+    import torch
+    from dae import runtime
+
+    torch.set_num_threads(1)
+    result = {
+        "experiment": "vdcores_conventional_attention_feedback",
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "scope": "CPU query -> blocking VDCores attention -> full output readback -> CPU control",
+        "timing": "Python perf_counter_ns around query preparation/copy, output clear, Launcher.launch, float32 full output readback, RMS and control update",
+        "reference_limit": .05,
+        "environment": {
+            "python": sys.version, "platform": platform.platform(),
+            "gpu": torch.cuda.get_device_name(), "torch": torch.__version__, "torch_cuda": torch.version.cuda,
+            "gpu_status_before": subprocess.check_output(["nvidia-smi", "--query-gpu=name,driver_version,utilization.gpu,memory.used", "--format=csv"], text=True),
+            "nvcc": subprocess.check_output(["nvcc", "--version"], text=True),
+            "source_sha256": source_hashes(),
+            "extension_sha256": hashlib.sha256(Path(runtime.__file__).read_bytes()).hexdigest(),
+            "supported_compute_ops": list(runtime.supported_compute_ops),
+        },
+        "configuration": {"iterations": args.iterations, "warmup": args.warmup, "trials": args.trials},
+        "validation": [], "runs": [],
+    }
+    phase = "load_split_attention_state"
+    try:
+        state = load_split_attention_state(ROOT)
+        base = state["matQ"].detach().cpu().clone()
+        result["workload"] = {name: state[name] for name in
+                              ("KV_SEQ_LEN", "HEAD_DIM", "NUM_REQ", "NUM_Q_HEAD", "NUM_KV_HEAD", "split_kv", "num_sms")}
+        result["shared_memory_bytes"] = state["dae"].smem_size
+        phase = "changing_query_reference_validation"
+        # Every changing-query validation frame uses the app's existing reference.
+        result["validation"] = run_feedback(state, frames=3, base_query=base, check_attention=True)
+        for trial in range(args.trials):
+            phase = f"trial_{trial + 1}"
+            rows = run_feedback(state, frames=args.iterations, warmup=args.warmup, base_query=base)
+            error = check_attention_output(state)
+            samples = sorted(row["latency_ns"] for row in rows)
+            result["runs"].append({"trial": trial + 1, "median_ns": statistics.median(samples),
+                "p95_ns": samples[math.ceil(.95 * len(samples)) - 1],
+                "final_attention_normalized_mean_error": error, "frames": rows})
+            print(f"Trial {trial + 1}: median {statistics.median(samples)/1e6:.3f} ms, normalized error {error:.6f}", flush=True)
+        result["status"] = "passed"
+    except Exception as error:
+        result.update(status="failed", failure_phase=phase, error_type=type(error).__name__, error=str(error))
+        raise
+    finally:
+        encoded = json.dumps(result, indent=2, allow_nan=False) + "\n"
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x") as stream:
+                stream.write(encoded)
+        else:
+            print(encoded, end="")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

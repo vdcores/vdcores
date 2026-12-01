@@ -1,0 +1,4 @@
+running build_ext
+/usr/lib/python3/dist-packages/torch/utils/cpp_extension.py:596: UserWarning: Attempted to use ninja as the BuildExtension backend but we could not find ninja.. Falling back to using the slow distutils backend.
+  warnings.warn(msg.format('we could not find ninja.'))
+copying build/lib.linux-aarch64-3.10/dae/handoff_runtime.cpython-310-aarch64-linux-gnu.so -> python/dae

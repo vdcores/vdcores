@@ -12,6 +12,15 @@
 
 namespace py = pybind11;
 
+py::dict benchmark_cpu_gpu_chain(torch::Tensor input, torch::Tensor payload,
+                                torch::Tensor counter, double expected_a,
+                                int64_t warmup, int64_t iterations, int64_t cpu_pause_us);
+
+py::dict benchmark_bridge_component(torch::Tensor input, torch::Tensor payload,
+                                    torch::Tensor counter, double expected_a,
+                                    bool notification, int64_t warmup, int64_t iterations,
+                                    bool signal_baseline, bool empty_producer);
+
 static int32_t* check_cpu_counter(torch::Tensor counter) {
   TORCH_CHECK(counter.defined(), "counter must be defined");
   TORCH_CHECK(counter.device().is_cpu(), "counter must be a CPU tensor");
@@ -326,6 +335,17 @@ static void gpu_atomic_wait_dot_add(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("benchmark_bridge_component", &benchmark_bridge_component,
+        py::arg("input"), py::arg("payload"), py::arg("counter"),
+        py::arg("expected_a"), py::arg("notification"),
+        py::arg("warmup") = 100, py::arg("iterations") = 1000,
+        py::arg("signal_baseline") = false, py::arg("empty_producer") = false,
+        "Measure notification or continuation separately");
+  m.def("benchmark_cpu_gpu_chain", &benchmark_cpu_gpu_chain,
+        py::arg("input"), py::arg("payload"), py::arg("counter"),
+        py::arg("expected_a"), py::arg("warmup") = 100, py::arg("iterations") = 1000,
+        py::arg("cpu_pause_us") = 0,
+        "Compare event/relaunch with shared-counter/prequeued continuation");
   m.def("handoff_capabilities", &handoff_capabilities,
         "Report CUDA capabilities relevant to CPU/GPU atomic handoff");
   m.def("cpu_atomic_load", &cpu_atomic_load, py::arg("counter"),

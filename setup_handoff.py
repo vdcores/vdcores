@@ -9,7 +9,7 @@ setup(
     ext_modules=[
         CUDAExtension(
             name="dae.handoff_runtime",
-            sources=["src/torch_handoff.cu"],
+            sources=["src/torch_handoff.cu", "experiments/native/cpu_gpu_chain.cu"],
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++20", "-DNDEBUG"],
                 "nvcc": ["-O3", "-std=c++20", "-DNDEBUG", "-lineinfo"],

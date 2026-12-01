@@ -1,4 +1,4 @@
-name: Embedded loop CPU validation
+name: CPU feedback wiring
 on:
   push:
     paths: ['experiments/**', 'python/dae/*.py', '.github/workflows/embedded-loop.yml']
@@ -12,11 +12,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-      - run: pip install pytest numpy
+      - run: pip install pytest
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pytest -q experiments/tests
         env:
           OMP_NUM_THREADS: '1'
           MKL_NUM_THREADS: '1'
-      - run: c++ -std=c++17 -O1 -g -pthread -fsanitize=address,undefined -fno-omit-frame-pointer experiments/native/embedded_loop_stress.cpp -o /tmp/embedded-stress
-      - run: /tmp/embedded-stress

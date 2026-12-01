@@ -1,32 +1,21 @@
-"""Measure a system-scope atomic notification from the GPU to the CPU."""
+"""Measure launch-inclusive counter notification and CPU/GPU round trip.
+
+Fresh kernel launches and Python dispatch are included, not isolated atomic cost.
+"""
 
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 from pathlib import Path
 import statistics
 import sys
 import time
 
-import torch
 
 
-def load_runtime():
-    try:
-        from dae import handoff_runtime
-
-        return handoff_runtime
-    except ImportError:
-        # ``make handoff`` builds only this small extension.  Loading it directly
-        # keeps the benchmark independent from the full VDCores extension.
-        extension_dir = Path(__file__).resolve().parents[2] / "python" / "dae"
-        sys.path.insert(0, str(extension_dir))
-        return importlib.import_module("handoff_runtime")
-
-
-runtime = load_runtime()
+# The package loads the GPU VM lazily; the handoff extension stands alone.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,7 +42,7 @@ def percentile(values: list[int], fraction: float) -> int:
     return ordered[round((len(ordered) - 1) * fraction)]
 
 
-def run_once(counter: torch.Tensor, stream: int, timeout_ms: int) -> tuple[int, int]:
+def run_once(runtime, counter, stream: int, timeout_ms: int) -> tuple[int, int]:
     runtime.cpu_atomic_store(counter, 0)
     start_ns = time.perf_counter_ns()
     runtime.gpu_atomic_add(counter, 1, stream)
@@ -75,6 +64,9 @@ def run_once(counter: torch.Tensor, stream: int, timeout_ms: int) -> tuple[int, 
 
 def main() -> None:
     args = parse_args()
+    import torch
+    from dae import handoff_runtime as runtime
+
     if args.iterations <= 0:
         raise ValueError("--iterations must be positive")
     if args.warmup < 0:
@@ -96,17 +88,18 @@ def main() -> None:
     torch.cuda.synchronize()
 
     for _ in range(args.warmup):
-        run_once(counter, stream, args.timeout_ms)
+        run_once(runtime, counter, stream, args.timeout_ms)
     torch.cuda.synchronize()
 
     measurements = [
-        run_once(counter, stream, args.timeout_ms) for _ in range(args.iterations)
+        run_once(runtime, counter, stream, args.timeout_ms) for _ in range(args.iterations)
     ]
     torch.cuda.synchronize()
     gpu_to_cpu_ns = [measurement[0] for measurement in measurements]
     round_trip_ns = [measurement[1] for measurement in measurements]
 
     result = {
+        "scope": "launch-inclusive notification and round trip; no payload transfer",
         "device": capabilities["device_name"],
         "allocation": "pinned" if args.pinned else "system",
         "iterations": args.iterations,
@@ -123,6 +116,7 @@ def main() -> None:
             "max_ns": max(round_trip_ns),
         },
         "capabilities": capabilities,
+        "samples_ns": {"gpu_to_cpu": gpu_to_cpu_ns, "round_trip": round_trip_ns},
     }
     if args.json:
         print(json.dumps(result, sort_keys=True))

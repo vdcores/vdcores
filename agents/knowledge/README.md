@@ -4,6 +4,8 @@ Use this directory as the first stop when a task needs stable repo context.
 
 ## Topic Map
 
+- CPU/GPU research scope and current benchmark:
+  - [cpu-gpu-benchmarking.md](cpu-gpu-benchmarking.md)
 - Project structure and main entry points:
   - [project-map.md](/home1/11362/depctg/vdcores/agents/knowledge/project-map.md)
 - Scheduler and model-path specifics:

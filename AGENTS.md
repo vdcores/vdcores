@@ -10,9 +10,9 @@ This repository is a CUDA-heavy `dae` project with Python scheduling scripts and
 - `python/dae/`: Python package code for launcher, scheduler, and compiler support.
 - `src/`, `include/`: CUDA/C++ extension sources and headers.
 - `tests/`: test assets and scripts.
-- `experiments/`: isolated research runners, prototypes, tests, evidence, and docs;
-  start at `experiments/docs/SYSTEM_MAP.md` and `experiments/docs/BENCHMARK_PLAN.md`.
-  The detailed embedded-research checklist is `experiments/ROADMAP.md`.
+- `experiments/`: CPU/GPU handoff runners, a conventional attention feedback
+  baseline, tests, and historical evidence. Start at `experiments/README.md`
+  and `experiments/docs/BENCHMARK_PROPOSAL.md`. Keep this scope small.
 
 ## Environment
 

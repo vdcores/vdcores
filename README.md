@@ -20,15 +20,10 @@ Learn more about VDCores in our [paper](https://arxiv.org/abs/2605.03190) and
 ## Research experiments
 
 The CPU/GPU embedded-execution research is separate from the main GPU runtime.
-Start with [experiments/README.md](experiments/README.md) for an overview, the
-[component map](experiments/docs/SYSTEM_MAP.md) for how the parts connect, and
-the [benchmark plan](experiments/docs/BENCHMARK_PLAN.md) for the next comparisons.
-The detailed [research roadmap](experiments/ROADMAP.md), experiment runners,
-standalone prototypes, tests, raw results, and plots are kept under `experiments/`.
-
-Shared Python scheduling helpers remain under `python/dae/`; the original
-Hopper runtime and model applications keep their existing build/run workflow.
-The A100 studies are reference experiments, not a port of the VDCores GPU VM.
+Start with [experiments/README.md](experiments/README.md) for the goal,
+component map, current progress, limitations, and next step. The
+[benchmark proposal](experiments/docs/BENCHMARK_PROPOSAL.md) describes the first
+comparison. Historical GH200 and A100 results remain under `experiments/results/`.
 
 ## Llama 3.1-8B-Instruct Decoding Demo
 

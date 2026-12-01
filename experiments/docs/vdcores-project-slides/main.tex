@@ -1,0 +1,194 @@
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,booktabs,array,tikz,graphicx}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\definecolor{Ink}{HTML}{162C40}
+\definecolor{Teal}{HTML}{007F7A}
+\definecolor{Orange}{HTML}{C96330}
+\definecolor{Muted}{HTML}{526573}
+\definecolor{Pale}{HTML}{EAF3F3}
+\setbeamercolor{normal text}{fg=Ink,bg=white}
+\setbeamercolor{structure}{fg=Teal}
+\setbeamercolor{frametitle}{fg=Ink}
+\setbeamercolor{alerted text}{fg=Orange}
+\setbeamerfont{frametitle}{size=\Large,series=\bfseries}
+\setbeamerfont{title}{size=\Huge,series=\bfseries}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize item}{\color{Teal}\rule{4pt}{4pt}}
+\setbeamertemplate{itemize subitem}{\color{Teal}\rule{3pt}{3pt}}
+\setbeamersize{text margin left=9mm,text margin right=9mm}
+\setbeamertemplate{frametitle}{\vspace{3mm}\insertframetitle\par\vspace{1mm}\textcolor{Teal}{\rule{13mm}{1.5pt}}}
+\setbeamertemplate{footline}{\hfill\textcolor{Muted}{\scriptsize\insertframenumber\,/\,\inserttotalframenumber}\hspace{9mm}\vspace{2mm}}
+\newcommand{\source}[1]{\par\vfill{\fontsize{6.5}{8}\selectfont\color{Muted}Source: #1\par}}
+\newcommand{\takeaway}[1]{\par\vspace{3mm}{\color{Teal}\bfseries #1}\par}
+\newcommand{\smallgap}{\par\vspace{2mm}}
+\newcommand{\us}{\ensuremath{\mu\mathrm{s}}}
+\tikzset{stage/.style={draw=Ink!35,fill=Pale,minimum height=10mm,text width=31mm,align=center,font=\small},
+         flow/.style={-{Stealth[length=2.2mm]},thick,draw=Ink},
+         signal/.style={-{Stealth[length=2.2mm]},thick,dashed,draw=Orange}}
+\title{VDCores: CPU/GPU coordination}
+\author{Anant Gupta}
+\date{November 1, 2026}
+
+\begin{document}
+{\setbeamercolor{background canvas}{bg=Ink}
+\begin{frame}[plain]
+\color{white}\vspace{10mm}
+{\Huge\bfseries VDCores:\\CPU/GPU coordination}\par\vspace{7mm}
+{\Large GH200 experiments and next steps}\par\vspace{12mm}
+Anant Gupta\par\smallgap
+November 1, 2026 measurements
+\end{frame}}
+
+\begin{frame}{What we built}
+\begin{tabular}{@{}p{37mm}p{98mm}@{}}\toprule
+\textbf{Part} & \textbf{Job}\\\midrule
+Existing GPU runtime & Executes attention and other GPU work.\\[2mm]
+Shared counter & Tells the CPU or GPU that its input is ready.\\[2mm]
+CPU calculation & Uses the GPU result and prepares the next input.\\[2mm]
+GPU consumer & Uses the CPU result after a launch or a counter release.\\[2mm]
+Benchmark runner & Checks outputs and records timings for both methods.\\\bottomrule
+\end{tabular}\par\vspace{3mm}
+The counter carries a signal. The payload is stored separately.\par\smallgap
+The bridge is currently separate from the VDCores instruction runtime.
+\source{experiments/README.md; src/torch\_handoff.cu}
+\end{frame}
+
+\begin{frame}{Experiments and measurement}
+
+\begin{tabular}{@{}lp{96mm}@{}}\toprule
+\textbf{Experiment} & \textbf{Question}\\\midrule
+1. Complete chain & Does the custom method reduce total time?\\[2mm]
+2. Notification & How soon can the CPU read a GPU result?\\[2mm]
+3. Continuation & How soon can the GPU finish after a CPU result?\\[2mm]
+4. Attention feedback & Does a real VDCores feedback loop work?\\\bottomrule
+\end{tabular}\par\vspace{2mm}
+Experiments 1--3: three trials, each with 100 warmup pairs and 1,000 measured pairs. Method order alternates; outputs are checked.\par\smallgap
+Both methods use the same arithmetic and scalar buffers. Input is already on the GPU; the counter carries only a readiness signal.
+\source{GH200; CUDA 12.8; PyTorch 2.7.0. Experiments 1--3 use standalone kernels.}
+\end{frame}
+
+\begin{frame}{1. Complete chain: task and comparison}
+\begin{center}\begin{tikzpicture}
+\node[stage] (g) {GPU\\$a=\sum_{i=1}^{1024}x_i^2$};
+\node[stage,right=9mm of g] (c) {CPU\\$b=2a+1$};
+\node[stage,right=9mm of c] (s) {GPU\\$c=3b$};
+\draw[flow] (g)--(c);\draw[flow] (c)--(s);
+\end{tikzpicture}\end{center}
+\smallgap
+\textbf{Baseline:} CPU polls a CUDA event, calculates $b$, then launches the consumer.\par\smallgap
+\textbf{Experimental:} consumer is queued early; CPU polls a counter, calculates $b$, then releases the consumer.\par\smallgap
+Both use the same arithmetic, resident GPU input and coherent host scalar buffers. The timer covers producer submission through consumer completion.
+\source{experiments/native/cpu\_gpu\_chain.cu; no explicit bulk transfer in this experiment}
+\end{frame}
+
+\begin{frame}{1. Complete chain: results}
+\begin{center}\includegraphics[width=.94\textwidth,height=38mm,keepaspectratio]{figures/chain.pdf}\end{center}
+{\small Bars: median. Dots: p95. 1,000 measured pairs per trial after 100 warmup pairs.}\par\vspace{3mm}
+\textbf{25.6--27.4\% lower median latency}, saving 4.1--4.5 \us{} per chain. All 6,608 correctness checks passed, including warmup and two fixtures.
+\source{November 1 full-chain results; this measures the standalone bridge, without the VDCores VM}
+\end{frame}
+
+\begin{frame}{2. Notification: task and comparison}
+
+\textbf{Task}\par\smallgap
+GPU computes $a=\sum_{i=1}^{1024}x_i^2$; CPU reads the result. There is no CPU calculation or successor in this test.\par\vspace{2mm}
+\textbf{Baseline}\par\smallgap
+Producer stores $a$. CPU polls a CUDA event, then reads $a$.\par\vspace{2mm}
+\textbf{Experimental}\par\smallgap
+Producer stores $a$ and signals the shared counter. CPU polls the counter, then reads $a$.\par\vspace{2mm}
+\textbf{Timer:} before producer submission through the CPU's read. The runner checks the value after timing.
+\source{experiments/native/cpu\_gpu\_chain.cu: notification component}
+\end{frame}
+
+\begin{frame}{2. Notification: results}
+
+\begin{tabular}{@{}lrr@{}}\toprule
+\textbf{Trial} & \textbf{Baseline median (\us)} & \textbf{Custom median (\us)}\\\midrule
+1 & 8.544 & 7.616\\
+2 & 8.576 & 7.680\\
+3 & 8.672 & 7.744\\\bottomrule
+\end{tabular}\par\vspace{3mm}
+The counter path saved about \textbf{0.9 \us}, or 10.5--10.9\%. All 6,608 correctness checks passed.\par\smallgap
+This interval includes producer launch and computation. It does not measure the counter operation alone.\par\smallgap
+The counter can announce data before kernel exit; the CUDA event waits for the preceding GPU work to finish.
+\source{November 1 bridge\_components results; medians across three trials}
+\end{frame}
+
+\begin{frame}{3. Continuation: task and comparison}
+
+\textbf{Task}\par\smallgap
+CPU publishes a prepared value $b$; GPU reads it and computes $c=3b$. The producer and CPU arithmetic are omitted.\par\vspace{2mm}
+\textbf{Baseline}\par\smallgap
+CPU writes $b$, launches a plain GPU consumer, and waits for completion.\par\vspace{2mm}
+\textbf{Experimental}\par\smallgap
+A consumer is already running and waiting. CPU writes $b$, signals the counter, and waits for completion.\par\vspace{2mm}
+\textbf{Timer:} just before the CPU write through GPU completion. Preparing the waiting consumer is outside the timer.
+\source{experiments/native/cpu\_gpu\_chain.cu: continuation component}
+\end{frame}
+
+\begin{frame}{3. Continuation: results}
+
+\begin{tabular}{@{}lrr@{}}\toprule
+\textbf{Trial} & \textbf{Baseline median (\us)} & \textbf{Custom median (\us)}\\\midrule
+1 & 7.488 & 2.880\\
+2 & 7.520 & 3.040\\
+3 & 7.456 & 3.040\\\bottomrule
+\end{tabular}\par\vspace{3mm}
+Releasing the waiting consumer saved about \textbf{4.5 \us}, or 59.2--61.5\%. All 6,608 correctness checks passed.\par\smallgap
+This saving excludes prelaunch and readiness polling. Experiment 1 includes queuing the consumer in its total time.\par\smallgap
+Waiting uses GPU resources. These component medians cannot be added to reconstruct the complete chain.
+\source{November 1 bridge\_components results; no contention measurement}
+\end{frame}
+
+\begin{frame}{4. Attention feedback: task and baseline}
+\begin{center}\large CPU query $\to$ VDCores attention $\to$ CPU feedback\end{center}
+\vspace{2mm}
+\begin{enumerate}
+\item CPU prepares and uploads the query.
+\item VDCores executes split attention using resident K/V data.
+\item CPU reads the output and computes its RMS magnitude.
+\item A small control formula uses that magnitude to change the next query.
+\end{enumerate}
+\vspace{3mm}
+\textbf{Baseline:} blocking completion and explicit output readback. CPU feedback changes the next query; K/V stay on the GPU.\par\smallgap\textbf{Experimental:} custom-counter attention has not been built or run.
+\source{experiments/python/dae\_experiments/attention\_feedback.py; app/python/attention\_split\_kv.py}
+\end{frame}
+
+\begin{frame}{4. Attention feedback: results}
+\begin{tabular}{@{}lrrr@{}}\toprule
+\textbf{Trial} & \textbf{Median (ms)} & \textbf{p95 (ms)} & \textbf{Final reference error}\\\midrule
+1 & 2.883 & 3.015 & 0.206\%\\
+2 & 2.882 & 3.013 & 0.206\%\\
+3 & 2.883 & 3.015 & 0.206\%\\\bottomrule
+\end{tabular}\par\vspace{2mm}
+One request, 32,768 KV positions, two splits and 16 runtime blocks. Each trial had 10 warmup and 100 measured iterations.\par\smallgap
+Three changing-query prechecks and three trial-final reference checks passed the existing 5\% error limit. Other iterations were checked for finite output.\par\smallgap
+The 2.88 ms includes transfers, runtime setup, CPU processing and Python. A custom-counter attention version remains to be compared.
+\source{November 1 attention feedback results; full reference checks cover six frames}
+\end{frame}
+
+\begin{frame}{The next experiments}
+\begin{enumerate}
+\item \textbf{Longer CPU stages.} Add controlled pauses to the existing chain and measure whether the absolute saving survives. The runner is prepared; the GH200 instance ended before execution.
+\item \textbf{Payload placement.} Compare a few fixed payload sizes with fresh transfer and resident data, keeping required readback consistent.
+\item \textbf{Attention integration.} Compare the custom bridge with the working attention baseline, using the same CPU calculation and data path.
+\end{enumerate}
+\vspace{2mm}
+The first test checks sensitivity to CPU delay. The next two determine whether the mechanism is useful beyond tiny scalar handoffs.
+\source{Prepared CPU-pause runner: experiments/scripts/benchmark\_cpu\_pause.py; no new measurements claimed}
+\end{frame}
+
+\begin{frame}{Code and evidence}
+\small
+\begin{tabular}{@{}p{32mm}p{102mm}@{}}\toprule
+Overview & \texttt{experiments/README.md}\\[2mm]
+Reviewed results & \texttt{experiments/docs/GH200\_RESULTS\_REVIEW.md}\\[2mm]
+Native experiments & \texttt{experiments/native/cpu\_gpu\_chain.cu}\\[2mm]
+Raw measurements & \texttt{experiments/results/cpu\_gpu\_chain/}\\
+ & \texttt{experiments/results/bridge\_components/}\\
+ & \texttt{experiments/results/vdcores\_feedback/}\\\bottomrule
+\end{tabular}\par\vspace{3mm}
+November result folders retain raw samples, source archives, hashes and reproduction instructions. The accompanying source bundle contains editable LaTeX, vector figures and the data used in this deck.
+\end{frame}
+\end{document}

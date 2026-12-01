@@ -1,20 +1,12 @@
-# Experiment boundary
+# CPU/GPU benchmarking
 
-Read the root AGENTS.md first. Keep runners, reference workloads, standalone
-prototypes, experiment-only tests, results, and research roadmaps here.
-Shared Python scheduling helpers remain in python/dae; the original GPU runtime,
-operators, Launcher, and model apps retain their locations and build behavior.
-The optional coherent bridge is shared protocol implementation, not a reason
-to import experiment workloads into the normal package.
+Read the root AGENTS.md and this directory's README.md.
 
-- Read docs/SYSTEM_MAP.md and docs/BENCHMARK_PLAN.md before adding benchmarks.
-- Establish matched component baselines before adding more runtime features.
-- Keep custom versus conventional execution, notification versus payload access,
-  and host-device versus GPU-local data movement explicit.
-- No fake performance data from CPU mocks or plan-only runs. Preserve archived
-  raw measurements and their original hashes; use new directories for new runs.
-- No GPU/remote runs just to verify documentation or organization. Hardware
-  correctness and performance require separately authorized compatible hardware.
-- Keep dependency direction one-way: experiment code may use dae, never reverse.
-- Run python -m pytest -q experiments/tests for CPU regression coverage. Hardware
-  cases remain explicitly gated. Record actual pass/skip counts and no-run limits.
+- Keep the scope to the counter bridge and small matched CPU/GPU baselines.
+- Do not add general schedulers, placement policies, or application demos before
+  the basic comparison justifies them.
+- Keep notification, payload transfer, and launch costs distinct.
+- Preserve historical results and their source revisions. Old A100 studies
+  measure Torch execution, not the VDCores GPU runtime.
+- Use `python -m pytest -q experiments/tests` for the retained CPU wiring tests.
+  Do not run GPU/remote workloads to verify a local cleanup.
