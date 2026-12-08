@@ -105,7 +105,7 @@ __device__ __forceinline__ void ldwarp_execute_singlethread(
 
         break;
       }
-      case op(OP_PAGED_LOAD_RETARGET_1D) {
+      case op(OP_PAGED_LOAD_RETARGET_1D): {
         #if DAE_PAGED_LOAD_BENCH
             const uint64_t start = cuda::ptx::get_sreg_globaltimer();
             auto& completion_bar = bench_bar;
