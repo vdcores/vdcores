@@ -22,6 +22,8 @@ def cuda_api():
         Copy=Copy, PagedLoad1D=PagedLoad1D, PagedStore1D=PagedStore1D,
         TmaLoad1D=TmaLoad1D, TmaStore1D=TmaStore1D, Launcher=Launcher,
         PagedCacheConfig=PagedCacheConfig, Dummy=Dummy,
+        PagedRetargetCacheConfig=PagedRetargetCacheConfig,
+        PagedLoadRetarget1D=PagedLoadRetarget1D,
     )
 
 @pytest.fixture
@@ -144,9 +146,14 @@ def test_microbench_hot_load(cuda_api, request, cache_fixture, benchmark_results
     paged_cache = request.getfixturevalue(cache_fixture)
     cache = paged_cache.caches[layer]
     launcher = cuda_api.Launcher(1, "cuda")
+    load_instruction = (
+        cuda_api.PagedLoadRetarget1D
+        if cache_fixture == "retargeted_paged_cache"
+        else cuda_api.PagedLoad1D
+    )
     
     for _ in range(20):
-        launcher.i(cuda_api.PagedLoad1D(token, session, cache))
+        launcher.i(load_instruction(token, session, cache))
             
     launcher.s(cuda_api.Dummy(20))
     
