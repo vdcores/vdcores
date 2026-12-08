@@ -1,3 +1,10 @@
 [build-system]
 requires = ["setuptools", "wheel", "torch", "accelerate"]
 build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/script"]
+addopts = "--strict-markers"
+markers = [
+    "cuda: requires a Hopper GPU and the compiled CUDA extension",
+]

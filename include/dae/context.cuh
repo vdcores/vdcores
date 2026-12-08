@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <cuda/barrier>
 #include <cuda/ptx>
@@ -48,16 +49,14 @@ constexpr int flagBits = 6;
 constexpr int slotBits = 6;
 static_assert(numSlots <= (1 << slotBits), "numSlots exceeds slotBits capacity");
 
-// Shared GMEM metadata for contiguous BF16 [page, token, layer, head, K/V, dim].
+// One layer's BF16 pages: [K/V, request, token, head, dim].
 struct PagedLoadConfig {
-  const uint64_t* page_table = nullptr;
+  const CUtensorMap* page_maps = nullptr;  // [physical page, K/V]
   const int64_t* context_table = nullptr;
   uint32_t tokens_per_page = 0;
   uint32_t kv_seq_len = 0;
   uint32_t num_req = 0;
-  uint32_t layers = 0;
-  uint32_t num_kv_heads = 0;
-  uint32_t head_dim = 0;
+  uint32_t token_bytes = 0;  // Packed [K: head, dim][V: head, dim]
 };
 
 // definition of instruction formats

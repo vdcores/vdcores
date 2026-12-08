@@ -908,6 +908,7 @@ class TmaStore1D(MemoryInstruction):
 # Loads one token from global memory into shared memory
 class PagedLoad1D(MemoryInstruction):
     def __init__(self, token_id: int, session_id: int, cache: PagedCacheConfig):
+        token_id, session_id = cache.validate_ids(token_id, session_id)
         slots = bytes2slots(cache.bytes_per_token())
         super().__init__(
             opcode=opcode.OP_PAGED_LOAD_1D,
@@ -920,6 +921,7 @@ class PagedLoad1D(MemoryInstruction):
 
 class PagedStore1D(MemoryInstruction):
     def __init__(self, token_id: int, session_id: int, cache: PagedCacheConfig):        
+        token_id, session_id = cache.validate_ids(token_id, session_id)
         # allocwarp.cuh refers to this to reserve slots
         slots = bytes2slots(cache.bytes_per_token())
         
@@ -931,6 +933,7 @@ class PagedStore1D(MemoryInstruction):
             size=token_id,
             address=cache.descriptor.data_ptr()
         )
+        self.annotation["paged_cache"] = cache
 
 class TmaTensor(MemoryInstruction):
     def __init__(self, launcher, mat: torch.Tensor):

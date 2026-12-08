@@ -167,6 +167,20 @@ def cord_load_tbl(mat: torch.Tensor, rank: int):
     return cfunc
 
 # 1d cord funcs
+def build_tma_paged_kv(region: torch.Tensor):
+    """Describe one BF16 [request, token, head, dim] region, no swizzle.
+
+    Each transfer copies all heads for one request/token. The cache config
+    validates page geometry and alignment before calling this helper.
+    """
+    requests, tokens, heads, dim = region.shape
+    return runtime.build_tma_desc(
+        region, [dim, heads, tokens, requests],
+        [dim * 2, heads * dim * 2, tokens * heads * dim * 2],
+        [dim, heads, 1, 1], [1, 1, 1, 1], 0, 0,
+    )
+
+
 def build_tma_1d(mat: torch.Tensor, size1: int, size2: int):
     global_size = mat.numel() 
     size = size1 * size2
