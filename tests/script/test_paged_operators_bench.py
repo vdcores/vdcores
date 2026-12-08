@@ -66,23 +66,6 @@ def retargeted_paged_cache(cuda_api):
             pages=pages, context_table=table, kv_seq_len=48, num_sms=2,
         ))
     return SimpleNamespace(mapping=mapping, layers=layers, caches=caches)
-
-
-@pytest.mark.parametrize("layer", [0, 1])
-@pytest.mark.parametrize("session", [0, 1])
-@pytest.mark.parametrize("token", [0, 15, 16, 31, 32, 47])
-def test_warm_paged_load_diff(cuda_api, paged_cache, layer, session, token):
-    cache = paged_cache.caches[layer]
-    launcher = cuda_api.Launcher(1, "cuda")
-    launcher.s(cuda_api.PagedLoad1D(token, session, cache), cuda_api.Dummy(1))
-    
-    # launch warmup
-    for _ in range(5): 
-        launcher.launch()
-    torch.cuda.synchronize() 
-    
-    # benchmark 
-    launcher.bench(20)
     
 @pytest.mark.parametrize("layer", [0, 1])
 @pytest.mark.parametrize("session", [0, 1])
@@ -104,10 +87,6 @@ def test_multiple_paged_load(cuda_api, paged_cache, layer, session, token):
     
     # benchmark 
     launcher.bench(20)
-    
-from collections import defaultdict
-import numpy as np
-import pytest
 
 
 @pytest.fixture(scope="session")
@@ -134,6 +113,52 @@ def benchmark_results():
         retargeted = np.median(results["retargeted_paged_cache"])
 
         print(f"\nRetargeting speedup: {baseline / retargeted:.3f}x")
+
+
+@pytest.mark.parametrize(
+    "cache_fixture",
+    ["paged_cache", "retargeted_paged_cache"],
+)
+@pytest.mark.parametrize("layer", [0])
+@pytest.mark.parametrize("session", [0])
+def test_largebench_load(cuda_api, request, cache_fixture, layer, session):
+    """Load, copy, and store every token for the selected layer and session."""
+    cache = request.getfixturevalue(cache_fixture).caches[layer]
+    launcher = cuda_api.Launcher(1, "cuda")
+    num_tokens = cache.kv_seq_len
+    cache.validate_ids(num_tokens - 1, session)
+    # Two memory instructions per token, plus final readback and termination.
+    assert 2 * num_tokens + 2 <= launcher.max_insts, (
+        f"Full-layer schedule needs {2 * num_tokens + 2} memory instructions; "
+        f"launcher capacity is {launcher.max_insts}"
+    )
+    load_instruction = (
+        cuda_api.PagedLoadRetarget1D
+        if cache_fixture == "retargeted_paged_cache"
+        else cuda_api.PagedLoad1D
+    )
+
+    outputs = torch.empty(
+        (num_tokens, 2, cache.num_kv_heads, cache.head_dim),
+        dtype=torch.bfloat16,
+        device=cache.pages[0].device,
+    )
+    done = launcher.new_bar(num_tokens)
+
+    for token, dst in enumerate(outputs):
+        launcher.i(
+            load_instruction(token, session, cache),
+            cuda_api.Copy(1, cache.bytes_per_token()),
+            cuda_api.TmaStore1D(dst).bar(done),
+        )
+
+    # Keep compute termination after every token's store completes.
+    launcher.s(
+        cuda_api.TmaLoad1D(outputs[-1]).bar(done),
+        cuda_api.Dummy(1),
+    )
+
+    launcher.bench(20)
 
 @pytest.mark.parametrize(
     "cache_fixture",
@@ -186,4 +211,3 @@ def test_microbench_hot_load(cuda_api, request, cache_fixture, benchmark_results
         f"p95={np.percentile(all_samples, 95):.1f} ns, "
         f"min={all_samples.min():.1f} ns"
     )
-    
