@@ -175,6 +175,7 @@ void dae2(
         int port_id = warp_id - 2;
         ldwarp_execute_singlethread(
           m2ld[port_id], m2c,
+          port_id,
           paged_bench_barriers[port_id],
           g_events + blockIdx.x * numProfileEvents + 2 + 63 * port_id, 
           63,

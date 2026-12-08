@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+from collections import defaultdict
 import pytest
 import torch
 import time
@@ -14,9 +15,9 @@ pytestmark = [
 @pytest.fixture
 def cuda_api():
     # Defer extension imports so CPU hosts can collect and skip the GPU tests.
-    from dae.instructions import Copy, PagedLoad1D, PagedStore1D, TmaLoad1D, TmaStore1D, Dummy
+    from dae.instructions import Copy, PagedLoad1D, PagedStore1D, PagedLoadRetarget1D, TmaLoad1D, TmaStore1D, Dummy
     from dae.launcher import Launcher
-    from dae.paged import PagedCacheConfig
+    from dae.paged import PagedCacheConfig, PagedRetargetCacheConfig
     return SimpleNamespace(
         Copy=Copy, PagedLoad1D=PagedLoad1D, PagedStore1D=PagedStore1D,
         TmaLoad1D=TmaLoad1D, TmaStore1D=TmaStore1D, Launcher=Launcher,
@@ -42,6 +43,28 @@ def paged_cache(cuda_api):
         layers.append(pages)
         caches.append(cuda_api.PagedCacheConfig(pages=pages, context_table=table, kv_seq_len=48))
     return SimpleNamespace(mapping=mapping, layers=layers, caches=caches)
+
+@pytest.fixture
+def retargeted_paged_cache(cuda_api):
+    """The original paged cases, with retarget descriptor capacity for two CTAs."""
+    mapping = ((2, 0, 1), (1, 2, 0))
+    table = torch.tensor(mapping, dtype=torch.int64, device="cuda")
+    layers, caches = [], []
+    for layer in range(2):
+        allocations = [
+            torch.empty((2, 2, 16, 4, 128), dtype=torch.bfloat16, device="cuda")
+            for _ in range(3)
+        ]
+        pages = [allocations[index] for index in (1, 2, 0)]
+        for page_id, page in enumerate(pages):
+            values = torch.arange(page.numel(), device="cuda").reshape(page.shape)
+            page.copy_((values % 127 + layer * 256 + page_id * 128).to(torch.bfloat16))
+        layers.append(pages)
+        caches.append(cuda_api.PagedRetargetCacheConfig(
+            pages=pages, context_table=table, kv_seq_len=48, num_sms=2,
+        ))
+    return SimpleNamespace(mapping=mapping, layers=layers, caches=caches)
+
 
 @pytest.mark.parametrize("layer", [0, 1])
 @pytest.mark.parametrize("session", [0, 1])
@@ -80,11 +103,45 @@ def test_multiple_paged_load(cuda_api, paged_cache, layer, session, token):
     # benchmark 
     launcher.bench(20)
     
-    
+from collections import defaultdict
+import numpy as np
+import pytest
+
+
+@pytest.fixture(scope="session")
+def benchmark_results():
+    results = defaultdict(list)
+
+    yield results
+
+    print("\n========== HOT LOAD BENCHMARK ==========")
+
+    for implementation, samples in sorted(results.items()):
+        samples = np.asarray(samples)
+
+        print(f"\n{implementation}")
+        print(f"  n:      {samples.size}")
+        print(f"  median: {np.median(samples):.1f} ns")
+        print(f"  p95:    {np.percentile(samples, 95):.1f} ns")
+        print(f"  mean:   {np.mean(samples):.1f} ns")
+        print(f"  min:    {np.min(samples):.1f} ns")
+        print(f"  max:    {np.max(samples):.1f} ns")
+
+    if len(results) == 2:
+        baseline = np.median(results["paged_cache"])
+        retargeted = np.median(results["retargeted_paged_cache"])
+
+        print(f"\nRetargeting speedup: {baseline / retargeted:.3f}x")
+
+@pytest.mark.parametrize(
+    "cache_fixture",
+    ["paged_cache", "retargeted_paged_cache"],
+)
 @pytest.mark.parametrize("layer", [0, 1])
 @pytest.mark.parametrize("session", [0, 1])
 @pytest.mark.parametrize("token", [0, 15, 16, 31, 32, 47])
-def test_microbench_load(cuda_api, paged_cache, layer, session, token):
+def test_microbench_hot_load(cuda_api, request, cache_fixture, benchmark_results, layer, session, token):
+    paged_cache = request.getfixturevalue(cache_fixture)
     cache = paged_cache.caches[layer]
     launcher = cuda_api.Launcher(1, "cuda")
     
@@ -114,7 +171,7 @@ def test_microbench_load(cuda_api, paged_cache, layer, session, token):
         all_samples.append(samples)
     
     all_samples = np.concatenate(all_samples)
-    
+    benchmark_results[cache_fixture].extend(all_samples.tolist())
     print(
         f"layer={layer}, session={session}, token={token}: "
         f"n={all_samples.size}, "
@@ -122,5 +179,4 @@ def test_microbench_load(cuda_api, paged_cache, layer, session, token):
         f"p95={np.percentile(all_samples, 95):.1f} ns, "
         f"min={all_samples.min():.1f} ns"
     )
-    
     

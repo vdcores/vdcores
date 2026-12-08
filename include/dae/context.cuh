@@ -59,6 +59,18 @@ struct PagedLoadConfig {
   uint32_t token_bytes = 0;  // Packed [K: head, dim][V: head, dim]
 };
 
+// Mutable descriptor storage is private to each CTA/load port, not each page.
+struct PagedRetargetConfig {
+  CUtensorMap* port_maps = nullptr;  // [CTA, port (2), K/V (2)]
+  const int64_t* page_addresses = nullptr;  // [physical page, K/V]
+  const int64_t* context_table = nullptr;
+  uint32_t tokens_per_page = 0;
+  uint32_t kv_seq_len = 0;
+  uint32_t num_req = 0;
+  uint32_t token_bytes = 0;
+  uint32_t num_sms = 0;  // Descriptor capacity indexed by blockIdx.x.
+};
+
 // definition of instruction formats
 struct alignas(8) CInst {
   uint16_t opcode;

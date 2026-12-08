@@ -5,12 +5,12 @@ import torch
 from . import runtime
 from .tma_utils import build_tma_paged_kv, bytes2slots
 
-class PagedCacheConfig:
-    """One layer's fixed mappings and descriptor-backed KV pages.
+class _PagedCacheGeometry:
+    """One layer's fixed mappings and uniformly shaped KV pages.
 
     Each page is contiguous CUDA BF16 [2, request, token, head, dim],
     with separate K and V regions. Page IDs index the supplied page sequence.
-    Keep mappings, allocations, and descriptors stable while a schedule executes.
+    Keep mappings and allocations stable while a schedule executes.
     Payload contents may change through ordered paged stores.
     """
 
@@ -50,12 +50,6 @@ class PagedCacheConfig:
         if context_table.min().item() < 0 or context_table.max().item() >= len(self.pages):
             raise ValueError("context_table entries must name valid mapped physical pages")
         self.context_table = context_table
-        descriptors = [build_tma_paged_kv(page[kv]) for page in self.pages for kv in range(2)]
-        self.page_maps = torch.stack(descriptors).reshape(len(self.pages), 2, -1).to(first.device)
-        self.descriptor = runtime.build_paged_config(
-            self.page_maps, context_table, self.tokens_per_page, self.kv_seq_len,
-            self.num_req, self.bytes_per_token(),
-        )
 
     def bytes_per_token(self):
         return 2 * self.num_kv_heads * self.head_dim * 2
@@ -69,4 +63,43 @@ class PagedCacheConfig:
         return token_id, session_id
 
 
-__all__ = ["PagedCacheConfig"]
+class PagedCacheConfig(_PagedCacheGeometry):
+    """Fixed per-page K/V tensor maps for one layer; supports loads and stores."""
+
+    def __init__(self, *, pages, context_table, kv_seq_len):
+        super().__init__(pages=pages, context_table=context_table, kv_seq_len=kv_seq_len)
+        descriptors = [build_tma_paged_kv(page[kv]) for page in self.pages for kv in range(2)]
+        self.page_maps = torch.stack(descriptors).reshape(len(self.pages), 2, -1).to(self.pages[0].device)
+        self.descriptor = runtime.build_paged_config(
+            self.page_maps, context_table, self.tokens_per_page, self.kv_seq_len,
+            self.num_req, self.bytes_per_token(),
+        )
+
+
+class PagedRetargetCacheConfig(_PagedCacheGeometry):
+    """Load-only cache with a mutable K/V descriptor pair per CTA/load port.
+
+    num_sms is the CTA capacity, indexed by blockIdx.x. Use separate configs
+    for overlapping launches; sequential launches can reuse this storage.
+    Pages and mappings must stay fixed while a schedule executes.
+    """
+
+    def __init__(self, *, pages, context_table, kv_seq_len, num_sms):
+        self.num_sms = operator.index(num_sms)
+        if not 0 < self.num_sms <= 0xFFFFFFFF:
+            raise ValueError("num_sms must be positive and fit uint32")
+        super().__init__(pages=pages, context_table=context_table, kv_seq_len=kv_seq_len)
+        self.device = self.pages[0].device
+        templates = torch.stack([build_tma_paged_kv(self.pages[0][kv]) for kv in range(2)])
+        self.port_maps = templates.reshape(1, 1, 2, -1).repeat(self.num_sms, 2, 1, 1).to(self.device)
+        self.page_addresses = torch.tensor(
+            [[page[kv].data_ptr() for kv in range(2)] for page in self.pages],
+            dtype=torch.int64, device=self.device,
+        )
+        self.descriptor = runtime.build_paged_retarget_config(
+            self.port_maps, self.page_addresses, context_table,
+            self.tokens_per_page, self.kv_seq_len, self.num_req, self.bytes_per_token(),
+        )
+
+
+__all__ = ["PagedCacheConfig", "PagedRetargetCacheConfig"]
