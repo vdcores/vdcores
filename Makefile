@@ -26,6 +26,9 @@ LDFLAGS = -lcuda -lcublas
 NVCC_FLAGS = -O3 -Iinclude/dae -Iinclude -I$(GENERATED_INCLUDE_DIR) -std=c++20 -Xptxas=-v -use_fast_math
 NVCC_FLAGS += -lineinfo
 
+paged_load_bench ?= 0
+NVCC_FLAGS += -DDAE_PAGED_LOAD_BENCH=$(paged_load_bench)
+
 # Directories
 ifeq ($(debug),)
 	NVCC_FLAGS += -DNDEBUG

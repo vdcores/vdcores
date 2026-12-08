@@ -23,6 +23,33 @@ __device__ __forceinline__ void stwarp_execute_singlethread(
     // all ops are writeback ops
 
     switch(op(opcode)) {
+      case op(OP_PAGED_STORE_1D):
+      {
+        const auto& config = *reinterpret_cast<const PagedLoadConfig*>(inst.address); 
+        const auto token_id = (uint32_t) inst.size; const auto session_id = (uint32_t) inst.arg; 
+        const auto pages_per_session = config.kv_seq_len / config.tokens_per_page; 
+
+        // Compute address in global memory
+        const auto page_index = token_id / config.tokens_per_page; 
+        const auto page_offset = token_id % config.tokens_per_page;
+        const auto page_id = config.context_table[uint64_t(session_id) * pages_per_session + page_index];
+        const auto* maps = config.page_maps + page_id * 2;
+        const auto tile_bytes = config.token_bytes / 2;
+        const auto* source = static_cast<const char*>(get_slot_address(smem_base, slot));
+        for (int kv = 0; kv < 2; ++kv) {
+          asm volatile(
+            "cp.async.bulk.tensor.4d.global.shared::cta.bulk_group "
+            "[%0, {0, 0, %1, %2}], [%3];\n"
+            :
+            : "l"((const void*)(maps + kv)),
+              "r"(page_offset), "r"(session_id),
+              "r"((uint32_t)__cvta_generic_to_shared(source + kv * tile_bytes))
+            : "memory");
+        }
+        cuda::ptx::cp_async_bulk_commit_group();
+
+        break;
+      }
       case op(OP_ALLOC_WB_TMA_STORE_1D):
       {
         cuda::ptx::cp_async_bulk(

@@ -75,6 +75,8 @@ void dae2(
   // Init the queues
   #pragma nv_diag_suppress static_var_with_dynamic_init
   __shared__ cuda::barrier<cuda::thread_scope_block> barriers[4][numQueueElements];
+  __shared__ cuda::barrier<cuda::thread_scope_block> paged_bench_barriers[2]; 
+
   assert(numQueueElements <= blockDim.x && "Too many slots for barriers");
   if (threadIdx.x < numQueueElements) {
     init(&barriers[0][threadIdx.x], numThreadsM2CBarrier);
@@ -82,6 +84,13 @@ void dae2(
     init(&barriers[2][threadIdx.x], numThreadsLDBarrier);
     init(&barriers[3][threadIdx.x], numThreadsLDBarrier);
   }
+
+  #if DAE_PAGED_LOAD_BENCH
+    // initializes paged load barriers
+    if (threadIdx.x < 2){
+      init(&paged_bench_barriers[threadIdx.x], 1); 
+    }
+  #endif
 
   __shared__ int m2c_data[numQueueElements];
   __shared__ int c2m_data[numQueueElements];
@@ -166,6 +175,10 @@ void dae2(
         int port_id = warp_id - 2;
         ldwarp_execute_singlethread(
           m2ld[port_id], m2c,
+          port_id,
+          paged_bench_barriers[port_id],
+          g_events + blockIdx.x * numProfileEvents + 2 + 63 * port_id, 
+          63,
           st_insts,
           smem_base, tma_descs, bars
         );

@@ -13,6 +13,7 @@ from .instruction_utils import (
 )
 from .op_families import ComputeOpFamilyRef, family_ref
 from .runtime import config, opcode
+from .paged import PagedCacheConfig, PagedRetargetCacheConfig
 from .tma_utils import (
     Major,
     addr2cords,
@@ -881,7 +882,7 @@ class TmaLoad1D(MemoryInstruction):
     def cord(self, addr):
         new_inst = copy.copy(self)
         new_inst.delta(addr)
-        return new_inst
+        return new_inst 
 
 
 class TmaStore1D(MemoryInstruction):
@@ -903,7 +904,57 @@ class TmaStore1D(MemoryInstruction):
         new_inst = copy.copy(self)
         new_inst.delta(addr)
         return new_inst
+    
+# Loads one token from global memory into shared memory
+class PagedLoad1D(MemoryInstruction):
+    def __init__(self, token_id: int, session_id: int, cache: PagedCacheConfig):
+        if isinstance(cache, PagedRetargetCacheConfig):
+            raise TypeError("Use PagedLoadRetarget1D with PagedRetargetCacheConfig")
+        token_id, session_id = cache.validate_ids(token_id, session_id)
+        slots = bytes2slots(cache.bytes_per_token())
+        super().__init__(
+            opcode=opcode.OP_PAGED_LOAD_1D,
+            num_slots=slots,
+            arg=session_id,
+            size=token_id,
+            address=cache.descriptor.data_ptr(),
+        )
+        self.annotation["paged_cache"] = cache
 
+class PagedLoadRetarget1D(MemoryInstruction):
+    """Load packed K/V using private, retargeted descriptors for this CTA/port."""
+
+    def __init__(self, token_id: int, session_id: int, cache: PagedRetargetCacheConfig):
+        if not isinstance(cache, PagedRetargetCacheConfig):
+            raise TypeError("PagedLoadRetarget1D requires PagedRetargetCacheConfig")
+        token_id, session_id = cache.validate_ids(token_id, session_id)
+        super().__init__(
+            opcode=opcode.OP_PAGED_LOAD_RETARGET_1D,
+            num_slots=bytes2slots(cache.bytes_per_token()),
+            arg=session_id,
+            size=token_id,
+            address=cache.descriptor.data_ptr(),
+        )
+        self.annotation["paged_retarget_cache"] = cache
+
+
+class PagedStore1D(MemoryInstruction):
+    def __init__(self, token_id: int, session_id: int, cache: PagedCacheConfig):        
+        if isinstance(cache, PagedRetargetCacheConfig):
+            raise TypeError("PagedRetargetCacheConfig supports retargeted loads only")
+        token_id, session_id = cache.validate_ids(token_id, session_id)
+        # allocwarp.cuh refers to this to reserve slots
+        slots = bytes2slots(cache.bytes_per_token())
+        
+        # We will read from slots, copy to GMEM
+        super().__init__(
+            opcode=opcode.OP_PAGED_STORE_1D,
+            num_slots=slots,
+            arg=session_id,
+            size=token_id,
+            address=cache.descriptor.data_ptr()
+        )
+        self.annotation["paged_cache"] = cache
 
 class TmaTensor(MemoryInstruction):
     def __init__(self, launcher, mat: torch.Tensor):
@@ -1028,6 +1079,9 @@ __all__ = [
     "Copy",
     "LoopC",
     "MemoryInstruction",
+    "PagedLoad1D",
+    "PagedLoadRetarget1D",
+    "PagedStore1D",
     "TerminateM",
     "LoopM",
     "CounterOffsetMemoryInstruction",

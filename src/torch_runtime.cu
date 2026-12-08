@@ -9,7 +9,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <limits>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include <string>
 #include <vector>
 
@@ -130,6 +133,109 @@ static void set_persistent_cache() {
   // printf("persistentCacheSize: %zu bytes\n", set_aside);
 }
 
+torch::Tensor py_build_paged_config(
+    const torch::Tensor& page_maps, const torch::Tensor& context_table,
+    int64_t tokens_per_page, int64_t kv_seq_len, int64_t num_req,
+    int64_t token_bytes) {
+  TORCH_CHECK(page_maps.defined() && page_maps.is_cuda()
+                && page_maps.scalar_type() == torch::kUInt8 && page_maps.is_contiguous()
+                && page_maps.dim() == 3 && page_maps.size(0) > 0
+                && page_maps.size(1) == 2 && page_maps.size(2) == sizeof(CUtensorMap),
+              "page_maps must be contiguous CUDA uint8 [pages, 2, sizeof(CUtensorMap)]");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(page_maps.data_ptr()) % alignof(CUtensorMap) == 0,
+              "page_maps must be aligned for CUtensorMap");
+  TORCH_CHECK(context_table.defined() && context_table.is_cuda()
+                && context_table.scalar_type() == torch::kInt64 && context_table.dim() == 2
+                && context_table.is_contiguous() && context_table.numel() > 0
+                && context_table.device() == page_maps.device(),
+              "context_table must be contiguous CUDA int64 on the descriptor device");
+  for (int64_t value : {tokens_per_page, kv_seq_len, num_req, token_bytes}) {
+    TORCH_CHECK(value > 0 && uint64_t(value) <= std::numeric_limits<uint32_t>::max(),
+                "Paged dimensions must be positive and fit uint32");
+  }
+
+  TORCH_CHECK(kv_seq_len % tokens_per_page == 0,
+              "kv_seq_len must be divisible by tokens_per_page");
+  TORCH_CHECK(context_table.size(0) == num_req && context_table.size(1) == kv_seq_len / tokens_per_page,
+              "context_table shape must match num_req and maximum number of pages (kv_seq_len / tokens_per_page)");
+  TORCH_CHECK(token_bytes % 256 == 0,
+              "Each packed K/V tile must be 128-byte aligned");
+  TORCH_CHECK((token_bytes + slotSizeKb * 1024 - 1) / (slotSizeKb * 1024) < numSlots,
+              "Paged payload exceeds normal shared-memory slots");
+  PagedLoadConfig config{};
+
+  config.page_maps = reinterpret_cast<const CUtensorMap*>(page_maps.data_ptr<uint8_t>());
+  config.context_table = context_table.data_ptr<int64_t>();
+  config.tokens_per_page = tokens_per_page;
+  config.kv_seq_len = kv_seq_len;
+  config.num_req = num_req;
+  config.token_bytes = token_bytes;
+
+  static_assert(std::is_trivially_copyable_v<PagedLoadConfig>);
+  auto bytes = torch::empty({static_cast<int64_t>(sizeof(config))},
+                           torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+  
+  std::memcpy(bytes.data_ptr<uint8_t>(), &config, sizeof(config));
+  
+  return bytes.to(page_maps.device());
+}
+
+torch::Tensor py_build_paged_retarget_config(
+    const torch::Tensor& port_maps, const torch::Tensor& page_addresses,
+    const torch::Tensor& context_table, int64_t tokens_per_page,
+    int64_t kv_seq_len, int64_t num_req, int64_t token_bytes) {
+  TORCH_CHECK(port_maps.defined() && port_maps.is_cuda()
+                && port_maps.scalar_type() == torch::kUInt8 && port_maps.is_contiguous()
+                && port_maps.dim() == 4 && port_maps.size(0) > 0
+                && uint64_t(port_maps.size(0)) <= std::numeric_limits<uint32_t>::max()
+                && port_maps.size(1) == 2 && port_maps.size(2) == 2
+                && port_maps.size(3) == sizeof(CUtensorMap),
+              "port_maps must be contiguous CUDA uint8 [num_sms, 2, 2, sizeof(CUtensorMap)]");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(port_maps.data_ptr()) % 128 == 0,
+              "port_maps must be 128-byte aligned for tensor-map proxy fences");
+  TORCH_CHECK(page_addresses.defined() && page_addresses.is_cuda()
+                && page_addresses.scalar_type() == torch::kInt64
+                && page_addresses.is_contiguous() && page_addresses.dim() == 2
+                && page_addresses.size(0) > 0 && page_addresses.size(1) == 2
+                && page_addresses.device() == port_maps.device()
+                && reinterpret_cast<uintptr_t>(page_addresses.data_ptr()) % alignof(int64_t) == 0,
+              "page_addresses must be contiguous aligned CUDA int64 [pages, 2] on the descriptor device");
+  TORCH_CHECK(context_table.defined() && context_table.is_cuda()
+                && context_table.scalar_type() == torch::kInt64 && context_table.dim() == 2
+                && context_table.is_contiguous() && context_table.numel() > 0
+                && context_table.device() == port_maps.device()
+                && reinterpret_cast<uintptr_t>(context_table.data_ptr()) % alignof(int64_t) == 0,
+              "context_table must be contiguous aligned CUDA int64 on the descriptor device");
+  for (int64_t value : {tokens_per_page, kv_seq_len, num_req, token_bytes}) {
+    TORCH_CHECK(value > 0 && uint64_t(value) <= std::numeric_limits<uint32_t>::max(),
+                "Paged dimensions must be positive and fit uint32");
+  }
+  TORCH_CHECK(kv_seq_len % tokens_per_page == 0,
+              "kv_seq_len must be divisible by tokens_per_page");
+  TORCH_CHECK(context_table.size(0) == num_req
+                && context_table.size(1) == kv_seq_len / tokens_per_page,
+              "context_table shape must match num_req and kv_seq_len / tokens_per_page");
+  TORCH_CHECK(token_bytes % 256 == 0,
+              "Each packed K/V tile must be 128-byte aligned");
+  TORCH_CHECK((token_bytes + slotSizeKb * 1024 - 1) / (slotSizeKb * 1024) < numSlots,
+              "Paged payload exceeds normal shared-memory slots");
+
+  PagedRetargetConfig config{};
+  config.port_maps = reinterpret_cast<CUtensorMap*>(port_maps.data_ptr<uint8_t>());
+  config.page_addresses = page_addresses.data_ptr<int64_t>();
+  config.context_table = context_table.data_ptr<int64_t>();
+  config.tokens_per_page = tokens_per_page;
+  config.kv_seq_len = kv_seq_len;
+  config.num_req = num_req;
+  config.token_bytes = token_bytes;
+  config.num_sms = port_maps.size(0);
+  static_assert(std::is_trivially_copyable_v<PagedRetargetConfig>);
+  auto bytes = torch::empty({static_cast<int64_t>(sizeof(config))},
+                           torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+  std::memcpy(bytes.data_ptr<uint8_t>(), &config, sizeof(config));
+  return bytes.to(port_maps.device());
+}
+
 // function 2: launch_dae
 int py_launch_dae(
     int64_t num_sms,
@@ -141,8 +247,6 @@ int py_launch_dae(
     torch::Tensor profile_u64,           // uint64
     int64_t stream
 ) {
-  set_persistent_cache();
-
   // fixed for H100 for now
   TORCH_CHECK(num_sms >= 0 && num_sms <= 132, "num_sms out of range");
 
@@ -203,7 +307,7 @@ static inline CUtensorMapDataType to_dtype(torch::ScalarType st) {
 // Arguments that must be consistent with your kernel's expected layout.
 //
 // shape:          sizes in elements, rank R
-// strides_bytes:  strides in BYTES, rank R  (yes, bytes; not elements)
+// strides_bytes:  strides in BYTES for dimensions 1..R-1 (dim 0 is contiguous)
 // box_dim:        tile dimensions in elements, rank R
 // elem_strides:   element strides inside the tile, rank R (often all-ones)
 // swizzle_bytes:  0/32/64/128
@@ -222,14 +326,14 @@ torch::Tensor py_build_tma_desc(
   TORCH_CHECK(base.defined(), "base must be defined");
   TORCH_CHECK(base.is_cuda(), "base must be a CUDA tensor");
   TORCH_CHECK(base.numel() > 0, "base must have storage");
-  TORCH_CHECK(shape.size() == strides_bytes.size() + 1, "shape and strides_bytes must have same length");
+  TORCH_CHECK(shape.size() == strides_bytes.size() + 1, "strides_bytes must have tensorRank - 1 entries");
   TORCH_CHECK(shape.size() == box_dim.size(), "shape and box_dim must have same length");
   TORCH_CHECK(shape.size() == elem_strides.size(), "shape and elem_strides must have same length");
 
   const int R = (int)shape.size();
   TORCH_CHECK(R >= 1 && R <= 5, "tensorRank=", R, " not supported here (adjust if needed)");
 
-  // Allocate descriptor storage on device as opaque bytes
+  // Encode into host bytes; callers pack and upload these descriptors.
   auto desc = torch::empty({(int64_t)sizeof(CUtensorMap)},
                            torch::TensorOptions().dtype(torch::kUInt8));
 
@@ -261,7 +365,7 @@ torch::Tensor py_build_tma_desc(
   CUtensorMapL2promotion l2p = select_tma_l2_promotion();
   CUtensorMapFloatOOBfill oob = CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE;
 
-  // Fill descriptor in device memory
+  // Fill the host descriptor using the CUDA driver API.
   CUtensorMap* tma = reinterpret_cast<CUtensorMap*>(desc.data_ptr<uint8_t>());
 
   CUresult r = cuTensorMapEncodeTiled(
@@ -392,6 +496,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             "Set dynamic shared memory size for DAE2 kernel");
   m.def("launch_dae", &py_launch_dae,
             "Launch DAE2 kernel with given parameters");
+  m.def("build_paged_config", &py_build_paged_config,
+            py::arg("page_maps"), py::arg("context_table"),
+            py::arg("tokens_per_page"), py::arg("kv_seq_len"), py::arg("num_req"),
+            py::arg("token_bytes"),
+            "Build a shared GMEM paged-cache descriptor in the native layout");
+  m.def("build_paged_retarget_config", &py_build_paged_retarget_config,
+            py::arg("port_maps"), py::arg("page_addresses"), py::arg("context_table"),
+            py::arg("tokens_per_page"), py::arg("kv_seq_len"), py::arg("num_req"),
+            py::arg("token_bytes"),
+            "Build a GMEM paged-retarget config with private per-CTA/load-port tensor maps");
   m.def("build_tma_desc", &py_build_tma_desc,
             "Build CUtensorMap descriptor for given tensor and layout");
   m.def("reset_cache_policy", &py_reset_cache_policy,

@@ -468,6 +468,18 @@ class Launcher:
     def launch(self):
         self.build_instructions()
 
+        # Retarget descriptors are indexed by CTA ID and mutated by each port.
+        for builder in self.builder:
+            for inst in [*builder.built_minsts, *builder.minsts]:
+                cache = inst.annotation.get("paged_retarget_cache")
+                if cache is not None:
+                    if cache.device != self.profile.device:
+                        raise ValueError("Retarget cache and launcher must use the same device")
+                    if builder.sm_id >= cache.num_sms:
+                        raise ValueError(
+                            f"Retarget cache capacity {cache.num_sms} does not cover CTA {builder.sm_id}"
+                        )
+
         supported_compute_ops = getattr(runtime, "supported_compute_ops", None)
         if supported_compute_ops is not None:
             required_compute_ops = self.compute_operator_names()

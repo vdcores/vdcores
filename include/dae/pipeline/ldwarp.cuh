@@ -1,10 +1,18 @@
 #pragma once
 
 #include "virtualcore.cuh"
+#include <cuda/barrier>
+#include <chrono>
+#include <cute/arch/copy_sm90_desc.hpp>
+#include <cute/arch/copy_sm90_tma.hpp>
 
 template<typename M2LD_Type, typename M2C_Type>
 __device__ __forceinline__ void ldwarp_execute_singlethread(
     M2LD_Type &m2ld, M2C_Type &m2c,
+    unsigned port_id,
+    cuda::barrier<cuda::thread_scope_block>& bench_bar,
+    uint64_t* bench_samples, 
+    unsigned bench_capacity,
     const MInst *st_insts,
     const void *smem_base, const CUtensorMap *tma_descs, int *bars) {
 
@@ -13,6 +21,8 @@ __device__ __forceinline__ void ldwarp_execute_singlethread(
   int regFile[4];
   m2ld.wait();
   LdCmd cmd { .raw = m2ld.data[m2ld.ptr] };
+
+  unsigned sample_index = 0; 
 
   while (cmd.slot != SLOT_END) {
     auto &slot = cmd.slot;
@@ -46,6 +56,125 @@ __device__ __forceinline__ void ldwarp_execute_singlethread(
 
     // TODO(zhiyuang): change location?
     switch(op(opcode)) {
+      case op(OP_PAGED_LOAD_1D): {
+        #if DAE_PAGED_LOAD_BENCH
+            const uint64_t start = cuda::ptx::get_sreg_globaltimer();
+            auto& completion_bar = bench_bar;
+        #else
+            auto& completion_bar = m2c.barriers[bar];
+        #endif
+
+        // Inst.size = token_id, Inst.arg = session_id
+        const auto& config = *reinterpret_cast<const PagedLoadConfig*>(inst.address); 
+        const auto token_id = (uint32_t) inst.size; const auto session_id = (uint32_t) inst.arg; 
+        const auto pages_per_session = config.kv_seq_len / config.tokens_per_page; 
+
+        // Compute address in global memory
+        const auto page_index = token_id / config.tokens_per_page; 
+        const auto page_offset = token_id % config.tokens_per_page;
+        const auto page_id = config.context_table[uint64_t(session_id) * pages_per_session + page_index];
+        const auto* maps = config.page_maps + page_id * 2;
+        const auto tile_bytes = config.token_bytes / 2;
+        auto* destination = static_cast<char*>(get_slot_address(smem_base, slot));
+
+        cuda::device::barrier_expect_tx(
+          completion_bar,
+          config.token_bytes
+        );
+        
+        for (int kv = 0; kv < 2; ++kv) {
+          asm volatile(
+            "cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+            "[%0], [%1, {0, 0, %2, %3}], [%4];\n"
+            :
+            : "r"((uint32_t)__cvta_generic_to_shared(destination + kv * tile_bytes)),
+              "l"((const void*)(maps + kv)),
+              "r"(page_offset), "r"(session_id),
+              "r"((uint32_t)__cvta_generic_to_shared(cuda::device::barrier_native_handle(completion_bar)))
+            : "memory");
+        }
+
+        #if DAE_PAGED_LOAD_BENCH
+            completion_bar.arrive_and_wait();
+            const uint64_t end = cuda::ptx::get_sreg_globaltimer();
+
+            if (sample_index < bench_capacity) {
+                bench_samples[sample_index++] = end - start;
+            }
+        #endif
+
+        break;
+      }
+      case op(OP_PAGED_LOAD_RETARGET_1D): {
+        #if DAE_PAGED_LOAD_BENCH
+            const uint64_t start = cuda::ptx::get_sreg_globaltimer();
+            auto& completion_bar = bench_bar;
+        #else
+            auto& completion_bar = m2c.barriers[bar];
+        #endif
+
+        // Inst.size = token_id, Inst.arg = session_id
+        const auto& config = *reinterpret_cast<const PagedRetargetConfig*>(inst.address);
+        const auto token_id = (uint32_t) inst.size; const auto session_id = (uint32_t) inst.arg;
+        const auto pages_per_session = config.kv_seq_len / config.tokens_per_page;
+
+        // Compute address in global memory
+        const auto page_index = token_id / config.tokens_per_page;
+        const auto page_offset = token_id % config.tokens_per_page;
+        const auto page_id = config.context_table[uint64_t(session_id) * pages_per_session + page_index];
+
+        assert(blockIdx.x < config.num_sms && port_id < 2);
+        auto* maps = config.port_maps + (uint64_t(blockIdx.x) * 2 + port_id) * 2;
+
+        // The prior command waited for descriptor consumption before reuse.
+        // Geometry is fixed; only the physical K/V base addresses change.
+        for (int kv = 0; kv < 2; ++kv) {
+          cute::tma_descriptor_replace_addr_in_global_mem(
+            reinterpret_cast<const cute::TmaDescriptor*>(maps + kv),
+            reinterpret_cast<const void*>(config.page_addresses[uint64_t(page_id) * 2 + kv]));
+        }
+        cute::tma_descriptor_fence_release();
+        for (int kv = 0; kv < 2; ++kv) {
+          cute::tma_descriptor_fence_acquire(
+            reinterpret_cast<const cute::TmaDescriptor*>(maps + kv));
+        }
+
+        const auto tile_bytes = config.token_bytes / 2;
+        auto* destination = static_cast<char*>(get_slot_address(smem_base, slot));
+
+        cuda::device::barrier_expect_tx(
+          completion_bar,
+          config.token_bytes
+        );
+
+        for (int kv = 0; kv < 2; ++kv) {
+          asm volatile(
+            "cp.async.bulk.tensor.4d.shared::cluster.global.mbarrier::complete_tx::bytes "
+            "[%0], [%1, {0, 0, %2, %3}], [%4];\n"
+            :
+            : "r"((uint32_t)__cvta_generic_to_shared(destination + kv * tile_bytes)),
+              "l"((const void*)(maps + kv)),
+              "r"(page_offset), "r"(session_id),
+              "r"((uint32_t)__cvta_generic_to_shared(cuda::device::barrier_native_handle(completion_bar)))
+            : "memory");
+        }
+
+        // Wait only for descriptor reads. Payload completion remains on the
+        // transaction barrier, allowing it to overlap subsequent commands.
+        cute::tma_desc_commit_group();
+        cute::tma_desc_wait_group();
+
+        #if DAE_PAGED_LOAD_BENCH
+            completion_bar.arrive_and_wait();
+            const uint64_t end = cuda::ptx::get_sreg_globaltimer();
+
+            if (sample_index < bench_capacity) {
+                bench_samples[sample_index++] = end - start;
+            }
+        #endif
+
+        break;
+      }
       case op(OP_ALLOC_TMA_LOAD_1D): {
         __ldprint("TMA 1D Load: size=%d", inst.size);
         // We need to get a slot ID first, as we will use its barrier
