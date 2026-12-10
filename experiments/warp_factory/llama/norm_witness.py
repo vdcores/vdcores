@@ -59,6 +59,28 @@ def run(path):
                     batch=batch, kind=name, median_us=statistics.median(samples), samples_us=samples
                 )
             )
+        # Reuse the verified B fragment permutation as an independent layout oracle.
+        import packed_multi
+
+        expected_b = packed_multi.pack_activation(packed_multi.build_library(), reference)
+        actual_b = torch.empty_like(expected_b)
+
+        def write_b():
+            probe.call("fixed_norm", x, w, actual_b, batch, eps, 0, 2)
+
+        write_b()
+        if not torch.equal(expected_b, actual_b):
+            raise RuntimeError(f"Changed normalized MMA B fragment in batch {batch}")
+        samples = time_graph(write_b)
+        results.append(
+            dict(
+                batch=batch,
+                kind="staged_mma_b",
+                median_us=statistics.median(samples),
+                samples_us=samples,
+            )
+        )
+
         for splits in (2, 4, 8):
             parts = torch.randn(splits, batch, 4096, device=dev)
             ordered = parts[0].clone()

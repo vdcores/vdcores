@@ -1,0 +1,334 @@
+{
+  "1": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "2": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "3": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "4": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "5": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "6": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "7": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "8": {
+    "6144x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "partitioned",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    }
+  },
+  "_recipe": {
+    "model": "unsloth/Meta-Llama-3.1-8B-Instruct@a2856192dd7c25b842431f39c179a6c2c2f627d1",
+    "context": 256,
+    "common_args": [
+      "--backend",
+      "packed",
+      "--fuse-gate",
+      "--pdl",
+      "--norm-threads",
+      "128",
+      "--stage-norm"
+    ],
+    "per_batch_args": {
+      "1": [
+        "--gate-stages",
+        "8",
+        "--attention",
+        "fused-rope",
+        "--attention-shape",
+        "x16y4z4t8-split"
+      ],
+      "2": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn"
+      ],
+      "3": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn"
+      ],
+      "4": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn"
+      ],
+      "5": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn"
+      ],
+      "6": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn"
+      ],
+      "7": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn"
+      ],
+      "8": [
+        "--gate-stages",
+        "4",
+        "--attention",
+        "torch-cudnn",
+        "--gate-b-fragments"
+      ]
+    },
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "tuning_evidence": [
+      "fixed-gate-h100.json",
+      "packed-packet-h100.json",
+      "partition-h100.json.gz"
+    ],
+    "qualification": "Replay embedding-to-greedy per batch using --prefix-cache-dir with the same HF prefix files as VDCores",
+    "measurements": "../llama/measurements.json#cases.packet-*"
+  }
+}

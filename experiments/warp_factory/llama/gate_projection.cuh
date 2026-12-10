@@ -1,5 +1,4 @@
-// Physical BF16 word owned by the Down warp's MMA B fragment. Inactive
-// N rows can stay undefined because their outputs retire only to inactive rows.
+// Physical BF16 word owned by the Down warp's MMA B fragment.
 __device__ __forceinline__ int gate_result_offset(int row, int b, int batch, bool b_layout) {
     constexpr int W = 14336;
     if (!b_layout)
@@ -36,8 +35,11 @@ __global__ void gate_project_kernel(const uint4 *w, packed::View packed_w, const
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         int b = (lane % 4) * 2 + j, row = tile * 8 + lane / 4;
-        if (b >= batch)
+        if (b >= batch) {
+            if (b_layout && batch > 1 && parts == 1)
+                z[gate_result_offset(row, b, batch, true)] = __float2bfloat16_rn(0);
             continue;
+        }
         if (parts == 1) {
             z[gate_result_offset(row, b, batch, b_layout)] =
                 gate_value(__float2bfloat16_rn(c[j]), __float2bfloat16_rn(c[j + 2]));
@@ -52,9 +54,13 @@ __global__ void gate_project_kernel(const uint4 *w, packed::View packed_w, const
 __global__ void gate_collect(const float *partial, BF *z, int batch, int parts, bool b_layout) {
     constexpr int W = 14336;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * W)
-        return;
+    int stored = b_layout && batch > 1 ? 8 : batch;
+    if (i >= stored * W) return;
     int b = i / W, row = i % W;
+    if (b >= batch) {
+        z[gate_result_offset(row,b,batch,true)] = __float2bfloat16_rn(0);
+        return;
+    }
     float gate = 0, up = 0;
     for (int part = 0; part < parts; ++part) {
         const float *p = partial + (part * batch + b) * 2 * W;
@@ -103,6 +109,7 @@ cudaError_t launch_gate(cudaStream_t s, const uint4 *dense, packed::View packed_
     }
     if (e != cudaSuccess || splits == 1)
         return e;
-    gate_collect<<<(batch * W + 255) / 256, 256, 0, s>>>(partial, z, batch, splits, b_layout);
+    int stored = b_layout && batch > 1 ? 8 : batch;
+    gate_collect<<<(stored * W + 255) / 256, 256, 0, s>>>(partial, z, batch, splits, b_layout);
     return cudaGetLastError();
 }
