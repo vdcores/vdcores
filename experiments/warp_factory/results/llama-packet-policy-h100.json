@@ -31,6 +31,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 8,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t8-split",
+      "gate_b_fragments": false
     }
   },
   "2": {
@@ -63,6 +74,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": false
     }
   },
   "3": {
@@ -95,6 +117,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": false
     }
   },
   "4": {
@@ -127,6 +160,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": false
     }
   },
   "5": {
@@ -159,6 +203,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": false
     }
   },
   "6": {
@@ -191,6 +246,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": false
     }
   },
   "7": {
@@ -223,6 +289,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": false
     }
   },
   "8": {
@@ -255,6 +332,17 @@
       "warps": 8,
       "splits": 1,
       "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 128,
+      "stage_norm": true,
+      "gate_stages": 4,
+      "attention": "torch-cudnn",
+      "attention_shape": null,
+      "gate_b_fragments": true
     }
   },
   "_recipe": {
@@ -329,6 +417,7 @@
       "partition-h100.json.gz"
     ],
     "qualification": "Replay embedding-to-greedy per batch using --prefix-cache-dir with the same HF prefix files as VDCores",
-    "measurements": "../llama/measurements.json#cases.packet-*"
+    "measurements": "../llama/measurements.json#cases.packet-*",
+    "command": "na run python experiments/warp_factory/llama/bench.py --model \"$MODEL\" --prefix-cache-dir \"$PREFIX_DIR\" --tuning experiments/warp_factory/results/llama-packet-policy-h100.json --from-plan --output \"$RESULT\""
   }
 }

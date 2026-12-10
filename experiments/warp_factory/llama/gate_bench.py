@@ -39,6 +39,12 @@ def run(args):
         matrices = [w.weight.view(-1, 8, H) for w in (layer.mlp.gate_proj, layer.mlp.up_proj)]
         layers.append(torch.stack(matrices, dim=1).view(2 * FF, H))
     controls = [probe.prepare_weight([w], "packed") for w in layers]
+    probe.planar_lane_repair = args.planar_lane_repair
+    test_planes = (
+        [probe.prepare_weight([w], "packed") for w in layers]
+        if args.planar_lane_repair
+        else controls
+    )
     partial = torch.empty(0, device=probe.device)
     results = []
     for warps in (4, 8):
@@ -75,7 +81,7 @@ def run(args):
                     probe.call(
                         "fixed_gate",
                         packet.packets if packet else None,
-                        (packet or controls[layer]).view(),
+                        (packet or test_planes[layer]).view(),
                         bx,
                         y,
                         batch,
@@ -113,6 +119,13 @@ def run(args):
                     )
         del packets
     for b in args.batches:
+        if args.per_layer:
+            total = sum(r["batch"] == b for r in results)
+            print(
+                f"B={b} completed {total} bitwise-checked placements over {count} layer matrices",
+                flush=True,
+            )
+            continue
         r = min((r for r in results if r["batch"] == b), key=lambda r: r["median_us"])
         print(
             f"B={b} fused Gate/Up {r['backend']}, {r['warps']} warps/{r['depth']} lookahead, {r['median_us']:.3f} us",
@@ -142,7 +155,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Measure the 32 distinct >L2 Gate/Up matrices independently",
     )
-    ap.add_argument("--lane-repair",action="store_true")
+    ap.add_argument("--planar-lane-repair", action="store_true")
+    ap.add_argument("--lane-repair", action="store_true")
     ap.add_argument("--input-fragments", action="store_true")
     ap.add_argument("--output-fragments", action="store_true")
     ap.add_argument("--rounds", type=int, default=7)
