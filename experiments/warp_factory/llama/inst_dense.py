@@ -8,8 +8,14 @@ import os
 import subprocess
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+if __package__:
+    from . import inst_bulk_ring as bulk_ring, inst_warpgroup as warpgroup
+else:
+    import inst_bulk_ring as bulk_ring
+    import inst_warpgroup as warpgroup
 
 HERE = Path(__file__).resolve().parent
 
@@ -34,6 +40,7 @@ class DenseSpec:
     argmax_pairs: bool = False
     argmax_width: int = 0
     trigger: bool = False
+    release_at: str = field(default="entry", kw_only=True)
     reduce_trigger: bool = False
     reduce_acquire: bool = False
     epilogue_trigger: bool = False
@@ -42,6 +49,7 @@ class DenseSpec:
     compact_partials: bool = False
     parallel_columns: bool = False
     norm_ranks: int = 0
+    norm_delivery: str = field(default="shared", kw_only=True)
     norm_eps: float = 1e-5
     norm_round: bool = False
     norm_reduction: str = "leader"
@@ -51,24 +59,151 @@ class DenseSpec:
     worker_ctas: int = 0
     packet_delivery: str = "register"
     tile_stripes: int = 1
+    atom: str = "mma"
+    a_stages: int = 0
+    a_prefill: int = 0
+    preload_warps: int = 0
+    preload_issuer: int = 0
+    b_producer: str = "cooperative"
+    issue_group: int = 4
+    successor_bytes: int = 0
+    successor_chunk: int = 16384
+    successor_workers: int = 0
 
     def __post_init__(self):
+        if (
+            self.successor_bytes < 0
+            or self.successor_bytes % 16
+            or not 0 < self.successor_chunk <= 0x7FFFFFF0
+            or self.successor_chunk % 16
+            or self.successor_workers < 0
+            or self.successor_bytes
+            and self.worker_ctas
+        ):
+            raise ValueError(
+                "Successor packet prefetch needs aligned bytes and a static grid"
+            )
+        if self.warps not in (2, 4, 8, 16, 32) or self.depth not in (4, 8, 12, 16):
+            raise ValueError("Invalid warp count or packet lookahead")
+        if self.splits < 1:
+            raise ValueError("Need at least one K partition")
+        if self.release_at not in (
+            "entry",
+            "input_ready",
+            "first_packet",
+            "before_reduce",
+        ):
+            raise ValueError("Unknown outgoing PDL release point")
+        if self.a_prefill and not 0 < self.a_prefill <= min(
+            self.a_stages, self.packets // self.splits
+        ):
+            raise ValueError(
+                "The TMA prologue must fit available full packets and empty ring slots"
+            )
+        if self.preload_issuer and (
+            not self.preload_warps or not 0 <= self.preload_issuer < self.warps
+        ):
+            raise ValueError("TMA issuer must belong to the compute CTA")
+        if self.preload_warps:
+            used = (
+                self.preload_warps * 1536
+                + self.warps * 512
+                + (self.cols * 2 + 128 if self.norm_ranks else 0)
+                + (512 if self.cluster_reduce else 0)
+            )
+            if (
+                not 0 < self.preload_warps <= self.warps
+                or used + 256 > 49152
+                or self.atom != "mma"
+                or self.a_stages
+                or self.worker_ctas
+                or self.norm_ranks > 1
+                or self.tiles_per_cta != 1
+                or self.packet_delivery != "register"
+                or self.prefetch != "l2"
+            ):
+                raise ValueError(
+                    "Cooperative TMA preload requires a first-packet slice that fits local shared memory"
+                )
+        if self.a_stages:
+            tiles = 4 if self.atom == "wgmma_rs" else 1
+            shared_bytes = (
+                tiles * self.a_stages * (self.warps * 1536 + 16)
+                + tiles * self.warps * 32 * 16
+                + (self.cols * 2 + 128 if self.norm_ranks else 0)
+            )
+            if tiles == 4:
+                shared_bytes += (
+                    self.cols * 2 + 112 if self.batch == 1 else self.cols * 16
+                )
+            if (
+                self.a_stages not in (1, 2)
+                or shared_bytes + 256 > 49152
+                or self.depth != 4
+                or self.warps * tiles >= 32
+                or self.tiles_per_cta != 1
+                or self.worker_ctas
+                or self.norm_ranks > 1
+                or self.cluster_reduce
+                or self.packet_delivery != "register"
+                or self.b_producer != "cooperative"
+                or self.prefetch != "l2"
+            ):
+                raise ValueError(
+                    "Bulk packet ring requires full four-step stages, an independent load warp and sufficient CTA shared memory"
+                )
+        if self.atom not in ("mma", "wgmma_rs"):
+            raise ValueError("Unknown contraction atom")
+        if self.b_producer not in ("cooperative", "loader_warp", "loader_pair"):
+            raise ValueError("Unknown activation producer")
+        if self.atom == "wgmma_rs":
+            if (
+                self.rows % 64
+                or self.warps * 4 + self.loader_warps > 32
+                or self.issue_group not in (1, 2, 4, 8)
+                or self.depth % self.issue_group
+                or self.packets % (self.splits * (self.depth // 4))
+                or (self.cluster_reduce and self.loader_warps)
+                or self.norm_ranks > 1
+                or self.worker_ctas
+                or self.tiles_per_cta != 1
+                or self.packet_delivery != "register"
+                or self.prefetch != "l2"
+                or (self.batch > 1 and self.cols > 2048)
+            ):
+                raise ValueError(
+                    "GMMA needs full 64-row tiles, complete issue groups, and a legal producer/consumer CTA"
+                )
+        elif self.b_producer != "cooperative" or self.issue_group != 4:
+            raise ValueError(
+                "Activation producer placement and GMMA issue grouping require a warpgroup atom"
+            )
+        if self.norm_delivery not in ("shared", "warp_registers"):
+            raise ValueError("Unknown normalized row placement")
+        if self.norm_delivery == "warp_registers" and (
+            self.norm_ranks != 1
+            or self.atom != "mma"
+            or self.norm_reduction != "each_warp"
+            or self.packet_delivery != "register"
+            or self.a_stages
+        ):
+            raise ValueError("Register normalization requires local MMA and a per-warp scale")
         if self.norm_reduction not in ("leader", "each_warp"):
             raise ValueError("Unknown inline normalization reduction")
         if self.norm_ranks and (
             self.norm_ranks not in (1, 2, 4, 8, 16)
             or self.batch != 1
-            or self.splits != 1
+            or (self.splits != 1 and not (self.cluster_reduce and self.norm_ranks == 1))
             or self.input_fragments
             or self.residual
             or self.cols > 8192
             or self.rows // 16 % self.norm_ranks
             or self.worker_ctas
-            or self.tiles_per_cta != 1
+            or (self.tiles_per_cta != 1 and (self.norm_ranks > 1 or self.norm_delivery != "shared"))
             or self.packet_delivery != "register"
         ):
             raise ValueError(
-                "Inline normalization requires one complete unsplit row tile per CTA"
+                "Inline normalization needs complete unsplit row tiles and a private producer"
             )
         if self.packet_delivery not in ("register", "loader_warp"):
             raise ValueError("Unknown weight packet transport")
@@ -108,6 +243,7 @@ class DenseSpec:
             "l2_full",
             "register",
             "register_all",
+            "decoded_all",
             "none",
             "bulk_cta",
             "bulk_warp",
@@ -123,10 +259,6 @@ class DenseSpec:
             "head",
         ):
             raise ValueError(f"Unsupported dense role {self.role}")
-        if self.warps not in (2, 4, 8, 16, 32) or self.depth not in (4, 8, 12, 16):
-            raise ValueError(
-                "Packet instructions require 2/4/8/16/32 warps and a four-step lookahead"
-            )
         if (
             self.rows <= 0
             or self.rows % 16
@@ -142,7 +274,7 @@ class DenseSpec:
             raise ValueError("Invalid active batch or K partition count")
         if self.tile_stripes not in (1, 2, 4, 8, 16, 32):
             raise ValueError("Output tile stripes must be a power of two up to 32")
-        if self.prefetch == "register_all" and (
+        if self.prefetch in ("register_all", "decoded_all") and (
             self.packets % self.splits or self.packets // self.splits > 8
         ):
             raise ValueError("Full register preload requires at most eight equal-sized packets per warp")
@@ -174,6 +306,10 @@ class DenseSpec:
             raise ValueError("Output tile group does not divide the matrix")
         if self.order not in ("preload", "packet_first", "stream"):
             raise ValueError("Unknown instruction order")
+
+    @property
+    def loader_warps(self):
+        return {"cooperative": 0, "loader_warp": 1, "loader_pair": 2}[self.b_producer]
 
     @property
     def global_partials(self):
@@ -220,12 +356,14 @@ class DenseSpec:
             argmax_pairs=a.get("argmax_pairs", False),
             argmax_width=a.get("argmax_width", 0),
             trigger=a.get("trigger", False),
+            release_at=a.get("release_at", "entry"),
             reduce_trigger=a.get("reduce_trigger", False),
             reduce_acquire=a.get("reduce_acquire", False),
             epilogue_trigger=a.get("epilogue_trigger", False),
             epilogue_acquire=a.get("epilogue_acquire", False),
             tiles_per_cta=a.get("tiles_per_cta", 1),
             norm_reduction=a.get("norm_reduction", "leader"),
+            norm_delivery=a.get("norm_delivery", "shared"),
             norm_ranks=a.get("norm_ranks", 0),
             norm_eps=a.get("norm_eps", 1e-5),
             norm_round=a.get("norm_round", False),
@@ -236,6 +374,16 @@ class DenseSpec:
             cluster_reduce=a.get("cluster_reduce", False),
             worker_ctas=a.get("worker_ctas", 0),
             packet_delivery=a.get("packet_delivery", "register"),
+            successor_bytes=a.get("successor_bytes", 0),
+            successor_chunk=a.get("successor_chunk", 16384),
+            successor_workers=a.get("successor_workers", 0),
+            preload_issuer=a.get("preload_issuer", 0),
+            preload_warps=a.get("preload_warps", 0),
+            a_prefill=a.get("a_prefill", 0),
+            a_stages=a.get("a_stages", 0),
+            atom=a.get("atom", "mma"),
+            b_producer=a.get("b_producer", "cooperative"),
+            issue_group=a.get("issue_group", 4),
             tile_stripes=a.get("tile_stripes", 1),
         )
 
@@ -454,18 +602,164 @@ def instruction_lists(spec_or_attrs):
             ops.insert(0, instruction("pdl.acquire", [incoming], ["ready_input"]))
         if early:
             ops.insert(0, instruction("pdl.trigger", outputs=["grid_release"]))
+    if s.norm_delivery == "warp_registers":
+        # The input and affine weight share the MMA-B owner. Gamma may arrive
+        # before the incoming PDL dependency on the activation.
+        start = int(seq[0]["op"] == "pdl.trigger")
+        seq.insert(start, instruction("norm.gamma.register", ["gamma"], ["reg_gamma"]))
+        seq[:] = [i for i in seq if i["op"] != "cta.broadcast"]
+        for op in seq:
+            if op["op"] == "norm_apply":
+                op.update(
+                    op="norm.apply.register",
+                    inputs=["xv", "reg_gamma", "inv"],
+                    outputs=["normalized"],
+                )
+            elif op["op"] == "load.activation.fragment":
+                op["op"] = "activation.shuffle.b"
+    if s.prefetch == "decoded_all":
+        prefix = []
+        for k in range(s.packets // s.splits):
+            packet = f"early_packet{k}"
+            prefix.append(
+                instruction("weight.prime.packet", ["weight"], [packet], packet=k)
+            )
+            for sub in range(4):
+                prefix.append(
+                    instruction(
+                        "weight.prime.fragment",
+                        [packet, "weight"],
+                        [f"reg_a{k * 4 + sub}"],
+                        step=k * 4 + sub,
+                    )
+                )
+        regs = [
+            op["outputs"][0] for op in prefix if op["op"] == "weight.prime.fragment"
+        ]
+        prefix.append(instruction("weight.bank.register", regs, ["resident_a"]))
+        for op in seq:
+            if op["op"] == "load.weight.packet":
+                op.update(op="weight.select.register", inputs=["resident_a", "iter"])
+            elif op["op"] == "decode.weight.fragment":
+                op.update(
+                    op="weight.fragment.register",
+                    inputs=[op["inputs"][0], "resident_a"],
+                )
+            elif op["op"] == "pdl.acquire":
+                op["inputs"] = ["activation", "resident_a"]
+        seq[:] = [op for op in seq if op["op"] != "load.weight.prefetch"]
+        start = int(seq[0]["op"] == "pdl.trigger")
+        seq[start:start] = prefix
+    if s.atom == "wgmma_rs":
+        lists["dense"] = warpgroup.specialize(s, lists["dense"], instruction)
+    if s.preload_warps:
+        lists["dense"] = bulk_ring.preload(s, lists["dense"], instruction)
+    if s.a_stages:
+        lists["dense"] = bulk_ring.specialize(s, lists["dense"], instruction)
+    if s.successor_bytes:
+        seq = lists["dense"]
+        start = int(seq[0]["op"] == "pdl.trigger")
+        seq.insert(
+            start,
+            dict(
+                instruction("successor.prefetch.l2", ["successor_weight"], ["hint"]),
+                execution=dict(first_warp=0, warp_count=1, collective_threads=32),
+            ),
+        )
+    if s.trigger and s.release_at != "entry":
+        seq = lists["dense"]
+        index = next(k for k, i in enumerate(seq) if i["op"] == "pdl.trigger")
+        trigger = seq.pop(index)
+        if s.release_at == "input_ready":
+            index = next(k for k, i in enumerate(seq) if i["op"] == "loop.k.begin")
+            inputs = [seq[index - 1]["outputs"][-1]]
+        else:
+            anchors = (
+                {
+                    "load.weight.packet",
+                    "weight.select.register",
+                    "packet.release",
+                    "preload.select",
+                }
+                if s.release_at == "first_packet"
+                else {"loop.k.end"}
+            )
+            index = 1 + next(k for k, i in enumerate(seq) if i["op"] in anchors)
+            inputs = [seq[index - 1]["outputs"][-1]]
+        if s.release_at == "first_packet":
+            trigger["op"] = "pdl.trigger.first"
+        if s.atom == "wgmma_rs" and s.release_at != "input_ready":
+            trigger["execution"] = dict(
+                first_warp=0, warp_count=4 * s.warps, collective_threads=32
+            )
+        trigger["inputs"] = inputs
+        seq.insert(index, trigger)
+    for name, ops in lists.items():
+        for op in ops:
+            if (
+                name == "dense"
+                and s.norm_ranks
+                and op["op"] in ("norm_load", "norm_sumsq", "norm_apply")
+            ):
+                warps = (
+                    s.warps
+                    if s.norm_delivery == "warp_registers"
+                    else min(s.warps, (s.cols + 255) // 256)
+                )
+                op["execution"] = dict(
+                    first_warp=0, warp_count=warps, collective_threads=32
+                )
+            if (
+                name == "dense"
+                and s.a_stages
+                and op["op"] in ("pdl.acquire", "norm_reduce", "cta.broadcast")
+            ):
+                total = (4 if s.atom == "wgmma_rs" else 1) * s.warps + 1
+                op["execution"] = dict(
+                    first_warp=0, warp_count=total, collective_threads=32
+                )
+            if "execution" in op:
+                continue
+            retired = op["op"] in {
+                "partial.reduce.warps",
+                "partial.store",
+                "bf16.round",
+                "rounded.store",
+                "silu",
+                "gate.multiply",
+                "residual.add",
+                "output.store",
+            } or op["op"].startswith("argmax.")
+            warps = 8 if name != "dense" else s.warps * s.tiles_per_cta
+            if retired and name == "dense":
+                op["execution"] = dict(
+                    first_warp=0,
+                    warp_count=s.tiles_per_cta,
+                    warp_stride=s.warps,
+                    collective_threads=32,
+                )
+            else:
+                op["execution"] = dict(first_warp=0, warp_count=warps, collective_threads=32)
     return lists
 
 
-def _validate(incoming, reference, kind):
+def _validate(incoming, reference, kind, allow_legacy=False):
     # Equivalent legal topological orders may place an independent instruction earlier.
     canon = lambda i: json.dumps(i, sort_keys=True, separators=(",", ":"))
+    # Version-one archived programs predate explicit warp assignments. Only
+    # accept absent placement metadata for matching legacy instructions.
+    if allow_legacy and incoming and all("execution" not in inst for inst in incoming):
+        old = [
+            {k: v for k, v in inst.items() if k != "execution"} for inst in reference
+        ]
+        if Counter(map(canon, incoming)) == Counter(map(canon, old)):
+            reference = old
     if Counter(map(canon, incoming)) != Counter(map(canon, reference)):
         raise ValueError(
             f"{kind} differs from this specialization's typed instructions"
         )
     defined = (
-        {"activation", "weight", "residual", "partials", "gamma"}
+        {"activation", "weight", "residual", "partials", "gamma", "successor_weight"}
         if kind == "dense"
         else {"partials", "residual", "rounded_tiles"}
     )
@@ -482,19 +776,65 @@ def _validate(incoming, reference, kind):
         ops = {
             "load.weight.packet",
             "load.activation.fragment",
+            "activation.shuffle.b",
+            "weight.select.register",
+            "weight.fragment.register",
             "decode.weight.fragment",
             "mma.m16n8k16",
         }
+        if "packet.producer.begin" in names:
+            offset = names.index("packet.producer.begin")
+            if (
+                offset + len(bulk_ring.PRODUCER) > begin
+                or tuple(names[offset : offset + len(bulk_ring.PRODUCER)])
+                != bulk_ring.PRODUCER
+            ):
+                raise ValueError(
+                    "Packet producer instructions crossed their warp loop scope"
+                )
+        ops.update(("preload.select", "pdl.trigger.first"))
+        ops |= warpgroup.LOOP_OPS | set(bulk_ring.CONSUMER)
         if any((i["op"] in ops) != (begin < k < end) for k, i in enumerate(incoming)):
             raise ValueError("K-loop instructions crossed a scope boundary")
 
 
 def _emit_inst(s, i):
     kind = i["op"]
+    if s.preload_warps:
+        emitted = bulk_ring.lower_preload(s, i)
+        if emitted is not None:
+            return emitted
+    if s.a_stages:
+        emitted = bulk_ring.lower(s, i)
+        if emitted is not None:
+            return emitted
+    if s.atom == "wgmma_rs":
+        emitted = warpgroup.lower(s, i)
+        if emitted is not None:
+            return emitted
     a, v, attrs = i["inputs"], i["outputs"], i["attrs"]
     r, b, w, d = s.rows, s.batch, s.warps, s.depth
     layout = str(s.output_fragments).lower()
     guarded = s.packets % s.splits != 0 or s.packets // s.splits % (d // 4) != 0
+    if s.norm_delivery == "warp_registers":
+        if kind == "norm.gamma.register":
+            return "row.load(row.gamma,gamma,warp,lane);"
+        if kind == "norm_load":
+            return "__shared__ float scratch["+str(w)+"]; row.load(row.x,activation,warp,lane);"
+        if kind == "norm_sumsq":
+            return "float ss=row.sumsq();"
+        if kind == "norm_reduce":
+            return (f"if(!lane) scratch[warp]=ss; __syncthreads(); float total=lane<{w}?scratch[lane]:0.f; "
+                    f"for(int k=16;k;k/=2)total+=flashinfer::math::shfl_xor_sync(total,k); "
+                    f"float inv=flashinfer::math::rsqrt(total/{s.cols}.f+{s.norm_eps:.16e}f);")
+        if kind == "norm.apply.register":
+            return f"row.apply<{str(s.norm_round).lower()}>(inv);"
+        if kind == "activation.shuffle.b":
+            j = attrs["step"]
+            # All lanes in a warp share the loop trip count.
+            if guarded and j >= 4:
+                return f"auto {v[0]}=(iter+{j//4}<end)?row.fragment(iter*4+{j},lane):uint2{{}};"
+            return f"auto {v[0]}=row.fragment(iter*4+{j},lane);"
     if s.norm_ranks and kind.startswith("norm_"):
         n = min(s.warps * 32, 32 * ((s.cols + 255) // 256))
         if kind == "norm_load":
@@ -509,7 +849,7 @@ def _emit_inst(s, i):
         if kind == "norm_reduce":
             if s.norm_reduction == "each_warp":
                 return (
-                    f"float inv=0; if(!rank) {{ if(threadIdx.x<{n} && !lane) scratch[warp]=ss; "
+                    f"float inv=0; if(!rank) {{ if(threadIdx.x<{n} && !lane) scratch[threadIdx.x/32]=ss; "
                     f"__syncthreads(); float t=lane<{n // 32}?scratch[lane]:0.f; "
                     f"for(int i=16;i;i/=2)t+=__shfl_xor_sync(0xffffffff,t,i); "
                     f"inv=flashinfer::math::rsqrt(t/{s.cols}.f+{s.norm_eps:.16e}f);}}"
@@ -517,8 +857,8 @@ def _emit_inst(s, i):
             # Every thread in the leader CTA participates in CTA barriers.
             # Extra warps have no row vectors, so use a separate warp/CTA reduction.
             return (
-                f"if(!rank) {{ if(threadIdx.x<{n} && !lane) scratch[warp]=ss; __syncthreads(); "
-                f"if(!warp) {{float t=lane<{n // 32}?scratch[lane]:0.f; "
+                f"if(!rank) {{ if(threadIdx.x<{n} && !lane) scratch[threadIdx.x/32]=ss; __syncthreads(); "
+                f"if(threadIdx.x<32) {{float t=lane<{n // 32}?scratch[lane]:0.f; "
                 f"for(int i=16;i;i/=2)t+=__shfl_xor_sync(0xffffffff,t,i); "
                 f"if(!lane)scratch[0]=flashinfer::math::rsqrt(t/{s.cols}.f+{s.norm_eps:.16e}f);}} __syncthreads();}}"
             )
@@ -557,23 +897,58 @@ def _emit_inst(s, i):
             count = s.packets // s.splits if s.prefetch == "register_all" else 1
             return f"packed_packet::Quartet resident[{count}];\n#pragma unroll\nfor(int k=0;k<{count};++k) resident[k]=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,first+k,warp,lane);"
         return f'asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + (packet_address<{s.tile_group},{s.packets}>(tile,first)*{w}+warp)*96+lane));'
+    if kind == "successor.prefetch.l2":
+        return (
+            f"int hint_rank=blockIdx.y*gridDim.x+blockIdx.x; "
+            f"int hint_workers={s.successor_workers} ? min(int(gridDim.x*gridDim.y),{s.successor_workers}):int(gridDim.x*gridDim.y); "
+            f"if(!threadIdx.x && hint_rank<hint_workers) for(size_t off=size_t(hint_rank)*{s.successor_chunk};"
+            f"off<{s.successor_bytes};off+=size_t(hint_workers)*{s.successor_chunk}) {{"
+            f'int count=int(min(size_t({s.successor_chunk}),size_t({s.successor_bytes})-off)); asm volatile("cp.async.bulk.prefetch.L2.global [%0],%1;"'
+            ' :: "l"(successor_weight+off),"r"(count) : "memory");}'
+        )
+    if kind == "weight.prime.packet":
+        return f"auto {v[0]}=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,first+{attrs['packet']},warp,lane);"
+    if kind == "weight.prime.fragment":
+        return f"auto {v[0]}=packed_packet::fragment({a[0]},fallback,{attrs['step'] % 4},lane);"
+    if kind == "weight.bank.register":
+        return f"uint4 resident_a[]={{ {', '.join(a)} }};"
+    if kind == "weight.select.register":
+        return f"int {v[0]}=4*(iter-first+{attrs['packet']});"
+    if kind == "weight.fragment.register":
+        step = attrs["step"]
+        operand = f"resident_a[{a[0]}+{step%4}]"
+        if guarded and step >= 4:
+            operand = f"iter+{step//4}<end ? {operand} : uint4{{}}"
+        return f"auto {v[0]}={operand};"
+    if kind == "pdl.trigger.first":
+        operand = a[0]
+        args = (
+            [operand]
+            if s.prefetch == "decoded_all"
+            else [f"{operand}.{part}.x" for part in ("low01", "low23", "codes")]
+        )
+        regs = ",".join(f'"r"({arg})' for arg in args)
+        return f'if(iter==first){{asm volatile("" :: {regs} : "memory"); cudaTriggerProgrammaticLaunchCompletion();}}'
     if kind == "pdl.trigger":
+        if a == ["loop_sum"]:
+            return 'asm volatile("" :: "f"(loop_sum.x),"f"(loop_sum.y),"f"(loop_sum.z),"f"(loop_sum.w) : "memory"); cudaTriggerProgrammaticLaunchCompletion();'
         return "cudaTriggerProgrammaticLaunchCompletion();"
     if kind == "pdl.acquire":
         return "cudaGridDependencySynchronize();"
     if kind == "loop.k.begin":
         unroll = (
-            "" if s.unroll_k or s.acquire and s.prefetch == "register_all" else " 1"
+            "" if s.unroll_k or s.prefetch == "decoded_all" or s.acquire and s.prefetch == "register_all" else " 1"
         )
         return f"float4 loop_sum = initial;\n#pragma unroll{unroll}\nfor (int iter=first; iter<end; iter+={d // 4}) {{\nfloat4 acc0=loop_sum;"
     if kind == "loop.k.end":
         return f"loop_sum={a[0]};\n}}"
     if kind == "partial.publish":
+        tiles = 4 if s.atom == "wgmma_rs" else s.tiles_per_cta
         if s.compact_partials or s.parallel_columns:
-            return f"__shared__ float2 shared[{s.tiles_per_cta}][{w}][8]; if(lane%4==0) shared[group][warp][lane/4]=make_float2({a[0]}.x,{a[0]}.z);"
-        return f"__shared__ float4 shared[{s.tiles_per_cta}][{w}][32]; shared[group][warp][lane]={a[0]};"
+            return f"__shared__ float2 shared[{tiles}][{w}][8]; if(lane%4==0) shared[group][warp][lane/4]=make_float2({a[0]}.x,{a[0]}.z);"
+        return f"__shared__ float4 shared[{tiles}][{w}][32]; shared[group][warp][lane]={a[0]};"
     if kind == "cta.sync":
-        if s.packet_delivery == "loader_warp":
+        if s.packet_delivery == "loader_warp" or s.a_stages:
             return (
                 f'asm volatile("bar.sync 1, {w * 32};" ::: "memory"); if(warp) return;'
             )
@@ -588,7 +963,8 @@ def _emit_inst(s, i):
             return f"float4 reduced={guard}reduce_column<{w}>({a[0]},shared[group],lane){otherwise};"
         return f"auto reduced={guard}reduce_warps<{w}>({a[0]},shared[group],lane){otherwise};"
     if kind == "cluster.publish":
-        return f"__shared__ float4 published[{s.tiles_per_cta}][32]; if(!warp) published[group][lane]={a[0]};"
+        tiles = 4 if s.atom == "wgmma_rs" else s.tiles_per_cta
+        return f"__shared__ float4 published[{tiles}][32]; if(!warp) published[group][lane]={a[0]};"
     if kind == "cluster.arrive":
         return "auto cluster=cooperative_groups::this_cluster(); cluster.sync();"
     if kind == "cluster.read":
@@ -660,21 +1036,30 @@ def emit(s, lists=None):
     if set(lists) != set(ref):
         raise ValueError("Expected dense and dense_reduce instruction lists")
     for kind, ops in lists.items():
-        _validate(ops, ref[kind], kind)
+        legacy = (s.atom == "mma" and not s.a_stages and not s.preload_warps
+                  and s.norm_delivery == "shared" and s.prefetch != "decoded_all"
+                  and not s.successor_bytes and s.release_at == "entry")
+        _validate(ops, ref[kind], kind, allow_legacy=legacy)
     key = hashlib.sha256(
         repr(s).encode() + json.dumps(lists, sort_keys=True).encode()
     ).hexdigest()[:16]
 
     def body(kind):
-        return "\n".join(_emit_inst(s, i) for i in lists[kind])
+        code = [_emit_inst(s, i) for i in lists[kind]]
+        if kind == "dense" and s.norm_delivery == "warp_registers":
+            code.insert(0, f"RegisterRow<{s.warps},{4*s.packets}> row;")
+        return "\n".join(code)
 
     args = "const uint4* weight,const uint4* fallback,const BF* activation,BF* output,float* partials,const BF* residual"
     if s.norm_ranks:
         args = args.replace("const BF* residual", "const BF* gamma")
     if s.argmax_pairs:
         args += ",unsigned long long* pairs"
+    if s.successor_bytes:
+        args += ",const char* successor_weight"
     cluster_dims = f"__cluster_dims__(1,{s.splits},1) " if s.cluster_reduce else ""
-    groups = s.rows // (16 * s.tiles_per_cta)
+    cta_tiles = 4 if s.atom == "wgmma_rs" else s.tiles_per_cta
+    groups = s.rows // (16 * cta_tiles)
 
     def tile_rank(rank):
         stripes = s.tile_stripes
@@ -693,12 +1078,20 @@ if(threadIdx.x/32=={s.warps}) {{
     if(!lane) pipe.load<{s.tile_group},{s.packets}>(weight,base_tile,first,end);
     return;
 }}"""
-    kernel = f"""__global__ void {cluster_dims}dense_{key}({args}) {{
+    bound = f"__launch_bounds__({32*(s.warps*s.tiles_per_cta+bool(s.a_stages))}) " if s.preload_warps or s.a_stages else ""
+    kernel = f"""__global__ {bound}void {cluster_dims}dense_{key}({args}) {{
 int group=threadIdx.x/{s.warps * 32};
 int base_tile={tile_rank("blockIdx.x")}*{s.tiles_per_cta};
 int tile=base_tile+group, split=blockIdx.y, warp=(threadIdx.x/32)%{s.warps}, lane=threadIdx.x%32;
 int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
 {loader}
+{body("dense")}
+}}"""
+    if s.atom == "wgmma_rs":
+        kernel = f"""__global__ __launch_bounds__({128*s.warps + 32*(s.loader_warps + bool(s.a_stages))}) void {cluster_dims}dense_{key}({args}) {{
+int group=threadIdx.x/32%4, warp=threadIdx.x/128, lane=threadIdx.x%32;
+int tile={tile_rank("blockIdx.x")}*4+group, split=blockIdx.y;
+int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
 {body("dense")}
 }}"""
     if s.worker_ctas and s.worker_ctas < s.rows // (16 * s.tiles_per_cta):
@@ -731,6 +1124,9 @@ if (tile>={s.rows // 16}) return;
     if s.argmax_pairs:
         args6 += ",pairs"
 
+    if s.successor_bytes:
+        args6 += ",successor_weight"
+
     def launch(kernel_name, arguments, grid, threads, wait):
         if wait:
             return f"""cudaLaunchAttribute attr{{}};
@@ -741,10 +1137,11 @@ cfg.attrs=&attr; cfg.numAttrs=1;
 return cudaLaunchKernelEx(&cfg,{kernel_name},{arguments});"""
         return f"{kernel_name}<<<{grid},{threads},0,stream>>>({arguments}); return cudaGetLastError();"
 
-    dense_blocks = s.rows // (16 * s.tiles_per_cta)
+    dense_blocks = groups
     if s.worker_ctas:
         dense_blocks = min(dense_blocks, s.worker_ctas)
-    dense_launch = launch("dense_" + key, args6, "grid", (s.tiles_per_cta*s.warps+int(s.packet_delivery=="loader_warp"))*32, s.acquire)
+    threads = (cta_tiles*s.warps + s.loader_warps + int(bool(s.a_stages)) + int(s.packet_delivery=="loader_warp"))*32
+    dense_launch = launch("dense_" + key, args6, "grid", threads, s.acquire)
     probe = ""
     if s.norm_ranks > 1:
         threads = s.warps * 32
@@ -788,6 +1185,14 @@ extern "C" int wf_epilogue_{key}(const BF* rounded_tiles,BF* output,const BF* re
 {epilogue_launch}
 }}
 """
+    source += f"""extern "C" int resources_{key}(int* regs,int* shared,int* active,int* threads) {{
+cudaFuncAttributes attrs{{}};
+auto rc = cudaFuncGetAttributes(&attrs,dense_{key});
+if(rc != cudaSuccess) return rc;
+*regs=attrs.numRegs; *shared=attrs.sharedSizeBytes; *threads={threads};
+return cudaOccupancyMaxActiveBlocksPerMultiprocessor(active,dense_{key},{threads},0);
+}}
+"""
     return key, source
 
 
@@ -795,6 +1200,7 @@ class Library:
     def __init__(self, path, entries, manifest):
         self.path, self.manifest = path, manifest
         self._so = ctypes.CDLL(str(path))
+        self.keys = entries
         self.entries = {}
         self.collectors = {}
         self.cluster_info = {}
@@ -806,7 +1212,7 @@ class Library:
                 self.cluster_info[key] = inspect(self._so, f"probe_{key}", s.norm_ranks)
             f = getattr(self._so, f"wf_{key}")
             f.restype = ctypes.c_int
-            f.argtypes = [ctypes.c_void_p] * (8 if s.argmax_pairs else 7)
+            f.argtypes = [ctypes.c_void_p] * (7 + int(s.argmax_pairs) + int(bool(s.successor_bytes)))
             self.entries[s] = f
 
             if s.materialize == "rounded":
@@ -819,6 +1225,20 @@ class Library:
                 collect.restype = ctypes.c_int
                 collect.argtypes = [ctypes.c_void_p] * 4
                 self.collectors[s] = collect
+
+    def resources(self, spec):
+        probe = getattr(self._so, "resources_" + self.keys[spec])
+        probe.argtypes = [ctypes.POINTER(ctypes.c_int)] * 4
+        probe.restype = ctypes.c_int
+        fields = ("registers_per_thread", "static_shared_bytes", "active_cta_bound_per_sm", "cta_threads")
+        values = [ctypes.c_int() for _ in fields]
+        rc = probe(*(ctypes.byref(v) for v in values))
+        if rc:
+            raise RuntimeError(f"Dense resource query returned CUDA error {rc}")
+        result = {name: val.value for name, val in zip(fields, values, strict=True)}
+        if not result["active_cta_bound_per_sm"]:
+            raise ValueError(f"Dense warp placement exceeds device resources: {result}")
+        return result
 
     @staticmethod
     def _ptr(t):
@@ -847,6 +1267,7 @@ class Library:
         residual=None,
         pairs=None,
         gamma=None,
+        successor=None,
     ):
         import torch
 
@@ -878,6 +1299,9 @@ class Library:
             extra = [pairs.data_ptr()]
         elif pairs is not None:
             raise ValueError("Unexpected output pairs")
+        if spec.successor_bytes:
+            self._bound(successor, spec.successor_bytes // 4, torch.int32, device)
+            extra.append(successor.data_ptr())
         result = self.entries[spec](
             self._ptr(weight.packets),
             self._ptr(weight.fallback),
@@ -987,7 +1411,8 @@ def compile_many(specs, instruction_lists=None):
     compiler = subprocess.check_output(["nvcc", "--version"], text=True)
     flags = ["-O3", "-std=c++17", "-arch=sm_90a", "-Xcompiler=-fPIC", "-shared"]
     header_names = ("inst_dense.cuh", "inst_packet_pipe.cuh", "packed_packet.cuh", "packed.cuh", *extra_headers)
-    if any(s.norm_ranks for s in programs):
+    gmma = any(s.atom == "wgmma_rs" or s.a_stages or s.preload_warps for s in programs)
+    if gmma or any(s.norm_ranks for s in programs):
         from inst_donors import lower
 
         upstream = lower.upstream_sources()
@@ -1006,6 +1431,15 @@ def compile_many(specs, instruction_lists=None):
             + source
         )
         header_names += ("../inst_donors/norm.cuh", "../inst_cluster.cuh")
+    if any(s.norm_delivery == "warp_registers" for s in programs):
+        source = '#include "inst_norm_register.cuh"\n' + source
+        header_names += ("inst_norm_register.cuh",)
+    donor_hashes = {}
+    if gmma:
+        cutlass_include, donor_hashes = warpgroup.donor_headers(upstream)
+        flags.append(f"-I{cutlass_include}")
+        source = '#include "inst_warpgroup.cuh"\n' + source
+        header_names += ("inst_warpgroup.cuh",)
     header_bytes = {name: (HERE / name).read_bytes() for name in header_names}
     inputs = {
         name: hashlib.sha256(content).hexdigest()
@@ -1013,11 +1447,11 @@ def compile_many(specs, instruction_lists=None):
     }
     manifest = {
         "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
-        "inputs": inputs,
+        "inputs": {**inputs, **donor_hashes},
         "compiler": compiler,
         **(
             {"flashinfer_headers": lower.HEADERS_SHA256, "cccl": lower.CCCL_SHA256}
-            if any(s.norm_ranks for s in programs)
+            if gmma or any(s.norm_ranks for s in programs)
             else {}
         ),
         "flags": flags,

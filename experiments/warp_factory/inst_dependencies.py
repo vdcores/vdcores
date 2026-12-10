@@ -167,6 +167,8 @@ def local_transport(macro, source_op, target_op):
         and source_op == "norm_apply"
         and target_op == "load.activation.fragment"
     ):
+        if a.get("norm_delivery") == "warp_registers":
+            return "warp_shuffle"
         return "cluster_barrier" if a["norm_ranks"] > 1 else "cta_shared_barrier"
     if (
         macro["kind"] == "norm"

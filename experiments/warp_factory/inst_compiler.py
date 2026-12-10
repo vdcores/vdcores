@@ -59,6 +59,7 @@ def dense_choices(graph, indices):
     if "splits" in physical and physical["splits"] < 1:
         raise ValueError("Invalid K partition count")
     if measured:
+        covered = False
         for cost, spec in measured.values():
             il = "mma-B" if spec["input_fragments"] else "row"
             ol = "mma-B" if spec["output_fragments"] else "row"
@@ -79,8 +80,10 @@ def dense_choices(graph, indices):
             attrs.update(physical)
             if attrs["cols"] < 64 * attrs["warps"] * attrs["splits"]:
                 continue
+            covered = True
             yield measured_dense_choice(attrs, cost, inp, weights, residual, dst, end)
-        return
+        if covered:
+            return
     warp_choices = [physical["warps"]] if "warps" in physical else (4, 8)
     split_choices = (1, 2) if role in ("qkv", "out", "down") else (1,)
     for warps in warp_choices:
@@ -604,7 +607,7 @@ def add_compound_choices(graph, candidates):
             row = m["inputs"][0]
             if (
                 not rule
-                or a["splits"] != 1
+                or (a["splits"] != 1 and not (a.get("cluster_reduce") and rule["ranks"] == 1))
                 or a["residual"]
                 or a["in_layout"] != "row"
                 or row in graph.exports
@@ -616,6 +619,7 @@ def add_compound_choices(graph, candidates):
             attrs = dict(
                 a,
                 norm_ranks=rule["ranks"],
+                norm_delivery=rule.get("delivery", "shared"),
                 norm_eps=graph.program["model"].get("eps", 1e-5),
                 norm_reduction=rule.get("reduction", "leader"),
                 norm_round=norm["attrs"].get("stage_norm", False),
@@ -777,7 +781,10 @@ def compile_program(
         for e in graph.edges
         if e["payload"] == "completion"
     }
+    from inst_component_sources import attach
+
     return dict(
+        component_sources=attach(macros),
         **({"schedule":graph.schedule} if graph.schedule else {}),
         search=search,
         calibration=profile_digests,

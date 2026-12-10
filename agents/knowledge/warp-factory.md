@@ -1,5 +1,22 @@
 # WarpFactory on Hopper
 
+## Warp-specialized projection search on H100
+
+WarpFactory lowers a contraction to independent 32-thread MMA instructions or to one 128-thread `wgmma.m64n8k16.rs` per four contiguous compute warps. Each physical action records its first warp, warp count, and collective width. In the captured head example, warps 0–3 and 4–7 issue two replicas of that collective on independent K slices. Warp 8 issues bulk weight transfers. The compiler builds the mainloop, its barriers, and the epilogue. The CuTe atom, the CuTe barrier and bulk-copy primitives, and the FlashInfer activation copy each have their own pinned source receipt. Lossless weight reconstruction remains project code. [Executable head instructions, assignments, sources and resource counts](../../experiments/warp_factory/results/inst-warpgroup-head-h100.json) · [Component sources](../../experiments/warp_factory/inst_component_sources.py)
+
+The producer can start from an empty ring after activation readiness or prefill one or two slots of immutable weights before the incoming PDL acquire. A compute warp can also issue a single bounded bulk copy or preload decoded fragments into registers. Each ready slot waits for its transaction byte count. An empty slot is returned after its last warp register read. The compiler can share a normalized row across multiple MMA row groups, keep the rounded B operands in warp registers, split K across a cluster, or issue a successor's immutable weight hint from an earlier projection. Outgoing PDL release can move independently of incoming acquire. The search compares these costs on each workload. [CUTLASS producer and consumer body](https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp) · [Warp specialization and multistage copy](https://research.colfax-intl.com/cutlass-tutorial-design-of-a-gemm-kernel/) · [VDCores load issue](../../include/dae/pipeline/ldwarp.cuh) · [Search families](../../experiments/warp_factory/inst-warpgroup-approaches.json)
+
+On Llama 3.2 1B, B1, context 256, 16 randomized screens tested 91 distinct alternative schedules. Every timed candidate matched the Hugging Face greedy token and passed the logits, normalized hidden state, KV and replay checks. The fastest gate/up WGMMA in the five-way gate screen took 0.85750 ms for the full decoder, against 0.84515 ms for the incumbent. A dedicated B load warp with a K-major WGMMA head reached 0.83325 ms against 0.83197 ms in its own screen. The H100 primitive checks compared every live output column exactly at B1, B3, and B8. The compiled binary contains HMMA, HGMMA, LDGSTS and UBLKCP instructions. [Raw randomized samples, SASS counts, CUPTI and HF checks](../../experiments/warp_factory/results/inst-warpgroup-h100.json.gz)
+
+The final three-way comparison ran both fixtures sequentially on one H100 allocation with 81 randomized replays per fixture. Each cell is full-decoder median latency in milliseconds.
+
+| 1B held-out fixture | Incumbent MMA | Later gate/up PDL release | WGMMA head with one load warp |
+|---|---:|---:|---:|
+| 2003203 | 0.82861 | 0.82995 | 0.83078 |
+| 2003204 | 0.82797 | 0.82928 | 0.83018 |
+
+The automatic observe/optimize run confirmed the later release in its second search round and qualified it on one of its two held-out fixtures. The installed profile retains the incumbent. A separate current-compiler 8B check measured 4.3107 ms with full-reference verification. [Rerun instructions](../workflows/warp-inst-validation.md) · [Measured studies and qualification](../../experiments/warp_factory/results/inst-warpgroup-h100.json.gz)
+
 ## Profile-guided single-token schedule
 
 The H100 profile for Llama 3.2 1B, batch 1 and context 256 compiles 1,678 logical warp instructions into 100 macro launches. The partitioner follows the normalized SSA row to its consumers and checks external users and exported values before eliding its global publication. It combines the four normalization instructions with 16 QKV and 16 gate/up projections. Each CTA normalizes into shared memory, each consuming warp reduces the warp sums into a register, and four lanes share each QKV output-column reduction. The final normalized hidden state remains available to the caller. Down projections retain the two-CTA DSM split-K reduction.

@@ -84,7 +84,8 @@ def select(program, profile, sm):
     for rule in schedule.get("fuse_norm", {}).values():
         if (
             not isinstance(rule, dict)
-            or set(rule) - {"ranks", "credit_us", "reduction"}
+            or set(rule) - {"ranks", "credit_us", "reduction", "delivery"}
+            or rule.get("delivery", "shared") not in ("shared", "warp_registers")
             or rule.get("ranks") not in (1, 2, 4, 8, 16)
             or rule.get("reduction", "leader") not in ("leader", "each_warp")
             or not isinstance(rule.get("credit_us"), (int, float))
@@ -120,6 +121,14 @@ def place_dense(macros, schedule):
             "prefetch",
             "worker_ctas",
             "packet_delivery",
+            "release_at",
+            "atom",
+            "a_stages",
+            "a_prefill",
+            "preload_warps",
+            "preload_issuer",
+            "issue_group",
+            "b_producer",
             "tile_stripes",
         }:
             raise ValueError("Unknown dense scheduling parameter")
@@ -133,6 +142,9 @@ def place_dense(macros, schedule):
                 for n in (1, 2, 4, 8)
                 if n <= requested and n * a["warps"] <= 32 and a["rows"] % (16 * n) == 0
             )
+        if options.get("packet_delivery") == "loader_warp":
+            # The archived loader spelling now expands into inspectable producer and consumer actions.
+            options.update(packet_delivery="register", a_stages=2)
         a.update(options)
         m["insts"] = instruction_lists(DenseSpec.from_attrs(a))[m["kind"]]
 
@@ -157,7 +169,16 @@ def place_loads(macros, schedule):
                 prev = writers.get(prev["inputs"][0])
                 if prev is None:
                     break
-            if prev and prev["kind"] in ("norm", "attn_chunk", "attn_row", "attn_merge"):
+            if prev and prev["kind"] == "dense" and rule.get("dense_source", False):
+                a = prev["attrs"]
+                size = min(requested, m["attrs"]["rows"] * m["attrs"]["cols"] * 3 // 2)
+                if a.get("successor_bytes"):
+                    raise ValueError("A dense producer currently prefetches one successor operand")
+                a.update(successor_bytes=size, successor_chunk=chunk, successor_workers=workers)
+                prev["early_loads"] = [dict(op="successor.prefetch.l2", consumer=m["id"],
+                                            bytes=size, chunk=chunk, workers=workers)]
+                prev["insts"] = instruction_lists(DenseSpec.from_attrs(a))["dense"]
+            elif prev and prev["kind"] in ("norm", "attn_chunk", "attn_row", "attn_merge"):
                 a = m["attrs"]
                 size = min(requested, a["rows"] * a["cols"] * 3 // 2)
                 prev.setdefault("early_loads", []).append(

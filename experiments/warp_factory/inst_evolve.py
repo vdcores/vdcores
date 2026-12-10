@@ -32,6 +32,29 @@ def save(path, value):
     tmp.replace(path)
 
 
+def movement_profile(plan, resources):
+    """Describe the compiled load placements alongside measured role timings."""
+    placements = {}
+    for macro in plan["macros"]:
+        if macro["kind"] != "dense":
+            continue
+        a = macro["attrs"]
+        ops = macro["insts"]
+        acquire = next((j for j, op in enumerate(ops) if op["op"] == "pdl.acquire"), 0)
+        moves = {}
+        for pos, inst in enumerate(ops):
+            op = inst["op"]
+            if op.startswith(("load.", "packet.", "preload.", "weight.", "activation.", "wgmma.",
+                              "mma.", "warpgroup.", "pdl.", "successor.", "copy.")):
+                moves.setdefault(op, {"execution": inst.get("execution"), "before_acquire": pos < acquire})
+        record = dict(role=a["role"], atom=a.get("atom", "mma"), k_partitions=a["splits"],
+                      tiles_per_cta=4 if a.get("atom") == "wgmma_rs" else a.get("tiles_per_cta", 1),
+                      actions=moves, resources=resources.get(str(macro["id"]), {}))
+        entry = placements.setdefault(digest(record), dict(record, macro_ids=[]))
+        entry["macro_ids"].append(macro["id"])
+    return list(placements.values())
+
+
 def observation(report, plan, trace):
     """Attribute each busy interval once, equally among the concurrently running kernels."""
     events = defaultdict(Counter)
@@ -85,6 +108,7 @@ def observation(report, plan, trace):
     }
     return dict(
         geometry=geometry,
+        warp_placements=movement_profile(plan, report.get("dense_resources", {})),
         attributed_us=dict(attributed),
         exclusive_us=dict(exclusive),
         span_us=timeline["span_us"],
@@ -380,7 +404,7 @@ def evolve(args):
     gpu = torch.cuda.get_device_properties(0)
     sm = gpu.major * 10 + gpu.minor
     ir = llama_program(read_json(args.model / "config.json"), args.batch, args.context)
-    catalog = [g for file in [CATALOG, *args.catalog] for g in read_json(file)]
+    catalog = [g for file in [args.base_catalog, *args.catalog] for g in read_json(file)]
     if len({g["id"] for g in catalog}) != len(catalog):
         raise ValueError("Approach IDs must be unique across catalogs")
     path = args.run_dir / "history.json"
@@ -608,6 +632,8 @@ if __name__ == "__main__":
     p.add_argument("--prefix-cache-dir", type=Path, required=True)
     p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--start-profile", type=Path)
+    p.add_argument("--base-catalog", type=Path, default=CATALOG,
+                   help="Proposal families to screen before adding any --catalog files")
     p.add_argument(
         "--proposer",
         type=Path,

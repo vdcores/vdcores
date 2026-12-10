@@ -321,6 +321,7 @@ def benchmark(args):
             choices=dict(Counter(d["choice"] for d in plan["decisions"])),
             captured_edges=edges,
             binaries=binaries,
+            dense_resources=getattr(runner, "dense_resources", {}),
             median_ms=statistics.median(
                 s["milliseconds"] for s in samples if not s["warmup"]
             ),

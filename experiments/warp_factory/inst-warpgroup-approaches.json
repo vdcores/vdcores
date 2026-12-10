@@ -1,0 +1,235 @@
+[
+  {
+    "id": "rs-gateup",
+    "roles": ["dense/gateup"],
+    "signal": "Cold projection weights stream through independent row warps.",
+    "approach": "Join four adjacent row warps in one 128-thread CuTe RS contraction. Place the B stage on these warps or on independent load warps.",
+    "tradeoff": "Four row tiles share each staged activation. Shared traffic, register lifetime and fewer independently scheduled CTAs can outweigh that reuse.",
+    "variants": {
+      "k2-loader_warp-g4": {"projection": {"$gateup": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-loader_warp-g4": {"projection": {"$gateup": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-cooperative-g4": {"projection": {"$gateup": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 4}}},
+      "k2-loader_pair-g8": {"projection": {"$gateup": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "b_producer": "loader_pair", "issue_group": 8}}},
+      "k8-cooperative-g8": {"projection": {"$gateup": {"warps": 8, "stages": 16, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 8}}}
+    }
+  },
+  {
+    "id": "rs-out",
+    "roles": ["dense/out"],
+    "signal": "Cold projection weights stream through independent row warps.",
+    "approach": "Join four adjacent row warps in one 128-thread CuTe RS contraction. Place the B stage on these warps or on independent load warps.",
+    "tradeoff": "Four row tiles share each staged activation. Shared traffic, register lifetime and fewer independently scheduled CTAs can outweigh that reuse.",
+    "variants": {
+      "k2-loader_warp-g4": {"projection": {"$out": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-loader_warp-g4": {"projection": {"$out": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-cooperative-g4": {"projection": {"$out": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 4}}},
+      "k2-loader_pair-g8": {"projection": {"$out": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "loader_pair", "issue_group": 8}}},
+      "k8-cooperative-g8": {"projection": {"$out": {"warps": 8, "stages": 16, "splits": 1}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 8}}}
+    }
+  },
+  {
+    "id": "rs-qkv",
+    "roles": ["dense/qkv"],
+    "signal": "Cold projection weights stream through independent row warps.",
+    "approach": "Join four adjacent row warps in one 128-thread CuTe RS contraction. Place the B stage on these warps or on independent load warps.",
+    "tradeoff": "Four row tiles share each staged activation. Shared traffic, register lifetime and fewer independently scheduled CTAs can outweigh that reuse.",
+    "variants": {
+      "k2-loader_warp-g4": {"projection": {"$qkv": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-loader_warp-g4": {"projection": {"$qkv": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-cooperative-g4": {"projection": {"$qkv": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 4}}},
+      "k2-loader_pair-g8": {"projection": {"$qkv": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "loader_pair", "issue_group": 8}}},
+      "k8-cooperative-g8": {"projection": {"$qkv": {"warps": 8, "stages": 16, "splits": 1}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 8}}}
+    }
+  },
+  {
+    "id": "rs-head",
+    "roles": ["dense/head"],
+    "signal": "Cold projection weights stream through independent row warps.",
+    "approach": "Join four adjacent row warps in one 128-thread CuTe RS contraction. Place the B stage on these warps or on independent load warps.",
+    "tradeoff": "Four row tiles share each staged activation. Shared traffic, register lifetime and fewer independently scheduled CTAs can outweigh that reuse.",
+    "variants": {
+      "k2-loader_warp-g4": {"projection": {"$head": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-loader_warp-g4": {"projection": {"$head": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "loader_warp", "issue_group": 4}}},
+      "k4-cooperative-g4": {"projection": {"$head": {"warps": 4, "stages": 8, "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 4}}},
+      "k2-loader_pair-g8": {"projection": {"$head": {"warps": 2, "stages": 8, "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "loader_pair", "issue_group": 8}}},
+      "k8-cooperative-g8": {"projection": {"$head": {"warps": 8, "stages": 16, "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "cooperative", "issue_group": 8}}}
+    }
+  },
+  {
+    "id": "prime-fragments",
+    "roles": ["dense/qkv", "dense/out", "dense/gateup", "dense/head", "dense/down"],
+    "signal": "Projection arithmetic waits for immutable packet repairs after the activation becomes ready.",
+    "approach": "Issue packet loads and decode fragments into registers before the activation acquire or inline normalization.",
+    "tradeoff": "Can hide repairs, at the cost of longer register lifetimes and less occupancy.",
+    "variants": {
+      "qkv": {"dense": {"$qkv": {"prefetch": "decoded_all"}}},
+      "gateup": {"dense": {"$gateup": {"prefetch": "decoded_all"}}},
+      "down": {"dense": {"$down": {"prefetch": "decoded_all"}}},
+      "out": {"dense": {"$out": {"prefetch": "decoded_all"}}},
+      "head": {"dense": {"$head": {"prefetch": "decoded_all"}}},
+      "qkv+out+head": {"dense": {"$qkv": {"prefetch": "decoded_all"}, "$out": {"prefetch": "decoded_all"}, "$head": {"prefetch": "decoded_all"}}}
+    }
+  },
+  {
+    "id": "successor-prefetch",
+    "roles": ["dense/qkv", "dense/out", "dense/gateup", "dense/head", "dense/down"],
+    "signal": "The consumer starts a cold stream of weight packets after a dependent projection.",
+    "approach": "Schedule a successor weight hint on warp zero in existing producer CTAs. Bind the immutable encoded successor by SSA ownership.",
+    "tradeoff": "Spreads memory requests before readiness, but competes with the current weight stream for L2 and bandwidth.",
+    "variants": {
+      "gateup-1m": {"lookahead": {"$gateup": {"bytes": 1048576, "chunk": 32768, "distance": 1, "workers": 128, "dense_source": true}}},
+      "gateup-4m": {"lookahead": {"$gateup": {"bytes": 4194304, "chunk": 32768, "distance": 1, "workers": 128, "dense_source": true}}},
+      "gateup-8m": {"lookahead": {"$gateup": {"bytes": 8388608, "chunk": 32768, "distance": 1, "workers": 128, "dense_source": true}}},
+      "down-2m": {"lookahead": {"$down": {"bytes": 2097152, "chunk": 32768, "distance": 1, "workers": 128, "dense_source": true}}},
+      "down-8m": {"lookahead": {"$down": {"bytes": 8388608, "chunk": 32768, "distance": 1, "workers": 128, "dense_source": true}}},
+      "qkv-1m": {"lookahead": {"$qkv": {"bytes": 1048576, "chunk": 32768, "distance": 1, "workers": 128, "dense_source": true}}}
+    }
+  },
+  {
+    "id": "a-slot-pipeline",
+    "roles": ["dense/gateup", "dense/head"],
+    "signal": "A repairs wait on the weight stream.",
+    "approach": "Assign a dedicated warp to issue CuTe bulk copies and a phase-counted ring to the MMA consumer warps.",
+    "tradeoff": "An extra warp and shared slots buy overlap, at the cost of shared traffic and barrier waits.",
+    "variants": {
+      "gateup-mma-k8-s2": {"dense": {"$gateup": {"atom": "mma", "a_stages": 2}}, "projection": {"$gateup": {"warps": 8, "stages": 4, "splits": 1}}},
+      "gateup-wgmma_rs-k4-s1": {"dense": {"$gateup": {"atom": "wgmma_rs", "a_stages": 1}}, "projection": {"$gateup": {"warps": 4, "stages": 4, "splits": 1}}},
+      "gateup-wgmma_rs-k2-s2": {"dense": {"$gateup": {"atom": "wgmma_rs", "a_stages": 2}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1}}},
+      "head-mma-k8-s2": {"dense": {"$head": {"atom": "mma", "a_stages": 2}}, "projection": {"$head": {"warps": 8, "stages": 4, "splits": 1}}},
+      "head-wgmma_rs-k4-s1": {"dense": {"$head": {"atom": "wgmma_rs", "a_stages": 1}}, "projection": {"$head": {"warps": 4, "stages": 4, "splits": 1}}},
+      "head-wgmma_rs-k2-s2": {"dense": {"$head": {"atom": "wgmma_rs", "a_stages": 2}}, "projection": {"$head": {"warps": 2, "stages": 4, "splits": 1}}}
+    }
+  },
+  {
+    "id": "gateup-share",
+    "roles": ["dense/gateup"],
+    "signal": "Adjacent row tiles independently normalize the same input.",
+    "approach": "Place multiple independent MMA row groups in one CTA and broadcast the private normalized activation to each group.",
+    "tradeoff": "Amortizes normalization and shared storage while reducing the CTA grid.",
+    "variants": {
+      "w8-tiles2-d16-k-major": {"dense": {"$gateup": {"tiles_per_cta": 2}}, "projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "splits": 1}}},
+      "w8-tiles4-d16-k-major": {"dense": {"$gateup": {"tiles_per_cta": 4}}, "projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "splits": 1}}},
+      "w4-tiles4-d16-k-major": {"dense": {"$gateup": {"tiles_per_cta": 4}}, "projection": {"$gateup": {"warps": 4, "stages": 16, "weight_layout": "k-major", "splits": 1}}},
+      "w16-tiles2-d8-row": {"dense": {"$gateup": {"tiles_per_cta": 2}}, "projection": {"$gateup": {"warps": 16, "stages": 8, "weight_layout": "row", "splits": 1}}},
+      "w8-tiles2-d8-tile8": {"dense": {"$gateup": {"tiles_per_cta": 2}}, "projection": {"$gateup": {"warps": 8, "stages": 8, "weight_layout": "tile8", "splits": 1}}},
+      "w8-tiles4-d8-row": {"dense": {"$gateup": {"tiles_per_cta": 4}}, "projection": {"$gateup": {"warps": 8, "stages": 8, "weight_layout": "row", "splits": 1}}}
+    }
+  },
+  {
+    "id": "qkv-share",
+    "roles": ["dense/qkv"],
+    "signal": "Adjacent row tiles independently normalize the same input.",
+    "approach": "Place multiple independent MMA row groups in one CTA and broadcast the private normalized activation to each group.",
+    "tradeoff": "Amortizes normalization and shared storage while reducing the CTA grid.",
+    "variants": {
+      "w8-tiles2-d16-k-major": {"dense": {"$qkv": {"tiles_per_cta": 2}}, "projection": {"$qkv": {"warps": 8, "stages": 16, "weight_layout": "k-major", "splits": 1}}},
+      "w8-tiles4-d16-k-major": {"dense": {"$qkv": {"tiles_per_cta": 4}}, "projection": {"$qkv": {"warps": 8, "stages": 16, "weight_layout": "k-major", "splits": 1}}},
+      "w4-tiles4-d16-k-major": {"dense": {"$qkv": {"tiles_per_cta": 4}}, "projection": {"$qkv": {"warps": 4, "stages": 16, "weight_layout": "k-major", "splits": 1}}},
+      "w16-tiles2-d8-row": {"dense": {"$qkv": {"tiles_per_cta": 2}}, "projection": {"$qkv": {"warps": 16, "stages": 8, "weight_layout": "row", "splits": 1}}},
+      "w8-tiles2-d8-tile8": {"dense": {"$qkv": {"tiles_per_cta": 2}}, "projection": {"$qkv": {"warps": 8, "stages": 8, "weight_layout": "tile8", "splits": 1}}},
+      "w8-tiles4-d8-row": {"dense": {"$qkv": {"tiles_per_cta": 4}}, "projection": {"$qkv": {"warps": 8, "stages": 8, "weight_layout": "row", "splits": 1}}}
+    }
+  },
+  {
+    "id": "norm-register-row",
+    "roles": ["dense/gateup", "dense/qkv"],
+    "signal": "A shared row and a CTA-wide handoff sit between normalization and contraction.",
+    "approach": "Assign each K16 activation to a quad, retain normalized BF16 pairs and shuffle directly into MMA-B.",
+    "tradeoff": "Eliminates the shared row while lengthening register lifetimes and changing the sum reduction tree.",
+    "variants": {
+      "qkv": {"fuse_norm": {"$qkv": {"ranks": 1, "credit_us": 8, "reduction": "each_warp", "delivery": "warp_registers"}}},
+      "gate": {"fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp", "delivery": "warp_registers"}}},
+      "both": {"fuse_norm": {"$qkv": {"ranks": 1, "credit_us": 8, "reduction": "each_warp", "delivery": "warp_registers"}, "$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp", "delivery": "warp_registers"}}}
+    }
+  },
+  {
+    "id": "large-tma-preload",
+    "roles": ["dense/gateup", "dense/down", "dense/head"],
+    "signal": "The activation dependency delays an immutable first weight packet.",
+    "approach": "A lane of a compute warp issues a bounded bulk copy to shared memory before PDL acquire. Only the owning warps wait for completion.",
+    "tradeoff": "Overlaps operand movement with activation production or normalization. A larger slice consumes more shared memory and may reduce occupancy.",
+    "variants": {
+      "gateup4": {"dense": {"$gateup": {"preload_warps": 4}}},
+      "gateup8": {"dense": {"$gateup": {"preload_warps": 8}}},
+      "down8": {"dense": {"$down": {"preload_warps": 8}}},
+      "down16": {"dense": {"$down": {"preload_warps": 16}}},
+      "head8": {"dense": {"$head": {"preload_warps": 8}}},
+      "head16": {"dense": {"$head": {"preload_warps": 16}}}
+    }
+  },
+  {
+    "id": "small-tma-preload",
+    "roles": ["dense/qkv", "dense/out"],
+    "signal": "The activation dependency delays an immutable first weight packet.",
+    "approach": "A lane of a compute warp issues a bounded bulk copy to shared memory before PDL acquire. Only the owning warps wait for completion.",
+    "tradeoff": "Overlaps operand movement with activation production or normalization. A larger slice consumes more shared memory and may reduce occupancy.",
+    "variants": {
+      "qkv4": {"dense": {"$qkv": {"preload_warps": 4}}},
+      "qkv8": {"dense": {"$qkv": {"preload_warps": 8}}},
+      "qkv16": {"dense": {"$qkv": {"preload_warps": 16}}},
+      "out4": {"dense": {"$out": {"preload_warps": 4}}},
+      "out8": {"dense": {"$out": {"preload_warps": 8}}},
+      "out16": {"dense": {"$out": {"preload_warps": 16}}}
+    }
+  },
+  {
+    "id": "rs-cluster",
+    "roles": ["dense/qkv", "dense/out", "dense/down"],
+    "signal": "A 64-row warpgroup tile yields too few output CTAs to cover the SMs.",
+    "approach": "Split K across cluster ranks and retire the four row-warps through distributed shared memory.",
+    "tradeoff": "Creates parallel work across SMs but incurs cluster synchronization and repeats the input stage.",
+    "variants": {
+      "qkv-k4-split2": {"projection": {"$qkv": {"warps": 4, "stages": 4, "order": "packet_first", "weight_layout": "k-major", "splits": 2}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "cooperative", "parallel_columns": true}}, "cluster_dense": {"$qkv": 8}},
+      "qkv-k2-split4": {"projection": {"$qkv": {"warps": 2, "stages": 4, "order": "packet_first", "weight_layout": "k-major", "splits": 4}}, "dense": {"$qkv": {"atom": "wgmma_rs", "b_producer": "cooperative", "parallel_columns": true}}, "cluster_dense": {"$qkv": 8}},
+      "out-k4-split2": {"projection": {"$out": {"warps": 4, "stages": 4, "order": "packet_first", "weight_layout": "k-major", "splits": 2}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "cooperative", "parallel_columns": true}}, "cluster_dense": {"$out": 8}},
+      "out-k2-split4": {"projection": {"$out": {"warps": 2, "stages": 4, "order": "packet_first", "weight_layout": "k-major", "splits": 4}}, "dense": {"$out": {"atom": "wgmma_rs", "b_producer": "cooperative", "parallel_columns": true}}, "cluster_dense": {"$out": 8}},
+      "down-k4-split2": {"projection": {"$down": {"warps": 4, "stages": 4, "order": "packet_first", "weight_layout": "k-major", "splits": 2}}, "dense": {"$down": {"atom": "wgmma_rs", "b_producer": "cooperative", "parallel_columns": true}}, "cluster_dense": {"$down": 8}},
+      "down-k2-split4": {"projection": {"$down": {"warps": 2, "stages": 4, "order": "packet_first", "weight_layout": "k-major", "splits": 4}}, "dense": {"$down": {"atom": "wgmma_rs", "b_producer": "cooperative", "parallel_columns": true}}, "cluster_dense": {"$down": 8}}
+    }
+  },
+  {
+    "id": "early-ring",
+    "roles": ["dense/gateup", "dense/head"],
+    "signal": "Immutable A tiles can move before the consumer receives the preceding activation.",
+    "approach": "Prime the empty slots with real TMA transactions before PDL acquire, then resume the cyclic producer from the next packet.",
+    "tradeoff": "Moves the first transfer earlier, but extends shared-slot lifetime and introduces initialization before the wait.",
+    "variants": {
+      "gateup-mma-k8-s2": {"projection": {"$gateup": {"stages": 4, "order": "packet_first", "warps": 8, "splits": 1}}, "dense": {"$gateup": {"atom": "mma", "a_stages": 2, "a_prefill": 2}}},
+      "gateup-wgmma_rs-k4-s1": {"projection": {"$gateup": {"stages": 4, "order": "packet_first", "warps": 4, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "a_stages": 1, "a_prefill": 1}}},
+      "gateup-wgmma_rs-k2-s2": {"projection": {"$gateup": {"stages": 4, "order": "packet_first", "warps": 2, "splits": 1}}, "dense": {"$gateup": {"atom": "wgmma_rs", "a_stages": 2, "a_prefill": 2}}},
+      "head-mma-k8-s2": {"projection": {"$head": {"warps": 8, "stages": 4, "order": "stream", "weight_layout": "row", "splits": 1}}, "dense": {"$head": {"atom": "mma", "a_stages": 2, "a_prefill": 2}}},
+      "head-wgmma_rs-k4-s1": {"projection": {"$head": {"warps": 4, "stages": 4, "order": "stream", "weight_layout": "row", "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "a_stages": 1, "a_prefill": 1}}},
+      "head-wgmma_rs-k2-s2": {"projection": {"$head": {"warps": 2, "stages": 4, "order": "stream", "weight_layout": "row", "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "a_stages": 2, "a_prefill": 2}}}
+    }
+  },
+  {
+    "id": "gate-down-pdl-release",
+    "roles": ["dense/gateup", "dense/down"],
+    "signal": "A dependent grid can become resident while the producer still has a long weight stream.",
+    "approach": "Move the outgoing PDL trigger to input readiness, the first packet, or the start of retirement, while preserving the incoming acquire.",
+    "tradeoff": "Changes the amount of overlap and resource competition without changing the data dependency.",
+    "variants": {
+      "gateup-input_ready": {"dense": {"$gateup": {"release_at": "input_ready"}}},
+      "gateup-first_packet": {"dense": {"$gateup": {"release_at": "first_packet"}}},
+      "gateup-before_reduce": {"dense": {"$gateup": {"release_at": "before_reduce"}}},
+      "down-input_ready": {"dense": {"$down": {"release_at": "input_ready"}}},
+      "down-first_packet": {"dense": {"$down": {"release_at": "first_packet"}}},
+      "down-before_reduce": {"dense": {"$down": {"release_at": "before_reduce"}}}
+    }
+  },
+  {
+    "id": "qkv-out-pdl-release",
+    "roles": ["dense/qkv", "dense/out"],
+    "signal": "A dependent grid can become resident while the producer still has a long weight stream.",
+    "approach": "Move the outgoing PDL trigger to input readiness, the first packet, or the start of retirement, while preserving the incoming acquire.",
+    "tradeoff": "Changes the amount of overlap and resource competition without changing the data dependency.",
+    "variants": {
+      "qkv-input_ready": {"dense": {"$qkv": {"release_at": "input_ready"}}},
+      "qkv-first_packet": {"dense": {"$qkv": {"release_at": "first_packet"}}},
+      "qkv-before_reduce": {"dense": {"$qkv": {"release_at": "before_reduce"}}},
+      "out-input_ready": {"dense": {"$out": {"release_at": "input_ready"}}},
+      "out-first_packet": {"dense": {"$out": {"release_at": "first_packet"}}},
+      "out-before_reduce": {"dense": {"$out": {"release_at": "before_reduce"}}}
+    }
+  }
+]

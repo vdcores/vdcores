@@ -104,6 +104,7 @@ def measure(args, proposals, ir, sm, model, prefix, ref, ids):
         cases[name] = dict(
             schedule=schedule,
             plan_sha256=runner.plan_sha,
+            dense_resources=getattr(runner, "dense_resources", {}),
             execution_sha256=hashlib.sha256(
                 json.dumps(plan["macros"], sort_keys=True).encode()
             ).hexdigest(),

@@ -1,0 +1,877 @@
+{
+  "macro": {
+    "kind": "dense",
+    "insts": [
+      {
+        "op": "packet.init",
+        "inputs": [],
+        "outputs": [
+          "ring",
+          "ready_channel",
+          "empty_channel"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 9,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.prefill.expect",
+        "inputs": [
+          "ring"
+        ],
+        "outputs": [
+          "prefill_tx0"
+        ],
+        "attrs": {
+          "packet": 0
+        },
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.prefill.copy",
+        "inputs": [
+          "prefill_tx0",
+          "weight"
+        ],
+        "outputs": [
+          "prefill0"
+        ],
+        "attrs": {
+          "packet": 0
+        },
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.prefill.expect",
+        "inputs": [
+          "prefill0"
+        ],
+        "outputs": [
+          "prefill_tx1"
+        ],
+        "attrs": {
+          "packet": 1
+        },
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.prefill.copy",
+        "inputs": [
+          "prefill_tx1",
+          "weight"
+        ],
+        "outputs": [
+          "prefill1"
+        ],
+        "attrs": {
+          "packet": 1
+        },
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "accumulator.zero",
+        "inputs": [],
+        "outputs": [
+          "initial"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "pdl.acquire",
+        "inputs": [
+          "activation",
+          "prefill1"
+        ],
+        "outputs": [
+          "ready"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 9,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "activation.stage.shared",
+        "inputs": [
+          "ready"
+        ],
+        "outputs": [
+          "b_stage"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "copy.commit",
+        "inputs": [
+          "b_stage"
+        ],
+        "outputs": [
+          "b_issued"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "copy.wait",
+        "inputs": [
+          "b_issued"
+        ],
+        "outputs": [
+          "b_copied"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "activation.publish",
+        "inputs": [
+          "b_copied",
+          "prefill1"
+        ],
+        "outputs": [
+          "b_shared"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 9,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.producer.begin",
+        "inputs": [
+          "ring",
+          "prefill1",
+          "b_shared"
+        ],
+        "outputs": [
+          "phase_index"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.slot.acquire",
+        "inputs": [
+          "phase_index",
+          "empty_channel"
+        ],
+        "outputs": [
+          "empty_slot"
+        ],
+        "attrs": {
+          "channel": "empty",
+          "slots": 2,
+          "memory": "cta.shared",
+          "iteration_distance": 2
+        },
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.expect.bytes",
+        "inputs": [
+          "empty_slot"
+        ],
+        "outputs": [
+          "transaction"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.copy.async",
+        "inputs": [
+          "transaction",
+          "weight",
+          "ready_channel"
+        ],
+        "outputs": [
+          "issued"
+        ],
+        "attrs": {
+          "channel": "ready",
+          "slots": 2,
+          "memory": "cta.shared",
+          "iteration_distance": 0
+        },
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.producer.end",
+        "inputs": [
+          "issued"
+        ],
+        "outputs": [
+          "producer_path"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 8,
+          "warp_count": 1,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "loop.k.begin",
+        "inputs": [
+          "initial",
+          "b_shared",
+          "ready_channel"
+        ],
+        "outputs": [
+          "iter",
+          "acc0"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.wait.ready",
+        "inputs": [
+          "ready_channel",
+          "iter"
+        ],
+        "outputs": [
+          "ready_slot"
+        ],
+        "attrs": {
+          "channel": "ready",
+          "slots": 2,
+          "memory": "cta.shared",
+          "iteration_distance": 0
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.read.shared",
+        "inputs": [
+          "ready_slot"
+        ],
+        "outputs": [
+          "loaded"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "packet.release",
+        "inputs": [
+          "loaded",
+          "empty_channel"
+        ],
+        "outputs": [
+          "p0"
+        ],
+        "attrs": {
+          "channel": "empty",
+          "slots": 2,
+          "memory": "cta.shared",
+          "iteration_distance": 2
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "decode.weight.fragment",
+        "inputs": [
+          "p0",
+          "weight"
+        ],
+        "outputs": [
+          "a0"
+        ],
+        "attrs": {
+          "step": 0
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "gmma.descriptor.b",
+        "inputs": [
+          "b_shared",
+          "iter"
+        ],
+        "outputs": [
+          "b0"
+        ],
+        "attrs": {
+          "step": 0
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "decode.weight.fragment",
+        "inputs": [
+          "p0",
+          "weight"
+        ],
+        "outputs": [
+          "a1"
+        ],
+        "attrs": {
+          "step": 1
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "gmma.descriptor.b",
+        "inputs": [
+          "b_shared",
+          "iter"
+        ],
+        "outputs": [
+          "b1"
+        ],
+        "attrs": {
+          "step": 1
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "decode.weight.fragment",
+        "inputs": [
+          "p0",
+          "weight"
+        ],
+        "outputs": [
+          "a2"
+        ],
+        "attrs": {
+          "step": 2
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "gmma.descriptor.b",
+        "inputs": [
+          "b_shared",
+          "iter"
+        ],
+        "outputs": [
+          "b2"
+        ],
+        "attrs": {
+          "step": 2
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "decode.weight.fragment",
+        "inputs": [
+          "p0",
+          "weight"
+        ],
+        "outputs": [
+          "a3"
+        ],
+        "attrs": {
+          "step": 3
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "gmma.descriptor.b",
+        "inputs": [
+          "b_shared",
+          "iter"
+        ],
+        "outputs": [
+          "b3"
+        ],
+        "attrs": {
+          "step": 3
+        },
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "warpgroup.fence",
+        "inputs": [
+          "acc0",
+          "a0",
+          "a1",
+          "a2",
+          "a3"
+        ],
+        "outputs": [
+          "issue0"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "wgmma.m64n8k16.rs",
+        "inputs": [
+          "issue0",
+          "a0",
+          "b0"
+        ],
+        "outputs": [
+          "flight0"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "wgmma.m64n8k16.rs",
+        "inputs": [
+          "flight0",
+          "a1",
+          "b1"
+        ],
+        "outputs": [
+          "flight1"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "wgmma.m64n8k16.rs",
+        "inputs": [
+          "flight1",
+          "a2",
+          "b2"
+        ],
+        "outputs": [
+          "flight2"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "wgmma.m64n8k16.rs",
+        "inputs": [
+          "flight2",
+          "a3",
+          "b3"
+        ],
+        "outputs": [
+          "flight3"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "warpgroup.commit",
+        "inputs": [
+          "flight3"
+        ],
+        "outputs": [
+          "committed4"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "warpgroup.wait",
+        "inputs": [
+          "committed4",
+          "a0",
+          "a1",
+          "a2",
+          "a3"
+        ],
+        "outputs": [
+          "acc4"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 128
+        }
+      },
+      {
+        "op": "loop.k.end",
+        "inputs": [
+          "acc4"
+        ],
+        "outputs": [
+          "loop_sum"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "partial.publish",
+        "inputs": [
+          "loop_sum"
+        ],
+        "outputs": [
+          "shared"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "cta.sync",
+        "inputs": [
+          "shared"
+        ],
+        "outputs": [
+          "joined"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 8,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "partial.reduce.warps",
+        "inputs": [
+          "loop_sum",
+          "joined"
+        ],
+        "outputs": [
+          "reduced"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 4,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "bf16.round",
+        "inputs": [
+          "reduced"
+        ],
+        "outputs": [
+          "rounded"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 4,
+          "collective_threads": 32
+        }
+      },
+      {
+        "op": "output.store",
+        "inputs": [
+          "rounded"
+        ],
+        "outputs": [
+          "output"
+        ],
+        "attrs": {},
+        "execution": {
+          "first_warp": 0,
+          "warp_count": 4,
+          "collective_threads": 32
+        }
+      }
+    ],
+    "inputs": [
+      "final.out",
+      "lm_head.weight"
+    ],
+    "outputs": [
+      "head.out"
+    ],
+    "attrs": {
+      "rows": 128256,
+      "cols": 2048,
+      "batch": 1,
+      "residual": false,
+      "role": "head",
+      "warps": 2,
+      "stages": 4,
+      "splits": 1,
+      "in_layout": "row",
+      "out_layout": "row",
+      "weight_layout": "row",
+      "order": "stream",
+      "materialize": "none",
+      "acquire": true,
+      "atom": "wgmma_rs",
+      "a_stages": 2,
+      "a_prefill": 2
+    },
+    "id": 98,
+    "incoming": [
+      {
+        "source": 97,
+        "transport": "pdl"
+      }
+    ],
+    "component_sources": {
+      "packet.init": "copy_sm90_desc.hpp#initialize_barrier",
+      "packet.prefill.expect": "copy_sm90_desc.hpp#set_barrier_transaction_bytes",
+      "packet.prefill.copy": "copy_sm90_tma.hpp#SM90_BULK_COPY_G2S::copy",
+      "accumulator.zero": "inst_dense.py#_emit_inst",
+      "pdl.acquire": "inst_dense.py#_emit_inst",
+      "activation.stage.shared": "cp_async.cuh#cp_async::load<128,kPrefetch>",
+      "copy.commit": "cp_async.cuh#cp_async::commit_group",
+      "copy.wait": "cp_async.cuh#cp_async::wait_group<0>",
+      "activation.publish": "inst_warpgroup.py#lower",
+      "packet.producer.begin": "inst_bulk_ring.py#lower",
+      "packet.slot.acquire": "copy_sm90_desc.hpp#wait_barrier",
+      "packet.expect.bytes": "copy_sm90_desc.hpp#set_barrier_transaction_bytes",
+      "packet.copy.async": "copy_sm90_tma.hpp#SM90_BULK_COPY_G2S::copy",
+      "packet.producer.end": "inst_bulk_ring.py#lower",
+      "loop.k.begin": "inst_dense.py#_emit_inst",
+      "packet.wait.ready": "copy_sm90_desc.hpp#wait_barrier",
+      "packet.read.shared": "inst_bulk_ring.py#lower",
+      "packet.release": "copy_sm90_desc.hpp#arrive_barrier",
+      "decode.weight.fragment": "packed_packet.cuh#packed_packet::fragment",
+      "gmma.descriptor.b": "inst_warpgroup.cuh#b_descriptor",
+      "warpgroup.fence": "mma_sm90_gmma.hpp#warpgroup_arrive",
+      "wgmma.m64n8k16.rs": "mma_sm90_gmma.hpp#SM90::GMMA::MMA_64x8x16_F32BF16BF16_RS::fma",
+      "warpgroup.commit": "mma_sm90_gmma.hpp#warpgroup_commit_batch",
+      "warpgroup.wait": "mma_sm90_gmma.hpp#warpgroup_wait<0>",
+      "loop.k.end": "inst_dense.py#_emit_inst",
+      "partial.publish": "inst_dense.py#_emit_inst",
+      "cta.sync": "inst_dense.py#_emit_inst",
+      "partial.reduce.warps": "inst_dense.py#_emit_inst",
+      "bf16.round": "inst_dense.py#_emit_inst",
+      "output.store": "inst_dense.py#_emit_inst"
+    }
+  },
+  "component_sources": {
+    "copy_sm90_desc.hpp#initialize_barrier": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/copy_sm90_desc.hpp",
+      "symbol": "initialize_barrier",
+      "protocol": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/pipeline/sm90_pipeline.hpp"
+    },
+    "copy_sm90_desc.hpp#set_barrier_transaction_bytes": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/copy_sm90_desc.hpp",
+      "symbol": "set_barrier_transaction_bytes",
+      "protocol": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/pipeline/sm90_pipeline.hpp"
+    },
+    "copy_sm90_tma.hpp#SM90_BULK_COPY_G2S::copy": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/copy_sm90_tma.hpp",
+      "symbol": "SM90_BULK_COPY_G2S::copy",
+      "donor_mainloop": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp"
+    },
+    "inst_dense.py#_emit_inst": {
+      "mode": "project",
+      "source": "llama/inst_dense.py",
+      "symbol": "_emit_inst"
+    },
+    "cp_async.cuh#cp_async::load<128,kPrefetch>": {
+      "mode": "direct",
+      "source": "https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/cp_async.cuh",
+      "symbol": "cp_async::load<128,kPrefetch>",
+      "donor_mainloop": "https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/attention/decode.cuh"
+    },
+    "cp_async.cuh#cp_async::commit_group": {
+      "mode": "direct",
+      "source": "https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/cp_async.cuh",
+      "symbol": "cp_async::commit_group",
+      "donor_mainloop": "https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/attention/decode.cuh"
+    },
+    "cp_async.cuh#cp_async::wait_group<0>": {
+      "mode": "direct",
+      "source": "https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/cp_async.cuh",
+      "symbol": "cp_async::wait_group<0>",
+      "donor_mainloop": "https://github.com/flashinfer-ai/flashinfer/blob/f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd/include/flashinfer/attention/decode.cuh"
+    },
+    "inst_warpgroup.py#lower": {
+      "mode": "project",
+      "source": "llama/inst_warpgroup.py",
+      "symbol": "lower"
+    },
+    "inst_bulk_ring.py#lower": {
+      "mode": "project",
+      "source": "llama/inst_bulk_ring.py",
+      "symbol": "lower"
+    },
+    "copy_sm90_desc.hpp#wait_barrier": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/copy_sm90_desc.hpp",
+      "symbol": "wait_barrier",
+      "protocol": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/pipeline/sm90_pipeline.hpp"
+    },
+    "copy_sm90_desc.hpp#arrive_barrier": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/copy_sm90_desc.hpp",
+      "symbol": "arrive_barrier",
+      "protocol": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/pipeline/sm90_pipeline.hpp"
+    },
+    "packed_packet.cuh#packed_packet::fragment": {
+      "mode": "project",
+      "source": "llama/packed_packet.cuh",
+      "symbol": "packed_packet::fragment"
+    },
+    "inst_warpgroup.cuh#b_descriptor": {
+      "mode": "project",
+      "source": "llama/inst_warpgroup.cuh",
+      "symbol": "b_descriptor"
+    },
+    "mma_sm90_gmma.hpp#warpgroup_arrive": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/mma_sm90_gmma.hpp",
+      "symbol": "warpgroup_arrive",
+      "donor_mainloop": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp"
+    },
+    "mma_sm90_gmma.hpp#SM90::GMMA::MMA_64x8x16_F32BF16BF16_RS::fma": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/mma_sm90_gmma.hpp",
+      "symbol": "SM90::GMMA::MMA_64x8x16_F32BF16BF16_RS::fma",
+      "donor_mainloop": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp"
+    },
+    "mma_sm90_gmma.hpp#warpgroup_commit_batch": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/mma_sm90_gmma.hpp",
+      "symbol": "warpgroup_commit_batch",
+      "donor_mainloop": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp"
+    },
+    "mma_sm90_gmma.hpp#warpgroup_wait<0>": {
+      "mode": "direct",
+      "source": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cute/arch/mma_sm90_gmma.hpp",
+      "symbol": "warpgroup_wait<0>",
+      "donor_mainloop": "https://github.com/NVIDIA/cutlass/blob/098de2a652cf8f00fd70b2df54051c7eccbb855a/include/cutlass/gemm/collective/sm90_mma_tma_gmma_rs_warpspecialized.hpp"
+    }
+  },
+  "resources": {
+    "registers_per_thread": 46,
+    "static_shared_bytes": 33008,
+    "active_cta_bound_per_sm": 4,
+    "cta_threads": 288
+  },
+  "binary": {
+    "name": "dense-c12412c4512fde627ed65ff9.so",
+    "sha256": "2b5100b0d342b497a4113e51394534253ed73c5063f9885d8db4d0fcef9fac2e"
+  }
+}

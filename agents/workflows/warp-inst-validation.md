@@ -2,6 +2,23 @@
 
 Use the same local Hugging Face snapshot, prefix-cache directory, token seed, active batch, context and physical GPU for both measurements. The 1B adapter uses the original head-64 VM schedule in `app/python/llama32_1b/sched.py`. The 8B adapter uses `app/python/llama3/sched.py`. Both run the native physical eight-row tile for each active batch size.
 
+## Searching warp placement and preload timing
+
+For the Hopper warpgroup and bulk-copy options, set `CUTLASS_PATH` to a CUTLASS v4.8.0 checkout, or install the matching headers under the Python environment's `include/`. The JIT checks the CuTe atom and copy-header digests. The existing donor fetcher supplies pinned FlashInfer headers. Set `SNAPSHOT` to the local BF16 Llama checkpoint.
+
+```sh
+W=experiments/warp_factory
+na run python "$W/llama/check_warpgroup.py"
+na run python "$W/inst_evolve.py" --base-catalog "$W/inst-warpgroup-approaches.json" \
+  --model "$SNAPSHOT" --prefix-cache-dir .agentlog/warp-factory-inst/prefix \
+  --run-dir .agentlog/warp-placement --iterations 2 --width 5 --screen 17 \
+  --confirm 31 --holdout 41 --warmup 6 --seed 5241 --order-seed 5251
+```
+
+The same run directory resumes a matching compiler and fixture. To search the ordinary connection and partition catalog together with these families, pass `--catalog "$W/inst-warpgroup-approaches.json"` with the default base catalog. Each round records the CUPTI intervals, PDL overlap, instruction ownership, compiled register and shared-memory usage, and per-replay numerical checks. The two held-out comparisons determine acceptance. To replay a measured screen directly, pass `--proposals "$W/results/inst-warpgroup-h100.json.gz" --study prefill` to `inst_tune.py` with the checkpoint, prefix cache, output, fixture seed, and timing parameters from that study.
+
+## Native comparison
+
 Build the identical native dispatch used for the paired fixtures. The file includes both head dimensions and BLOAD variants.
 
 ```sh

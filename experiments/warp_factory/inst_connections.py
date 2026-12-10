@@ -19,7 +19,7 @@ PUBLISH = {
 
 
 def early_inputs(m, values):
-    if m["kind"] == "dense" and any(i["op"] == "load.weight.packet" for i in m["insts"]):
+    if m["kind"] == "dense" and any(i["op"] in ("load.weight.packet", "weight.prime.packet", "packet.copy.async", "preload.issue") for i in m["insts"]):
         return [j for j, n in enumerate(m["inputs"]) if values[n]["role"] == "weight"]
     if m["kind"] in ("attn_chunk", "attn_scores", "attn_row") and m["attrs"].get("fused_rope"):
         # The current position stays private until acquire. Prior cache positions are immutable.

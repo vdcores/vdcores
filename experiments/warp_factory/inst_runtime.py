@@ -239,7 +239,11 @@ class CompiledProgram:
             inst_dense.compile_many(lists, instruction_lists=lists) if lists else None
         )
         self.libraries = dict(libraries)
+        self.dense_resources = {}
         if self.dense_lib is not None:
+            resources = {s: self.dense_lib.resources(s) for s in lists}
+            self.dense_resources = {str(m["id"]): resources[specs[m["id"]]]
+                                    for m in grouped["dense"] if m["kind"] == "dense"}
             self.libraries["dense"] = self.dense_lib
         codec = packed.build_library() if lists else None
         complete = set()
@@ -302,10 +306,11 @@ class CompiledProgram:
                     None if split or len(data) == 1 else data[1],
                     outputs[1] if spec.argmax_pairs else None,
                     gamma,
+                    next((r["consumer"] for r in macro.get("early_loads", [])), None),
                 )
             )
 
-    def _project(self, spec, weight, x, y, partial_out, residual, pairs, gamma, stream):
+    def _project(self, spec, weight, x, y, partial_out, residual, pairs, gamma, successor_id, stream):
         self.dense_lib.project(
             spec,
             weight,
@@ -315,6 +320,7 @@ class CompiledProgram:
             residual=residual,
             pairs=pairs,
             gamma=gamma,
+            successor=self.buffers.get(("weight_packets", successor_id)),
         )
 
     def _reduce(self, spec, partial_out, y, residual, stream):
