@@ -253,9 +253,9 @@ def place_perception(tasks, vision_end, ctas, motion, clouds, compute_groups=1):
     """Place independent camera and geometry operators up to their first join."""
     if ctas < 2:
         return
-    if compute_groups == 2:
-        # On 132 SMs, 32 geometry CTAs overlap the complete PointNet with
-        # camera encoding. Each selected CTA has two compute warpgroups.
+    if compute_groups == 2 or getattr(runtime.config, "row_sm120", False):
+        # Overlap the complete PointNet with camera encoding. The 32/132
+        # Hopper split gives 46 geometry and 142 camera CTAs on 188 SMs.
         split = min(ctas - 1, max(1, round(ctas * 32 / 132)))
         end = len(tasks)
     elif motion:

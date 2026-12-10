@@ -43,24 +43,30 @@ static __device__ __forceinline__ void run_dae2(
   __kprint("[DAE2 SM %d] Kernel launched with %d threads (%d warps)\n", sm_id, block_threads, block_threads / 32);
 
 
+  // Leave room for SM120's per-block system reservation as well as the row tile.
+  // Later PCs use the same immutable per-SM image in global memory.
+  constexpr int cached_compute_insts = DAE_SM120 ? numInsts - 128 : numInsts;
   const CInst* __restrict__ cinsts;
   const MInst* __restrict__ minsts;
 
   // local datastructures
   if constexpr (dae2LoadInstructions) {
-    __shared__ CInst smem_cinsts[numInsts];
+    __shared__ CInst smem_cinsts[cached_compute_insts];
     // A row image normally contains just Repeat, TmaLoad1D and the restart gate.
-    constexpr int cached_memory_insts = RowProgram ? 8 : numInsts;
+    constexpr int cached_memory_insts = RowProgram || DAE_SM120 ? 8 : numInsts;
     __shared__ MInst smem_minsts[cached_memory_insts];
 
-    for (int i = thread_id; i < numInsts; i += block_threads) {
-      smem_cinsts[i] = compute_instructions[sm_id * numInsts + i];
+    for (int i = thread_id; i < max(cached_compute_insts, cached_memory_insts); i += block_threads) {
+      if (i < cached_compute_insts) smem_cinsts[i] = compute_instructions[sm_id * numInsts + i];
       if (i < cached_memory_insts) smem_minsts[i] = memory_instructions[sm_id * numInsts + i];
     }
 
     cinsts = smem_cinsts;
-    minsts = RowProgram && first_gate >= cached_memory_insts
-                 ? memory_instructions + sm_id * numInsts : smem_minsts;
+    if constexpr (DAE_SM120 && !RowProgram)
+      minsts = memory_instructions + sm_id * numInsts;
+    else
+      minsts = RowProgram && first_gate >= cached_memory_insts
+                   ? memory_instructions + sm_id * numInsts : smem_minsts;
   } else {
     cinsts = compute_instructions + sm_id * numInsts;
     minsts = memory_instructions + sm_id * numInsts;
@@ -198,7 +204,11 @@ static __device__ __forceinline__ void run_dae2(
       bool finish = false;
 
       while (!finish) {
-        inst = cinsts[(pc++) % numInsts];
+        const unsigned address = (pc++) % numInsts;
+        if constexpr (dae2LoadInstructions && cached_compute_insts < numInsts)
+          inst = address < cached_compute_insts ? cinsts[address] : compute_instructions[sm_id * numInsts + address];
+        else
+          inst = cinsts[address];
 
         __cprint("Executing instruction at PC %d: opcode=%04x", pc - 1, inst.opcode);
         dispatch_compute_instruction(
@@ -272,8 +282,9 @@ static __global__ void dae2(const CInst *c, const MInst *m, const CUtensorMap *t
   // Standalone row programs can also use packed camera panels. The startup
   // block barrier in run_dae2 publishes these barriers before the first op.
   row_tasks::initialize_stages();
-  run_dae2<false>(c, m, t, bars, events, nullptr, -1, nullptr, numSlots);
+  run_dae2<false>(c, m, t, bars, events, nullptr, -1, nullptr, physicalSlots);
 }
+
 
 static __global__ void dae2_resident(const CInst *c, const MInst *m, const CUtensorMap *t,
                                      int *bars, uint64_t *events, int *control, int gate, int *device_epoch, int active_slots) {

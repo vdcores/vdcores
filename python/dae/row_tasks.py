@@ -506,7 +506,9 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
                 and len(t.tensors) == 4
                 and store_aligned
             ):
-                width = 128
+                # Twice as many FC1 tiles use more of the Hopper grid at batch one.
+                hopper_mma = runtime.config.row_mma and not runtime.config.row_sm120
+                width = 64 if b == 1 and hopper_mma else 128
         narrow = t.narrow_weight is not None
         if narrow:
             width = t.narrow_weight.size(-1) // 64
@@ -526,6 +528,11 @@ def _linear_maps(tasks, device, records, pointer=torch.Tensor.data_ptr, upload=N
             if narrow
             else (1 if width in (96, 128) else 4 if width == 32 else 3)
         )
+        if runtime.config.row_sm120:
+            if width == 64 or (width == 32 and not narrow):
+                group = 2
+            elif width == 128 and narrow:
+                group = 1
         pooled = t.args[9] == 4
         if pooled:
             group = 2
@@ -639,7 +646,7 @@ class RowProgram:
         if missing:
             raise ValueError(f"rebuild dae.runtime with compute operators {sorted(missing)}")
         with torch.cuda.device(self.device):
-            sms = min(132, torch.cuda.get_device_properties(self.device).multi_processor_count)
+            sms = torch.cuda.get_device_properties(self.device).multi_processor_count
             self.pending = torch.empty(len(tasks), dtype=torch.int32, device=self.device)
             records, self.joins = _pack_records(
                 tasks,
@@ -667,6 +674,9 @@ class RowProgram:
             if steps > 1:
                 launcher.i(LoopC(steps, prefix))
             size = records.dtype.itemsize
+            if runtime.config.row_sm120:
+                # The row instruction owns all eleven slots, from descriptor to tile.
+                slots = runtime.config.physical_slots
             launcher.s(
                 RepeatM.on(len(tasks), (TmaLoad1D(self.records, bytes=size, numSlots=slots), size))
             )

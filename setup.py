@@ -12,7 +12,16 @@ extra_link_args = [
 this_dir = os.path.dirname(os.path.abspath(__file__))
 generated_include_dir = os.path.join(this_dir, "build", "generated")
 sources = [os.path.join(this_dir, "src", "torch_runtime.cu")]
-runtime_obj = os.path.join(this_dir, "runtime.o")
+arch = os.environ.get("DAE_CUDA_ARCH", "90a")
+backend = os.environ.get("DAE_ROW_BACKEND", "mma" if arch == "120" else "wgmma")
+if arch not in ("90a", "120"):
+    raise ValueError("DAE_CUDA_ARCH must be 90a or 120")
+if backend not in ("mma", "wgmma"):
+    raise ValueError("DAE_ROW_BACKEND must be mma or wgmma")
+if arch == "120" and backend != "mma":
+    raise ValueError("SM120 requires the mma row backend")
+object_dir = this_dir if (arch, backend) == ("90a", "wgmma") else os.path.join(this_dir, "build", f"{arch}-{backend}")
+runtime_obj = os.path.join(object_dir, "runtime.o")
 include_dirs = [
     os.path.join(this_dir, "include"),
     os.path.join(this_dir, "include", "dae"),
@@ -34,7 +43,9 @@ setup(
             extra_compile_args={
                 "cxx": ["-O3", "-std=c++20", "-DNDEBUG"],
                 "nvcc": [
-                    '-gencode=arch=compute_90a,code=sm_90a',
+                    f"-gencode=arch=compute_{arch},code=sm_{arch}",
+                    f"-DDAE_ROW_MMA={int(backend == 'mma')}",
+                    f"-DDAE_SM120={int(arch == '120')}",
                     "-O3",
                     "-std=c++20",
                     "-DNDEBUG",

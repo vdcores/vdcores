@@ -2,6 +2,46 @@
 
 The released SigLIP2 policy uses one externally launched, persistent VDCores grid from raw camera observations to robot-base actions and future points. The direct prepared-frame path restarts one static GPU compute program per frame. It includes RNG preparation, Gaussian and depth sampling, RGB-D processing, both encoders, ten Euler steps and output conversion. Each consumer acquires its producers' device counters. An application can choose the threaded callback adapter from commit `4650f4d7` for external I/O. The stream milestone is tagged `uma-resident-ring-v1` (`c42ab3a1`). [Public API](../../../app/python/uma/prepared.py) · [GPU instruction image](../../../app/python/uma/worker.py)
 
+## Warp MMA on H100 and the SM120 port
+
+The released prediction uses the same static VDCores image for both H100 backends. The portable row implementation replaces the Hopper warpgroup matrix instructions in tiled linear and masked attention with warp-level `mma.sync`. Four warps cover 64 rows. Each executes 16 rows and keeps the original FP32 accumulator layout. One `ldmatrix.x4` reads four A registers or two adjacent eight-column B operands. Direct addressing of 16-byte segments in the swizzled shared tiles removes register spills in the large PointNet projection and decoder FC1. The existing camera WMMA, softmax, epilogues and ring restart remain common to both builds. [Row matrix implementation](../../../include/task/row_mma.cuh) · [Build commands](../../../app/python/uma/README.md)
+
+The following warm wall-clock medians used one H100 80 GB HBM3 allocation, the released checkpoint, the recorded sample and ten Euler steps. B1 uses a motion prompt and seed 0. B2 uses a language prompt and seed 7. Released upstream used 21 trials, the camera-batched graph used 51, and each VM used 41. The controls waited for stream completion with the owner stopped. VM trials timed acquisition of a prefilled frame through completed output and release.
+
+| Backend and threads per block | B1 motion, ms | B2 language, ms |
+| --- | ---: | ---: |
+| Released upstream | 319.47 | 362.63 |
+| Camera-batched CUDA Graph, scaled FP16 | 21.48 | 26.09 |
+| VDCores WGMMA, default 384 | 13.65 | 14.68 |
+| VDCores warp MMA, default 384 | 13.67 | 15.74 |
+| VDCores WGMMA, compact 288 | 12.83 | 13.86 |
+| VDCores warp MMA, compact 288 | 13.46 | 14.60 |
+
+The default MMA median increased by 0.10% / 7.22% relative to WGMMA and decreased by 36.37% / 39.68% relative to CUDA Graph. Its p90 was 14.67 / 15.77 ms, compared with 13.67 / 14.74 ms for WGMMA. With one memory warp, MMA latency increased by 4.92% / 5.35% relative to the compact WGMMA kernel. Both default kernels use eight compute warps and the original four memory warps. All four variants run one resident block per SM. With the optional all-TF32 flow decoder, a separate 384-thread H100 comparison measured 19.91 / 19.92 ms for WGMMA and 19.92 / 23.06 ms for warp MMA after selecting a 64-column FC1 tile for batch one. The B2 TF32 fallback carries a larger latency penalty of 15.8%. Both controls passed the recorded output checks.
+
+| Independently instrumented control phase, ms | Upstream B1 / B2 | CUDA Graph B1 / B2 |
+| --- | ---: | ---: |
+| Inputs and EMA | 1.72 / 1.90 | 1.51 / 1.50 |
+| Preprocessing and encoding | 31.24 / 34.86 | 6.91 / 8.48 |
+| Solve call | 284.62 / 319.38 | 11.36 / 14.59 |
+| Output conversion | 2.14 / 2.38 | 1.82 / 1.80 |
+
+| Resident GPU interval, ms | WGMMA 384, B1 / B2 | MMA 384, B1 / B2 |
+| --- | ---: | ---: |
+| Text prefix | 0.19 / 0.17 | 0.19 / 0.16 |
+| Observation and noise | 0.16 / 0.21 | 0.15 / 0.20 |
+| Through vision completion | 2.90 / 3.46 | 2.96 / 3.55 |
+| Remaining geometry and prompt | 1.74 / 0.74 | 2.07 / 0.62 |
+| Decoder masks | 0.06 / 0.08 | 0.06 / 0.07 |
+| Context and ten Euler steps | 7.84 / 10.00 | 8.12 / 10.61 |
+| Output conversion | 0.03 / 0.03 | 0.03 / 0.03 |
+
+Separate instrumented samples have different synchronization from the wall-clock trials. Vision overlaps geometry. At B2 the decoder accounts for about 0.60 ms of the default MMA gap. An instruction trace localized the largest differences to repeated FC1 (about 0.31 ms) and QKV (about 0.19 ms). The original per-element TF32 shared loads gave 28.32 / 33.55 ms. A 32-row, half-width warp tile with a shared accumulator exchange gave 15.74 / 19.92 ms. The 16-row implementation keeps the existing decoder widths and perception split after sweeping 24–88 geometry CTAs. On H100 both workloads passed changed frames, ring wrap, missing sensors and 32 RNG states each. Worst future-point component errors were 0.913 / 0.773 mm. [Accuracy checks](../../../app/python/uma/verify.py)
+
+The RTX PRO 6000 Blackwell **Workstation Edition** has 188 SMs. Compute capability 12.0 allows 99 KiB of opt-in shared memory per block. Its UMA schedule uses 188 resident blocks, each with four compute warps and four memory warps. The overlapping perception phase assigns 142 blocks to camera work and 46 to geometry. At the join, later instructions use the full grid according to their tile counts. This assignment is an offline starting point. [NVIDIA workstation specifications, p. 14](https://www.nvidia.com/content/dam/en-zz/Solutions/design-visualization/quadro-product-literature/pdf/NVIDIA-RTX-Blackwell-PRO-GPU-Architecture-v1_1.pdf#page=14) · [NVIDIA compute capability 12.0 shared-memory limits](https://docs.nvidia.com/cuda/blackwell-tuning-guide/)
+
+SM120 reserves 92 KiB of dynamic shared memory per block. A 4 KiB prefix holds one group of up to 24 operand descriptors. The compute warpgroup reuses the tile workspace between non-inference and inference instructions. Reduced projection K groups and a ten-panel attention slab fit alongside the descriptor. The interpreter caches 384 compute instructions, enough for the folded 348-word released image. Later PCs still address the full 512-word instruction store. The offline check builds the six-pair image, checks the CTA split and reads the actual cubin's shared-memory usage and matrix instruction family. The linked SM120 cubin reports 6,400 static bytes for the resident row entry point. Including 94,208 dynamic bytes, it uses 100,608 bytes, leaving 768 bytes under the 101,376-byte block limit. The standalone VM consumes 100,480 bytes and exposes eleven 8 KiB allocation slots. An H100 build with the workstation resource settings passed the standalone operator checks, a 400-instruction recurrence, 67 resident restarts and both full prediction fixtures on 132 SMs. RTX execution and latency are unmeasured. [Schedule constants](../../../include/dae/context.cuh) · [Offline verification](../../../tests/script/check_uma_sm120.py)
+
 ## Instruction assignment on the 132-SM H100
 
 The UMA worker defaults to two compute warpgroups and four memory warps in one 384-thread block per SM. The original 256-thread layout has one compute warpgroup and four memory warps. The 288-thread alternative uses two compute warpgroups and one dedicated memory warp for the static descriptor program. All three launch once in the external owner. A prepared frame publishes one generation to the restart gate. The two-warpgroup kernels used 6,592 bytes of static shared memory, 212 KiB of dynamic shared memory and 168 registers per thread in the measured build. CUDA verified one resident block per SM. [CUDA launcher](../../../src/runtime.cu) · [Row interpreter](../../../include/dae/dae2.cuh)

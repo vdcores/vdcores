@@ -3,6 +3,7 @@
 import argparse
 
 import torch
+from dae import runtime
 from dae.resident import endpoint_path, serve
 from uma.policy.masked_policy import UMADecoder
 
@@ -59,7 +60,7 @@ def main():
         "--compute-warpgroups",
         type=int,
         choices=(1, 2),
-        default=2,
+        default=1 if getattr(runtime.config, "row_sm120", False) else 2,
         help="compute warpgroups per block, sharing the memory instruction stream",
     )
     parser.add_argument(

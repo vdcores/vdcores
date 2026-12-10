@@ -1,4 +1,4 @@
-# UMA inference on Hopper
+# UMA inference on VDCores
 
 UMA calls the loaded robot policy an *actor*. Its VDCores client accepts camera images, depth, pose and tracked points, plus a motion or language prompt. An external owner launches a persistent grid once on the same GPU. It uses the full grid for observation processing, encoding, flow inference and conversion back to the robot base frame.
 
@@ -11,7 +11,9 @@ python -m pip install -e ../UMA
 make pyext DAE_COMPUTE_OPS_FILE=app/python/uma/compute_ops.txt
 ```
 
-The UMA owner defaults to one 384-thread block per SM. Two compute warpgroups take distinct tiles of each instruction and share the four VM memory warps. Use `--compute-warpgroups 1` for the original 256-thread layout. With two compute warpgroups, `--memory-warps 1` selects a 288-thread block whose memory warp executes the row program’s descriptor loads, repeat and restart. Both memory layouts use the same ring, instruction image and per-block dependency publication. Use `--sms` to select fewer SMs and `--arena-mib` to size the workspace.
+The default H100 build uses WGMMA. To build the UMA instruction set with warp-level FP16 and TF32 MMA on H100, run `make pyext DAE_ROW_BACKEND=mma`. For the RTX PRO 6000 Blackwell Workstation Edition, cross-build with `make pyext DAE_CUDA_ARCH=120`. Both MMA targets select the UMA operator manifest by default. Each build installs one target into the current Python environment. With the SM120 build installed, `PYTHONPATH=. python tests/script/check_uma_sm120.py` checks the full instruction image, CTA assignment and linked cubin's shared-memory footprint without launching a GPU. It requires the upstream UMA package and CUDA's `cuobjdump` on PATH.
+
+On H100 the UMA owner defaults to one 384-thread block per SM. Two compute warpgroups take distinct tiles of each instruction and share the four VM memory warps. Use `--compute-warpgroups 1` for the original 256-thread layout. With two compute warpgroups, `--memory-warps 1` selects a 288-thread block whose memory warp executes the row program’s descriptor loads, repeat and restart. Both memory layouts use the same ring, instruction image and per-block dependency publication. The SM120 owner uses one compute warpgroup and the four VM memory warps in a 256-thread block on each SM. Use `--sms` to select fewer SMs and `--arena-mib` to size the workspace.
 
 ```sh
 python -m app.python.uma.worker

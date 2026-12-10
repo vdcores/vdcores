@@ -6,6 +6,13 @@
 #include <cuda/barrier>
 #include <cuda/ptx>
 
+#ifndef DAE_SM120
+#define DAE_SM120 0
+#endif
+#ifndef DAE_ROW_MMA
+#define DAE_ROW_MMA 0
+#endif
+
 // features
 constexpr bool dae2EnableLooping = true;
 constexpr bool dae2EnableGroup = true;
@@ -13,8 +20,18 @@ constexpr bool dae2BlockingStore = false;
 constexpr bool dae2LoadInstructions = true;
 
 static constexpr int slotSizeKb = 8;
-static constexpr int numSlots = 24;
-static constexpr int rowDescriptorSlots = 2;
+// The allocator interprets requests >= numSlots as special slot IDs.
+// On SM120 an eleven-slot request is ordinary; only those eleven physical
+// slots are enabled in the initial availability mask.
+static constexpr int numSlots = DAE_SM120 ? 12 : 24;
+static constexpr int physicalSlots = DAE_SM120 ? 11 : numSlots;
+static constexpr int rowDescriptorGroup = 24;
+static constexpr int rowDescriptorSlots = DAE_SM120 ? 1 : 2;
+// The UMA memory instruction fetches at most 24 descriptors of 160 bytes.
+// With one outstanding load, the second half of slot zero is tile workspace.
+static constexpr int rowScratchOffset = DAE_SM120 ? 4096 : rowDescriptorSlots * slotSizeKb * 1024;
+static constexpr int rowSingleShared = (DAE_SM120 ? 92 : 202) * 1024;
+static constexpr int rowAttentionPanels = DAE_SM120 ? 10 : 11;
 static constexpr int rowCounterShards = 16;
 static constexpr int rowScratchSlots = 12;
 // Private tile workspace per compute warpgroup, including its 1 KiB alignment.

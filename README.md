@@ -46,7 +46,7 @@ python app/python/llama3/sched.py -N 256 "Write a hello world in Python."
 Notes:
 
 - A clean environment with CUDA 13.0 is recommended. If you are setting up from scratch, use [`setup.sh`](setup.sh) as the reference.
-- The build is currently configured for `sm_90a` in [`Makefile`](Makefile) and [`setup.py`](setup.py), so only Hopper-class GPUs are currently supported.
+- The default build targets Hopper (`sm_90a`). The UMA row-operator manifest also has a warp-MMA target for offline compilation to `sm_120`. See the [UMA build instructions](app/python/uma/README.md).
 - The Python extension is packaged as `dae` and links [`src/torch_runtime.cu`](src/torch_runtime.cu) with [`src/runtime.cu`](src/runtime.cu) via `runtime.o`.
 
 ## UMA flow-matching inference

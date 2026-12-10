@@ -55,8 +55,9 @@ cudaError_t launch_resident(int sms, size_t shared, CInst *c, MInst *m, CUtensor
   const auto kernel = direct_loads ? dae2_resident_rows_compact : wide ? dae2_resident_rows_wide : row_groups ? dae2_resident_rows : dae2_resident;
   const int threads = direct_loads ? 288 : wide ? numThreads + 128 : numThreads;
 
-  // Two standard descriptor slots precede the row operators' aligned tile scratch.
-  constexpr size_t row_min_shared = (rowDescriptorSlots + rowScratchSlots) * slotSizeKb * 1024 + 2048;
+  constexpr size_t row_min_shared = DAE_SM120 ? rowSingleShared :
+      (rowDescriptorSlots + rowScratchSlots) * slotSizeKb * 1024 + 2048;
+  if (DAE_SM120 && wide) return cudaErrorInvalidConfiguration;
   if (row_groups && shared < (wide ? rowWideShared : row_min_shared)) return cudaErrorInvalidConfiguration;
   auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
   if (status != cudaSuccess) return status;

@@ -161,6 +161,16 @@ def main():
     clipped.combine(x, velocity, y, mask, 0.25, value_clip=(-2.0, 2.0))
     RowProgram(clipped.tasks).launch()
     torch.testing.assert_close(y, torch.where(mask[..., None], x + 0.25 * velocity.clamp(-2, 2), x))
+    if runtime.config.row_sm120:
+        # Cross the 384-word shared cache and execute the tail of the same image.
+        one = torch.ones(1, 1, 8, device=device)
+        total = torch.zeros_like(one)
+        long_image = RowTasks()
+        for _ in range(400):
+            long_image.combine(total, one, total)
+        RowProgram(long_image.tasks).launch()
+        torch.testing.assert_close(total, 400 * one, rtol=0, atol=0)
+
     print("Row VM matches PyTorch over two launches, three steps and two batch elements.")
 
 

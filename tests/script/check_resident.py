@@ -383,5 +383,6 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         owner(sys.argv[1], *(int(arg) for arg in sys.argv[2:]))
     else:
-        for groups, memory_warps in ((1, 4), (2, 4), (2, 1)):
+        shapes = ((1, 4),) if runtime.config.row_sm120 else ((1, 4), (2, 4), (2, 1))
+        for groups, memory_warps in shapes:
             check_grid(groups, memory_warps)

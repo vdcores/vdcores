@@ -93,7 +93,7 @@ class ResidentGrid:
         self.frontend, self.suffix = list(frontend), list(suffix)
         sections = [self.frontend, self.prefix, self.body, self.suffix]
         branch_prefix = bool(frontend and prefix)
-        self.group = min(24, max(map(len, sections)))
+        self.group = min(runtime.config.row_descriptor_group, max(map(len, sections)))
         folded = frontend_segments(self.frontend, self.group)
         self.front_chunks = [
             len(block) for block, count in folded for _ in range(count)
@@ -178,6 +178,7 @@ class ResidentGrid:
         self.epoch = 0
         self.info = {
             "row_abi": ROW_ABI,
+            "row_sm120": runtime.config.row_sm120,
             "prefix": self.prefix,
             "prefix_pc": self.prefix_pc,
             "body_pc": self.body_pc,
@@ -204,7 +205,7 @@ class ResidentGrid:
         self.stream = torch.cuda.Stream()
         torch.cuda.synchronize()
         launch = runtime.start_resident_rows
-        shared = builder.smem_size
+        shared = runtime.config.row_single_shared_bytes
         if compute_groups == 2:
             launch = runtime.start_resident_rows_wide
             shared = runtime.config.row_wide_shared_bytes
@@ -260,6 +261,8 @@ def serve(
     sms = sms or physical_sms
     if not 0 < sms <= physical_sms:
         raise ValueError(f"resident grid requested {sms} blocks for {physical_sms} SMs")
+    if runtime.config.row_sm120 and compute_groups != 1:
+        raise ValueError("the SM120 row schedule fits one compute warpgroup per block")
     if compute_groups not in (1, 2):
         raise ValueError("a resident block supports one or two compute warpgroups")
     if memory_warps not in (1, 4) or (memory_warps == 1 and compute_groups != 2):
@@ -347,7 +350,8 @@ class ResidentClient:
     def __init__(self, path=None):
         self.path = str(path or endpoint_path())
         self.ring, self.info = host.HostRing.attach(self.path)
-        if self.info.get("row_abi") != ROW_ABI:
+        if (self.info.get("row_abi") != ROW_ABI
+                or self.info.get("row_sm120", False) != runtime.config.row_sm120):
             raise ValueError(
                 "restart the resident owner with the matching row descriptor ABI"
             )

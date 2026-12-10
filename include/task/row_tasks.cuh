@@ -5,6 +5,7 @@
 #include <cute/tensor.hpp>
 #include <math_constants.h>
 #include <mma.h>
+#include "row_mma.cuh"
 
 namespace row_tasks {
 
@@ -40,6 +41,9 @@ struct alignas(16) Task {
   template <class T = float> __device__ T *ptr(int i) const { return static_cast<T *>(p[i]); }
 };
 static_assert(sizeof(Task) == 160);
+static_assert(rowDescriptorGroup * sizeof(Task) <= rowScratchOffset);
+// Worst-case base alignment, descriptor prefix and 86 KiB camera workspace.
+static_assert(!DAE_SM120 || 1023 + rowScratchOffset + sizeof(Task) + 86 * 1024 <= rowSingleShared);
 
 // Logical indexing matches PyTorch views, including pitched crops, storage
 // offsets and broadcast batches. Contiguous operands use a single pointer load.
@@ -386,8 +390,8 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
       for (int j = 0; j < stages && j < chunks; ++j)
         load_operand_pair<N>(t, tiles + j * panel, bar + j, b, row, col, j * depth);
     clear(accum);
-    warpgroup_fence_operand(accum);
-    warpgroup_arrive();
+    row_mma_fence(accum);
+    row_mma_arrive();
     for (int pair = 0; pair < chunks; pair += 2) {
 #pragma unroll
       for (int lane = 0; lane < 2; ++lane) {
@@ -401,10 +405,9 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
         auto a = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile)), layout);
         auto w = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(tile + values)),
                              weight_layout);
-        gemm(mma, accum, thr.partition_fragment_A(a), thr.partition_fragment_B(w), accum);
+        row_gemm(mma, thr, a, w, accum);
       }
-      warpgroup_commit_batch();
-      warpgroup_wait<0>();
+      row_mma_finish();
       if (row_thread() == 0) {
 #pragma unroll
         for (int lane = 0; lane < 2; ++lane) {
@@ -416,7 +419,7 @@ template <int N> __device__ inline void linear_tma(const Task &t, float *scratch
         }
       }
     }
-    warpgroup_fence_operand(accum);
+    row_mma_fence(accum);
     if (t.a[9])
       write_panels<N>(t, accum, b, row, col, tiles);
     else
@@ -552,8 +555,8 @@ __device__ __noinline__ void linear_grouped(const Task &t, float *scratch) {
     };
     load(0);
     clear(accum);
-    warpgroup_fence_operand(accum);
-    warpgroup_arrive();
+    row_mma_fence(accum);
+    row_mma_arrive();
     for (int i = 0; i < count; ++i) {
       if (i + 1 < count)
         load(i + 1);
@@ -566,12 +569,11 @@ __device__ __noinline__ void linear_grouped(const Task &t, float *scratch) {
         auto a = make_tensor(make_smem_ptr(reinterpret_cast<tfloat32_t *>(base + j * ap)), la);
         auto w = make_tensor(
             make_smem_ptr(reinterpret_cast<tfloat32_t *>(base + Group * ap + j * wp)), lw);
-        gemm(mma, accum, thr.partition_fragment_A(a), thr.partition_fragment_B(w), accum);
+        row_gemm(mma, thr, a, w, accum);
       }
-      warpgroup_commit_batch();
-      warpgroup_wait<0>();
+      row_mma_finish();
     }
-    warpgroup_fence_operand(accum);
+    row_mma_fence(accum);
     if constexpr (Pool)
       write_neighbor_max<N>(t, accum, b, row, col, tiles);
     else if constexpr (N == 96)
@@ -781,8 +783,8 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
     };
     load(0);
     clear(accum);
-    warpgroup_fence_operand(accum);
-    warpgroup_arrive();
+    row_mma_fence(accum);
+    row_mma_arrive();
     for (int i = 0; i < count; ++i) {
       if (i + 1 < count)
         load(i + 1);
@@ -795,12 +797,11 @@ __device__ __noinline__ void linear_half_grouped(const Task &t, float *scratch) 
         auto a = make_tensor(make_smem_ptr(reinterpret_cast<half_t *>(base + j * ap)), la);
         auto w =
             make_tensor(make_smem_ptr(reinterpret_cast<half_t *>(base + Group * ap + j * wp)), lw);
-        gemm(mma, accum, thr.partition_fragment_A(a), thr.partition_fragment_B(w), accum);
+        row_gemm(mma, thr, a, w, accum);
       }
-      warpgroup_commit_batch();
-      warpgroup_wait<0>();
+      row_mma_finish();
     }
-    warpgroup_fence_operand(accum);
+    row_mma_fence(accum);
     if constexpr (Vision) {
       write_vision_half<N>(t, accum, row, col);
     } else {
@@ -965,7 +966,7 @@ __device__ __noinline__ void token_input_projection(const Task &t) {
 
 __device__ inline void linear(const Task &t, float *scratch) {
   if (t.a[9] == 6) return token_input_projection(t);
-  if (t.a[14] & 4096) return linear_half_grouped<64, 3, true>(t, scratch);
+  if (t.a[14] & 4096) return linear_half_grouped<64, DAE_SM120 ? 2 : 3, true>(t, scratch);
   if (t.a[9] == 4) return linear_grouped<64, 2, true>(t, scratch);
   if (t.a[9] && !t.a[12] && t.a[1] % 64 && t.rank() == 0) {
     int pad = 64 - t.a[1] % 64, width = t.a[3];
@@ -988,11 +989,11 @@ __device__ inline void linear(const Task &t, float *scratch) {
     else if (t.a[12] == 96)
       linear_half_grouped<96, 2>(t, scratch);
     else if (t.a[12] == 128)
-      linear_half_grouped<128, 2>(t, scratch);
+      linear_half_grouped<128, DAE_SM120 ? 1 : 2>(t, scratch);
     else if (t.a[12] == 32)
       linear_half_grouped<32, 3>(t, scratch);
     else
-      linear_half_grouped<64, 3>(t, scratch);
+      linear_half_grouped<64, DAE_SM120 ? 2 : 3>(t, scratch);
   } else if (t.a[3] <= 16)
     linear_skinny(t);
   else if (t.a[1] < 32 && !t.p[4])
@@ -1002,9 +1003,9 @@ __device__ inline void linear(const Task &t, float *scratch) {
   else if (t.a[12] == 128)
     linear_grouped<128, 1>(t, scratch);
   else if (t.a[14] && t.a[12] == 32)
-    linear_grouped<32, 4>(t, scratch);
+    linear_grouped<32, DAE_SM120 ? 2 : 4>(t, scratch);
   else if (t.a[14])
-    linear_grouped<64, 3>(t, scratch);
+    linear_grouped<64, DAE_SM120 ? 2 : 3>(t, scratch);
   else if (t.a[12] == 32)
     linear_tma<32>(t, scratch);
   else if (t.p[4])
@@ -1472,12 +1473,11 @@ __device__ inline void attention_tiled(const Task &t, float *scratch) {
         group_sync();
       }
       clear(dots);
-      warpgroup_fence_operand(dots);
-      warpgroup_arrive();
-      gemm(qk, dots, qthr.partition_fragment_A(sq), qthr.partition_fragment_B(key), dots);
-      warpgroup_commit_batch();
-      warpgroup_wait<0>();
-      warpgroup_fence_operand(dots);
+      row_mma_fence(dots);
+      row_mma_arrive();
+      row_gemm(qk, qthr, sq, key, dots);
+      row_mma_finish<false>();
+      row_mma_fence(dots);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         int r = row + 8 * j;
@@ -1532,16 +1532,15 @@ __device__ inline void attention_tiled(const Task &t, float *scratch) {
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         group_sync();
       } else
-        warpgroup_fence_operand(words);
-      warpgroup_fence_operand(out);
-      warpgroup_arrive();
+        row_mma_fence(words);
+      row_mma_fence(out);
+      row_mma_arrive();
       if constexpr (Indexed)
-        gemm(pv, out, registers, vthr.partition_fragment_B(value), out);
+        row_gemm<true>(pv, vthr, registers, value, out);
       else
-        gemm(pv, out, vthr.partition_fragment_A(prob), vthr.partition_fragment_B(value), out);
-      warpgroup_commit_batch();
-      warpgroup_wait<0>();
-      warpgroup_fence_operand(out);
+        row_gemm(pv, vthr, prob, value, out);
+      row_mma_finish<false>();
+      row_mma_fence(out);
       group_sync();
     }
 #pragma unroll
@@ -1588,7 +1587,7 @@ __device__ __noinline__ void attention_half(const Task &t, float *scratch) {
   constexpr int panel = 2048;
   int rows = t.a[1], qt = (rows + 63) / 64, heads = t.a[2], kt = t.a[14],
       maskrows = (rows + 15) / 16 * 16;
-  half_t *sk = s + panel, *sv = sk + 11 * panel;
+  half_t *sk = s + panel, *sv = sk + rowAttentionPanels * panel;
   auto &state = row_stages();
   auto *bar = state.bar + 2;
   auto sq = make_tensor(make_smem_ptr(s), lq);
@@ -1619,9 +1618,9 @@ __device__ __noinline__ void attention_half(const Task &t, float *scratch) {
     bool first = true;
     for (unsigned left = flags.x; left; first = false) {
       unsigned slab = left;
-      if (__popc(left) > 11) {
+      if (__popc(left) > rowAttentionPanels) {
 #pragma unroll
-        for (int j = 0; j < 11; ++j)
+        for (int j = 0; j < rowAttentionPanels; ++j)
           left &= left - 1;
         slab ^= left;
       } else
@@ -1650,12 +1649,11 @@ __device__ __noinline__ void attention_half(const Task &t, float *scratch) {
         int col = __ffs(remaining) - 1;
         auto key = make_tensor(make_smem_ptr(sk + slot * panel), lq);
         clear(dots);
-        warpgroup_fence_operand(dots);
-        warpgroup_arrive();
-        gemm(qk, dots, qthr.partition_fragment_A(sq), qthr.partition_fragment_B(key), dots);
-        warpgroup_commit_batch();
-        warpgroup_wait<0>();
-        warpgroup_fence_operand(dots);
+        row_mma_fence(dots);
+        row_mma_arrive();
+        row_gemm(qk, qthr, sq, key, dots);
+        row_mma_finish<false>();
+        row_mma_fence(dots);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
           int r = q0 + row + j * 8;
@@ -1701,13 +1699,12 @@ __device__ __noinline__ void attention_half(const Task &t, float *scratch) {
           }
         }
         auto value = make_tensor(make_smem_ptr(sv + slot * panel), lv);
-        warpgroup_fence_operand(words);
-        warpgroup_fence_operand(out);
-        warpgroup_arrive();
-        gemm(pv, out, probs, vthr.partition_fragment_B(value), out);
-        warpgroup_commit_batch();
-        warpgroup_wait<0>();
-        warpgroup_fence_operand(out);
+        row_mma_fence(words);
+        row_mma_fence(out);
+        row_mma_arrive();
+        row_gemm<true>(pv, vthr, probs, value, out);
+        row_mma_finish<false>();
+        row_mma_fence(out);
       }
       group_sync();
     }
@@ -1864,7 +1861,7 @@ __device__ inline void execute(void *smem, M2C &in, C2M &free, const CInst &inst
     timeline[3 * blockIdx.x + 1] = cuda::ptx::get_sreg_globaltimer();
   auto *scratch = reinterpret_cast<char *>(t + 1);
   if (t->p[9])
-    scratch = static_cast<char *>(get_slot_address(smem, rowDescriptorSlots)) +
+    scratch = static_cast<char *>(smem) + rowScratchOffset +
               compute_group() * rowScratchStride + sizeof(Task);
   if (t->a[0] && (!(flags & 2) || row_binding_reload()))
     work(*t, reinterpret_cast<float *>(scratch));

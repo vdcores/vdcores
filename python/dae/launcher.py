@@ -214,7 +214,7 @@ class ResourceGroup:
 
 class Launcher:
     def __init__(self, num_sms : int = 1, device = 'cuda'):
-        self.smem_size = 202 * 1024 # 202 KB
+        self.smem_size = config.row_single_shared_bytes
         self.num_sms = num_sms
         self.device = device
 

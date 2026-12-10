@@ -252,8 +252,9 @@ int py_launch_dae(
 ) {
   if constexpr (!Cooperative) set_persistent_cache();
 
-  // fixed for H100 for now
-  TORCH_CHECK(num_sms >= 0 && num_sms <= 132, "num_sms out of range");
+  int max_sms = 0;
+  auto status = cudaDeviceGetAttribute(&max_sms, cudaDevAttrMultiProcessorCount, compute_insts_bytes.get_device());
+  TORCH_CHECK(status == cudaSuccess && num_sms > 0 && num_sms <= max_sms, "num_sms out of range");
 
   // Make sure we run on the right device/stream
   auto cinst = check_tensor_ptr<CInst>(compute_insts_bytes, "compute_insts_bytes");
@@ -490,7 +491,7 @@ template <int RowGroups, bool DirectLoads = false> static void start_resident(in
               "invalid resident grid or gate");
   TORCH_CHECK(epoch.is_cuda() && epoch.numel() == (RowGroups ? 2 : 1) && epoch.scalar_type() == torch::kInt32,
               "invalid resident device counters");
-  TORCH_CHECK(active_slots > 0 && active_slots <= (RowGroups ? rowDescriptorSlots : numSlots), "invalid descriptor slot count");
+  TORCH_CHECK(active_slots > 0 && active_slots <= (RowGroups ? rowDescriptorSlots : physicalSlots), "invalid descriptor slot count");
   int *mapped;
   cuda_check(cudaHostGetDevicePointer(&mapped, host_control(mailbox), 0));
   TORCH_CHECK(events.device().is_cpu() && events.is_pinned() && events.is_contiguous() &&
@@ -605,6 +606,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   auto config = m.def_submodule("config", "DAE2 Configuration Constants");
   config.attr("slot_size") = slotSizeKb * 1024;
   config.attr("num_slots") = numSlots;
+  config.attr("physical_slots") = physicalSlots;
+  config.attr("row_sm120") = bool(DAE_SM120);
+  config.attr("row_mma") = bool(DAE_ROW_MMA);
+  config.attr("row_single_shared_bytes") = rowSingleShared;
+  config.attr("row_descriptor_group") = rowDescriptorGroup;
   config.attr("row_descriptor_slots") = rowDescriptorSlots;
   config.attr("row_wide_shared_bytes") = rowWideShared;
   config.attr("row_scratch_slots") = rowScratchSlots;
