@@ -52,7 +52,9 @@ def bind_cut(m):
 def check_operands(m):
     bindings=bind_cut(m)
     for inst in m["insts"]:
-        if inst.get("attrs"):
+        attrs=inst.get("attrs",{})
+        allowed={"stage_norm"} if inst["op"]=="norm_apply" else set()
+        if attrs.keys()-allowed:
             raise ValueError(f"Unsupported operand modifier at {inst['op']}")
         fi,fo=FORMALS[inst["op"]]
         for formal,actual in zip((*fi,*fo),(*inst["inputs"],*inst["outputs"]),strict=True):

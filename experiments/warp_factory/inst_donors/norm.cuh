@@ -49,13 +49,20 @@ template<int H, int N> struct Norm {
         __syncthreads();
         return flashinfer::math::rsqrt(scratch[0]/float(H)+eps);
     }
-    template<int B,bool Fragments> __device__ void apply(const BF* gamma,float inv,BF* out,int b) {
+    template<int B,bool Fragments,bool StageNorm=false> __device__ void apply(const BF* gamma,float inv,BF* out,int b) {
 #pragma unroll
         for(int r=0;r<rounds;++r) if(column(r)<H) {
             Vec w,y;
             w.load(gamma+column(r));
 #pragma unroll
-            for(int j=0;j<V;++j) y[j]=float(x[r][j])*inv*float(w[j]);
+            for(int j=0;j<V;++j) {
+                if constexpr (StageNorm) {
+                    BF normalized=__float2bfloat16_rn(float(x[r][j])*inv);
+                    y[j]=__hmul_rn(normalized,w[j]);
+                } else {
+                    y[j]=float(x[r][j])*inv*float(w[j]);
+                }
+            }
             if constexpr (!Fragments) y.store(out+b*H+column(r));
             else {
 #pragma unroll

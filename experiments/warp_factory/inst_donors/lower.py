@@ -31,7 +31,9 @@ def pointwise_instructions(macro):
         regs[name]=f"r{len(regs)}"
         code.append(f"flashinfer::vec_t<BF,8> {regs[name]};{regs[name]}.load(p{index}+base);")
     arities={"silu":1,"mul":2,"residual_add":2}
-    for inst in macro["insts"]:
+    for pos,inst in enumerate(macro["insts"]):
+        if pos in macro["attrs"].get("await_tokens",()):
+            code.append("__syncwarp(__activemask());")
         op=inst["op"]
         if op not in arities or len(inst["inputs"])!=arities[op] or len(inst["outputs"])!=1:
             raise ValueError(f"Unsupported pointwise instruction {inst}")
@@ -44,6 +46,8 @@ def pointwise_instructions(macro):
         operands=",".join(f"{r}[i]" for r in src)
         expr=f"wf_inst::{op}({operands})"
         code += [f"flashinfer::vec_t<BF,8> {reg};","#pragma unroll",f"for(int i=0;i<8;++i) {reg}[i]={expr};"]
+        if pos in macro["attrs"].get("publish_tokens",()):
+            code += ["#pragma unroll",f'for(int i=0;i<8;++i) asm volatile("" :: "h"(__bfloat16_as_ushort({reg}[i])) : "memory");']
     for index,name in enumerate(macro["outputs"],len(macro["inputs"])):
         code.append(f"{regs[name]}.store(p{index}+base);")
     return code
@@ -90,6 +94,10 @@ def emit(macro, model, batch, context):
         if k!="norm_apply":
             body.append(f"__shared__ float scratch[{n//32}];")
         eps=format(float(model["eps"]),".16e")+"f"
+        rounding=next((i.get("attrs",{}) for i in macro["insts"] if i["op"]=="norm_apply"),{})
+        if "stage_norm" in attrs and "stage_norm" in rounding and attrs["stage_norm"]!=rounding["stage_norm"]:
+            raise ValueError("Conflicting norm_apply rounding requirements")
+        stage=str(bool(rounding.get("stage_norm",attrs.get("stage_norm",False)))).lower()
         if k=="norm_reduce":
             sig[-1]="float*"
         if k=="norm_apply":
@@ -103,7 +111,7 @@ def emit(macro, model, batch, context):
                     "norm_load":f"a.load({'embedding_row' if embed else row});",
                     "norm_sumsq":"float sum=a.sumsq();",
                     "norm_reduce":f"float inv=a.reduce(sum,scratch,{eps});",
-                    "norm_apply":f"a.apply<{B},{str(fragments).lower()}>({gamma},inv,p{nin+nout-1},b);"}
+                    "norm_apply":f"a.apply<{B},{str(fragments).lower()},{stage}>({gamma},inv,p{nin+nout-1},b);"}
         for op in ops:
             body.append(statements[op])
             if embed and op=="norm_load":

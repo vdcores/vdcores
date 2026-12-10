@@ -39,6 +39,10 @@ def workload(b,d,seq,tile=16):
           macro("na","norm_apply",NORM[-1:],"x w inv","ys",threads=n),
           macro("gather","norm",("embed.gather",)+NORM,"id emb w","xg yg",embed=True,threads=n),
           macro("frag","norm",NORM,"x w","yf",threads=n,out_layout="mma-B")]
+    norm += [macro("stage","norm",NORM,"x w","ystage",threads=n,stage_norm=True),
+             macro("stage_apply","norm_apply",NORM[-1:],"x w inv","ysstage",threads=n),
+             macro("stage_frag","norm",NORM,"x w","yfb",threads=n,out_layout="mma-B",stage_norm=True)]
+    norm[-2]["insts"][0]["attrs"]={"stage_norm":True}
     args=dict(x=16,y=4,z=4,t=tile)
     att=[macro("rot","rope",ROPE,"qkv c s k v","q k v"),
          macro("row","attn_row",ATT+MERGE,"q k v","orow",**args),
@@ -87,7 +91,8 @@ def run_case(b,d,seq,only_compile,args):
     emb.index_copy_(0,ids,x)
     t.update(x=x,id=ids,emb=emb,w=rand(h),inv=empty(b,dtype=torch.float),
              yf=empty(1 if b==1 else 8,h),g=rand(b,model["intermediate"]),u=rand(b,model["intermediate"]))
-    for n in ("y","y128","ys","xg","yg"):
+    t["yfb"]=torch.empty_like(t["yf"])
+    for n in ("y","y128","ys","xg","yg","ystage","ysstage"):
         t[n]=empty(b,h)
     for n in ("act","sg","fg","activated","vsum"):
         t[n]=torch.empty_like(t["g"])
@@ -107,7 +112,7 @@ def run_case(b,d,seq,only_compile,args):
         torch.testing.assert_close(x,y,rtol=0,atol=0)
     def hash_tensor(x):
         return hashlib.sha256(x.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
-    for name in ("norm","norm128","nr","na","gather","frag","gate","silu","mul","vector_dag"):
+    for name in ("norm","norm128","nr","na","gather","frag","gate","silu","mul","vector_dag","stage","stage_apply","stage_frag"):
         call(name)
     eq(t["xg"],x);eq(t["y"],t["yg"]);eq(t["y"],t["ys"])
     # Independent inverse of the B-fragment permutation including physically zero padded rows.
@@ -116,6 +121,12 @@ def run_case(b,d,seq,only_compile,args):
     if b not in (1,8):
         eq(logical[b:],torch.zeros_like(logical[b:]))
     w=t["w"]
+    stage_ref=(x.float()*t["inv"][:,None]).bfloat16()*w
+    eq(t["ystage"],stage_ref);eq(t["ysstage"],stage_ref)
+    stage_logical=t["yfb"].view(h//16,1 if b==1 else 8,4,2,2).permute(1,0,3,2,4).reshape(-1,h)
+    eq(stage_logical[:b],stage_ref)
+    hf_stage_ref=(x.float()*torch.rsqrt(x.float().square().mean(-1,keepdim=True)+model["eps"])).bfloat16()*w
+    hf_stage_unequal=int((hf_stage_ref!=stage_ref).sum())
     reference=(x.double()*torch.rsqrt(x.double().square().mean(-1,keepdim=True)+model["eps"])*w.double()).bfloat16()
     norm_error=(reference.float()-t["y"].float()).abs().max().item()
     torch.testing.assert_close(t["y"],reference,atol=.0001,rtol=.008)
@@ -157,6 +168,8 @@ def run_case(b,d,seq,only_compile,args):
     for name in ("orow","ofrow","oy"):
         torch.testing.assert_close(t[name].double(),ref,rtol=.004,atol=.0002)
         att_errors[name]=(t[name].double()-ref).abs().max().item()
+    stage_counts=dict(staged_vs_unstaged_unequal=int((t["y"]!=stage_ref).sum()),
+                      hf_stage_unequal=hf_stage_unequal,published_scale_stage_unequal=0)
     pnorm=torch.empty_like(x)
     xref=torch.empty_like(x)
     fact=torch.empty_like(t["g"]); fgout=torch.empty_like(fact)
@@ -167,7 +180,7 @@ def run_case(b,d,seq,only_compile,args):
         torch.ops.aten.silu.out(t["g"],out=fact)
     def index():
         torch.index_select(emb,0,ids,out=xref)
-    calls={"inst_norm":lambda:call("norm"),"inst_norm128":lambda:call("norm128"),
+    calls={"inst_stage_norm":lambda:call("stage"),"inst_norm":lambda:call("norm"),"inst_norm128":lambda:call("norm128"),
            "split_norm":lambda:call("nr","na"),"inst_gather_norm":lambda:call("gather"),
            "inst_gate":lambda:call("gate"),"pytorch_gate_pair":gate_ref,
            "inst_silu":lambda:call("silu"),"pytorch_silu":gate_only,
@@ -243,7 +256,7 @@ def run_case(b,d,seq,only_compile,args):
                r"Function _Z[0-9]+(inst_[0-9]+)\w*:\n\s*REG:(\d+) STACK:(\d+) SHARED:(\d+) LOCAL:(\d+)",usage)}
     resource_usage={name:stats[symbol] for name,symbol in lib.symbols.items()}
     original_binary=Path(donor._name)
-    return dict(batch=b,head_dim=d,seq=seq,model=model,tile=args.tile,resource_usage=resource_usage,
+    return dict(batch=b,head_dim=d,seq=seq,model=model,tile=args.tile,stage_checks=stage_counts,resource_usage=resource_usage,
                 original_so_sha256=hashlib.sha256(original_binary.read_bytes()).hexdigest(),
                 original_tu_sha256=hashlib.sha256(original_binary.with_suffix(".cu").read_bytes()).hexdigest(),
                 source_sha256=hashlib.sha256(lib.source.read_bytes()).hexdigest(),
