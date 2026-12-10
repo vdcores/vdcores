@@ -34,6 +34,7 @@ def shared_prefix(directory, snapshot, ids, layers):
     BF16 prefill can select different reductions. Materialization, transport
     and the digest run outside the step timer.
     """
+    layers = tuple(layers)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     inputs = hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
@@ -51,9 +52,11 @@ def shared_prefix(directory, snapshot, ids, layers):
     record = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
     if record["snapshot"] != snapshot or record["inputs"] != inputs:
         raise ValueError(f"Wrong checkpoint or request IDs in {path}")
-    shape = (ids.size(0), 8, ids.size(1)-1, 128)
+    _, heads, _, head_dim = layers[0][0].shape
+    shape = (ids.size(0), heads, ids.size(1) - 1, head_dim)
     data = record["kv"]
-    if len(data) != 32 or any(t.shape != shape or t.dtype != torch.bfloat16
-                              for pair in data for t in pair):
+    if len(data) != len(layers) or any(
+        t.shape != shape or t.dtype != torch.bfloat16 for pair in data for t in pair
+    ):
         raise ValueError(f"Unexpected prefix tensors in {path}")
     return data

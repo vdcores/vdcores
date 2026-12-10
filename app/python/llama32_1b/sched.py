@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 import sys
@@ -52,8 +53,8 @@ def permute_rope_weight(weight, head_dim, hidden, num_heads):
 
 def permute_rope_activation(activation, head_dim, num_heads):
     return (
-        activation.view(num_heads, 2, head_dim // 2)
-        .transpose(1, 2)
+        activation.reshape(*activation.shape[:-1], num_heads, 2, head_dim // 2)
+        .transpose(-2, -1)
         .reshape_as(activation)
         .contiguous()
     )
@@ -119,6 +120,10 @@ def parse_args():
     arg_parser.add_argument("--dry-build", action="store_true")
     arg_parser.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN)
     arg_parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
+    arg_parser.add_argument(
+        "--request-ids",
+        help="JSON [batch,context] token IDs for independent one-step requests",
+    )
     arg_parser.add_argument("--debug-num-layers", type=int, default=None)
     arg_parser.add_argument("--debug-stop-after", choices=DEBUG_STAGE_ORDER, default="full")
     arg_parser.add_argument("--debug-print-barriers", action="store_true")
@@ -139,6 +144,21 @@ num_sms = 128
 full_sms = 132
 dae = Launcher(full_sms, device=gpu)
 input_token_id_and_pos = [(791, 10)]
+request_ids = None
+if parsed_args.request_ids:
+    with open(parsed_args.request_ids) as f:
+        request_ids = torch.tensor(json.load(f), dtype=torch.long)
+    if (
+        request_ids.ndim != 2
+        or not 1 <= len(request_ids) <= N
+        or not 2 <= request_ids.shape[1] < parsed_args.max_seq_len
+        or parsed_args.dry_build
+        or parsed_args.num_generates != 1
+    ):
+        raise ValueError(
+            "Independent requests require 1..8 rows, a valid prefix and -N 1"
+        )
+    input_token_id_and_pos = [(int(request_ids[0, -1]), request_ids.size(1) - 1)]
 num_generates = 0 if (parsed_args.correctness or parsed_args.dry_build) else parsed_args.num_generates - 1
 
 if parsed_args.dry_build:
@@ -159,12 +179,12 @@ else:
         cache_dir=parsed_args.hf_cache_dir,
         dtype=torch.bfloat16,
         device_map="auto",
-        token=os.environ["HF_TOKEN"],
+        token=os.environ.get("HF_TOKEN"),
     )
     config = AutoConfig.from_pretrained(
         parsed_args.model_name,
         cache_dir=parsed_args.hf_cache_dir,
-        token=os.environ["HF_TOKEN"],
+        token=os.environ.get("HF_TOKEN"),
     )
     dtype = model.dtype
 
@@ -242,7 +262,16 @@ matRope = build_rope_table(
     gpu,
     torch.bfloat16,
 )
+if request_ids is not None:
+    if request_ids.min() < 0 or request_ids.max() >= config.vocab_size:
+        raise ValueError("Request contains token IDs outside the model vocabulary")
+    positions = torch.arange(MAX_SEQ_LEN, device=gpu).unsqueeze(0)
+    cosine, sine = model.model.rotary_emb(torch.zeros(1, device=gpu), positions)
+    matRope[:, :, 0::2] = cosine[0, :, : HEAD_DIM // 2].unsqueeze(1)
+    matRope[:, :, 1::2] = sine[0, :, : HEAD_DIM // 2].unsqueeze(1)
 matTokens = torch.zeros(N, MAX_SEQ_LEN, dtype=torch.int64, device=gpu)
+if request_ids is not None:
+    matTokens[: len(request_ids), : request_ids.size(1)].copy_(request_ids)
 matHidden = torch.rand(N, HIDDEN, dtype=dtype, device=gpu) - 0.5
 matRMSHidden = torch.rand(N, HIDDEN, dtype=dtype, device=gpu) - 0.5
 
@@ -258,9 +287,7 @@ logits_fold = 8
 logits_slice = 8192 * logits_fold
 vocab_size = matLmHeadW.shape[0]
 logits_epoch = math.ceil(vocab_size / logits_slice)
-matLmHeadW.resize_(logits_slice * logits_epoch, HIDDEN)
-if logits_slice * logits_epoch > vocab_size:
-    matLmHeadW[vocab_size:,].zero_()
+matLmHeadW = F.pad(matLmHeadW, (0, 0, 0, logits_slice * logits_epoch - vocab_size))
 
 matLogits = []
 matLogitsW = []
@@ -271,6 +298,25 @@ matArgmaxOut = torch.zeros(N, dtype=torch.long, device=gpu)
 for i in range(logits_epoch):
     matLogitsW.append(matLmHeadW[i * logits_slice : (i + 1) * logits_slice])
     matLogits.append(torch.zeros(N, logits_slice, dtype=dtype, device=gpu))
+
+if request_ids is not None:
+    with torch.inference_mode():
+        cache = model(
+            request_ids[:, :-1].to(gpu), use_cache=True, logits_to_keep=1
+        ).past_key_values
+    prefix_len = request_ids.size(1) - 1
+    b = len(request_ids)
+    for layer, k, v in zip(cache.layers, attnKs, attnVs, strict=True):
+        raw = layer.keys.transpose(1, 2).reshape(b * prefix_len, KW)
+        k[:b, :prefix_len].copy_(
+            permute_rope_activation(raw, HEAD_DIM, config.num_key_value_heads).reshape(
+                b, prefix_len, KW
+            )
+        )
+        v[:b, :prefix_len].copy_(
+            layer.values.transpose(1, 2).reshape(b, prefix_len, VW)
+        )
+    del cache
 
 dae.set_persistent(matTokens)
 dae.set_streaming(matqWs, matkWs, matvWs, matOutWs, matUps, matGates, matDowns)
@@ -503,6 +549,32 @@ def schedule_single_token(token_offset: int, token_pos: int):
 
     embed_rms = embed_rms.place(rms_sms)
     copy_hidden = copy_hidden.place(N, base_sm=64)
+    if request_ids is not None:
+        embed_rms, copy_hidden = [], []
+        for row in range(N):
+            embedding = CC0(matTokens[row], token_offset, hidden_size=HIDDEN)
+            embed_rms.append(
+                SchedRMSShared(
+                    1,
+                    eps,
+                    (
+                        TmaLoad1D(matRMSInputW[0]),
+                        loadEmbed1D,
+                        TmaStore1D(matRMSHidden[row]),
+                    ),
+                    hidden_size=HIDDEN,
+                    embedding=embedding,
+                )
+                .bar("output", layerg["bar_pre_attn_rms"])
+                .place(1, base_sm=row)
+            )
+            copy_hidden.append(
+                SchedCopy(
+                    wrap_static(loadEmbed1D, TmaStore1D(matHidden[row])),
+                    size=HIDDEN * matHidden.element_size(),
+                    before_copy=embedding,
+                ).place(1, base_sm=64 + row)
+            )
     pre_attn_rms = pre_attn_rms.place(rms_sms)
     post_attn_rms = post_attn_rms.place(rms_sms)
     QProj = QProj.place(64)
@@ -590,9 +662,10 @@ def schedule_single_token(token_offset: int, token_pos: int):
 
 
 cur_offset, cur_pos = 0, 0
-for token_offset, (token, pos) in enumerate(input_token_id_and_pos):
+for step, (token, pos) in enumerate(input_token_id_and_pos):
+    token_offset = pos if request_ids is not None else step
     matTokens[0, token_offset] = token
-    if token_offset > 0:
+    if step > 0:
         dae.i(IssueBarrier(systemg["bar_token_finish"]))
     schedule_single_token(token_offset, pos)
     cur_offset, cur_pos = token_offset, pos
