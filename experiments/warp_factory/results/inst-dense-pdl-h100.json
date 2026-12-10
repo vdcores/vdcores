@@ -1,0 +1,33 @@
+{
+  "device": "NVIDIA H100 80GB HBM3",
+  "replays": 40,
+  "source_sha256": "9e01356d7ed1f3e39ca571f1dfdf6447b2b5c620fcb2726c11c4c0fe5e1a5873",
+  "edges": {
+    "cuda": {
+      "verified_programmatic_edges": 0,
+      "cuda_nodes": 4
+    },
+    "pdl": {
+      "verified_programmatic_edges": 3,
+      "cuda_nodes": 4
+    }
+  },
+  "cuda_library": {
+    "source_sha256": "a13663ebe5d79735410acacfef057239359ff98091ca3190e8f87f22348e41fc",
+    "inputs": {
+      "inst_dense.cuh": "bf7116bf85e4030501cc3bf2c5ac999bbf881fd56754c0c6111d1c35cc42aba3",
+      "packed_packet.cuh": "98fe2a2d9feda1fb28e58c47ad39786c3e07b757cc6b3970da627b4edbbd155f",
+      "packed.cuh": "342189329335e715449d018805e509e9b760c1c470be73399d0a9d7b82a3b4d0"
+    },
+    "compiler": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2025 NVIDIA Corporation\nBuilt on Wed_Aug_20_01:58:59_PM_PDT_2025\nCuda compilation tools, release 13.0, V13.0.88\nBuild cuda_13.0.r13.0/compiler.36424714_0\n",
+    "flags": [
+      "-O3",
+      "-std=c++17",
+      "-arch=sm_90a",
+      "-Xcompiler=-fPIC",
+      "-shared"
+    ],
+    "binary_sha256": "56805abc10e99a7c22b576b47f44b197e2150efa91bbb9cde1405650f5aa9f6f"
+  },
+  "verification": "Four-node chain: split projection, FP32 collect into rounded BF16, residual epilogue, next projection. Before every replay poison all four intermediates and replace activation/residual. All partials, rounded rows, residual result and following dot compare bitwise."
+}

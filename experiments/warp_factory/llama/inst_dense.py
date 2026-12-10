@@ -1,0 +1,734 @@
+"""Lower validated lane-register instructions into a shape-specialized CUDA projection."""
+
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+@dataclass(frozen=True)
+class DenseSpec:
+    rows: int
+    cols: int
+    batch: int
+    role: str = "projection"
+    warps: int = 8
+    depth: int = 8
+    splits: int = 1
+    input_fragments: bool = False
+    output_fragments: bool = False
+    residual: bool = False
+    acquire: bool = False
+    defer_collect: bool = False
+    order: str = "preload"
+    weight_layout: str = "row"
+    materialize: str = "none"
+    argmax_pairs: bool = False
+    argmax_width: int = 0
+    trigger: bool = False
+    reduce_trigger: bool = False
+    reduce_acquire: bool = False
+    epilogue_trigger: bool = False
+    epilogue_acquire: bool = False
+
+    def __post_init__(self):
+        if self.role not in (
+            "projection",
+            "gate_up",
+            "qkv",
+            "out",
+            "gateup",
+            "down",
+            "head",
+        ):
+            raise ValueError(f"Unsupported dense role {self.role}")
+        if self.warps not in (2, 4, 8, 16, 32) or self.depth not in (4, 8, 12, 16):
+            raise ValueError(
+                "Packet instructions require 2/4/8/16/32 warps and a four-step lookahead"
+            )
+        if (
+            self.rows <= 0
+            or self.rows % 16
+            or self.cols <= 0
+            or self.cols % (64 * self.warps)
+        ):
+            raise ValueError("Matrix shape does not cover complete packet tiles")
+        if self.gated and self.output_fragments and self.rows % 32:
+            raise ValueError(
+                "Packed Gate output requires complete 16-feature activation fragments"
+            )
+        if not 1 <= self.batch <= 8 or not 1 <= self.splits <= self.packets:
+            raise ValueError("Invalid active batch or K partition count")
+        if self.gated and self.residual or self.defer_collect and self.splits == 1:
+            raise ValueError("Invalid gated residual or deferred unsplit collector")
+        if (self.reduce_trigger or self.reduce_acquire) and self.splits == 1:
+            raise ValueError("PDL collector flag requires global K partials")
+        if (
+            self.epilogue_trigger or self.epilogue_acquire
+        ) and self.materialize != "rounded":
+            raise ValueError(
+                "PDL epilogue flag requires materialized rounded registers"
+            )
+        if self.argmax_pairs and (
+            self.gated or self.splits != 1 or self.materialize != "none"
+        ):
+            raise ValueError("Register argmax requires retiring projection rows")
+        if (
+            not 0 <= self.argmax_width <= self.rows
+            or self.argmax_width
+            and not self.argmax_pairs
+        ):
+            raise ValueError("Invalid logical argmax width")
+        if self.materialize not in ("none", "rounded"):
+            raise ValueError("Unknown dense materialization")
+        if self.weight_layout not in ("row", "k-major", "tile8", "tile16"):
+            raise ValueError("Unknown packet weight layout")
+        if self.rows // 16 % self.tile_group:
+            raise ValueError("Output tile group does not divide the matrix")
+        if self.order not in ("preload", "packet_first", "stream"):
+            raise ValueError("Unknown instruction order")
+
+    @property
+    def tile_group(self):
+        return {"row": 1, "k-major": self.rows // 16, "tile8": 8, "tile16": 16}[
+            self.weight_layout
+        ]
+
+    @property
+    def gated(self):
+        return self.role in ("gate_up", "gateup")
+
+    @property
+    def packets(self):
+        return self.cols // (64 * self.warps)
+
+    @classmethod
+    def from_attrs(cls, a):
+        def fragments(key):
+            value = a.get(key, "row")
+            if value not in ("row", "mma-B"):
+                raise ValueError(f"Unknown {key}: {value}")
+            return value == "mma-B"
+
+        return cls(
+            rows=a["rows"],
+            cols=a["cols"],
+            batch=a["batch"],
+            role=a["role"],
+            warps=a.get("warps", 8),
+            depth=a.get("depth", a.get("stages", 8)),
+            splits=a.get("splits", 1),
+            input_fragments=fragments("in_layout"),
+            output_fragments=fragments("out_layout"),
+            residual=a.get("residual", False),
+            acquire=a.get("acquire", False),
+            defer_collect=a.get("defer_collect", False),
+            order=a.get("order", "preload"),
+            weight_layout=a.get("weight_layout", "row"),
+            materialize=a.get("materialize", "none"),
+            argmax_pairs=a.get("argmax_pairs", False),
+            argmax_width=a.get("argmax_width", 0),
+            trigger=a.get("trigger", False),
+            reduce_trigger=a.get("reduce_trigger", False),
+            reduce_acquire=a.get("reduce_acquire", False),
+            epilogue_trigger=a.get("epilogue_trigger", False),
+            epilogue_acquire=a.get("epilogue_acquire", False),
+        )
+
+
+def prepare_weight(weight, spec):
+    """Permute complete lossless packets offline; sparse repairs keep their original lane IDs."""
+    if getattr(weight, "inst_layout", "row") != "row":
+        raise ValueError("Expected output-tile-major source packet")
+    from packed_packet import PacketWeight
+
+    if weight.kw != spec.warps:
+        # A wider CTA consumes different K substeps. Copy complete low-byte/tag
+        # pairs; sparse raw addresses remain attached to the original MMA lane.
+        if spec.warps % weight.kw or spec.warps < weight.kw:
+            raise ValueError("Source K warp count does not divide destination")
+        import torch
+
+        scale = spec.warps // weight.kw
+        shape = spec.rows // 16, spec.packets, spec.warps, 3, 32, 4
+        dest = torch.empty(
+            shape, dtype=weight.packets.dtype, device=weight.packets.device
+        )
+        for j in range(4):
+            for rank in range(scale):
+                seq = j * scale + rank
+                group, source_step = divmod(seq, 4)
+                src = weight.packets[:, group::scale]
+                sub = dest[:, :, rank * weight.kw : (rank + 1) * weight.kw]
+                sub[:, :, :, j // 2, :, 2 * (j % 2) : 2 * (j % 2) + 2] = src[
+                    :,
+                    :,
+                    :,
+                    source_step // 2,
+                    :,
+                    2 * (source_step % 2) : 2 * (source_step % 2) + 2,
+                ]
+                sub[:, :, :, 2, :, j] = src[:, :, :, 2, :, source_step]
+        weight = PacketWeight(dest, weight.fallback, spec.warps)
+    if spec.weight_layout == "row":
+        return weight
+
+    width = spec.tile_group
+    data = weight.packets.view(
+        spec.rows // (16 * width), width, spec.packets, spec.warps, 3, 32, 4
+    )
+    physical = data.transpose(1, 2).contiguous()
+    result = PacketWeight(physical, weight.fallback, weight.kw)
+    result.inst_layout = spec.weight_layout
+    return result
+
+
+def instruction(op, inputs=(), outputs=(), **attrs):
+    return {"op": op, "inputs": list(inputs), "outputs": list(outputs), "attrs": attrs}
+
+
+def _epilogue(spec, acc):
+    seq = [instruction("bf16.round", [acc], ["rounded"])]
+    value = "rounded"
+    if spec.gated:
+        seq += [
+            instruction("silu", [value], ["activated"]),
+            instruction("gate.multiply", ["activated", value], ["gated"]),
+        ]
+        value = "gated"
+    elif spec.residual:
+        seq.append(instruction("residual.add", [value, "residual"], ["summed"]))
+        value = "summed"
+    seq.append(instruction("output.store", [value], ["output"]))
+    if spec.argmax_pairs:
+        seq.extend(
+            [
+                instruction("argmax.load_pair", [value], ["local_pairs"]),
+                instruction("argmax.warp_max", ["local_pairs"], ["row_pairs"]),
+                instruction("argmax.cta_max", ["row_pairs"], ["pairs"]),
+            ]
+        )
+    return seq
+
+
+def instruction_lists(spec_or_attrs):
+    """Return reusable local-SSA schedules. Their external operands are bound by the graph."""
+    s = (
+        spec_or_attrs
+        if isinstance(spec_or_attrs, DenseSpec)
+        else DenseSpec.from_attrs(spec_or_attrs)
+    )
+    seq = [instruction("accumulator.zero", outputs=["initial"])]
+    ready = "activation"
+    if s.acquire:
+        seq += [
+            instruction("load.weight.prefetch", ["weight"], ["prefetched"]),
+            instruction("pdl.acquire", ["activation", "prefetched"], ["ready"]),
+        ]
+        ready = "ready"
+    seq.append(instruction("loop.k.begin", ["initial"], ["iter", "acc0"]))
+    loads, decodes, acts, mmas = [], [], [], []
+    for j in range(s.depth):
+        packet = j // 4
+        if j % 4 == 0:
+            loads.append(
+                instruction(
+                    "load.weight.packet",
+                    ["weight", "iter"],
+                    [f"p{packet}"],
+                    packet=packet,
+                )
+            )
+        decodes.append(
+            instruction(
+                "decode.weight.fragment", [f"p{packet}", "weight"], [f"a{j}"], step=j
+            )
+        )
+        acts.append(
+            instruction("load.activation.fragment", [ready, "iter"], [f"b{j}"], step=j)
+        )
+        mmas.append(
+            instruction(
+                "mma.m16n8k16", [f"acc{j}", f"a{j}", f"b{j}"], [f"acc{j + 1}"], step=j
+            )
+        )
+    if s.order == "packet_first":
+        seq += loads + acts
+        for j in range(s.depth):
+            seq += [decodes[j], mmas[j]]
+    else:
+        for j in range(s.depth):
+            if j % 4 == 0:
+                seq.append(loads[j // 4])
+            seq += [decodes[j], acts[j]]
+            if s.order == "stream":
+                seq.append(mmas[j])
+        if s.order == "preload":
+            seq += mmas
+    seq += [
+        instruction("loop.k.end", [f"acc{s.depth}"], ["loop_sum"]),
+        instruction("partial.publish", ["loop_sum"], ["shared"]),
+        instruction("cta.sync", ["shared"], ["joined"]),
+        instruction("partial.reduce.warps", ["loop_sum", "joined"], ["reduced"]),
+    ]
+    if s.splits == 1:
+        seq += _epilogue(s, "reduced")
+        collect = []
+    else:
+        seq.append(instruction("partial.store", ["reduced"], ["partials"]))
+        collect = [
+            instruction("partial.load", ["partials"], [f"part{i}"], split=i)
+            for i in range(s.splits)
+        ]
+        acc = "part0"
+        for i in range(1, s.splits):
+            collect.append(instruction("partial.sum", [acc, f"part{i}"], [f"sum{i}"]))
+            acc = f"sum{i}"
+        collect += _epilogue(s, acc)
+    lists = {"dense": seq, "dense_reduce": collect}
+    if s.materialize == "rounded":
+        producer = collect if s.splits > 1 else seq
+        boundary = next(
+            j + 1 for j, i in enumerate(producer) if i["op"] == "bf16.round"
+        )
+        post = producer[boundary:]
+        producer[boundary:] = [
+            instruction("rounded.store", ["rounded"], ["rounded_tiles"])
+        ]
+        lists["dense_epilogue"] = [
+            instruction("rounded.load", ["rounded_tiles"], ["rounded"]),
+            *post,
+        ]
+    for name, early, wait, incoming in (
+        ("dense", s.trigger, False, ""),
+        ("dense_reduce", s.reduce_trigger, s.reduce_acquire, "partials"),
+        ("dense_epilogue", s.epilogue_trigger, s.epilogue_acquire, "rounded_tiles"),
+    ):
+        if not (early or wait):
+            continue
+        ops = lists[name]
+        if wait:
+            for op in ops:
+                op["inputs"] = [
+                    "ready_input" if n == incoming else n for n in op["inputs"]
+                ]
+            ops.insert(0, instruction("pdl.acquire", [incoming], ["ready_input"]))
+        if early:
+            ops.insert(0, instruction("pdl.trigger", outputs=["grid_release"]))
+    return lists
+
+
+def _validate(incoming, reference, kind):
+    # Equivalent legal topological orders may place an independent instruction earlier.
+    canon = lambda i: json.dumps(i, sort_keys=True, separators=(",", ":"))
+    if Counter(map(canon, incoming)) != Counter(map(canon, reference)):
+        raise ValueError(
+            f"{kind} differs from this specialization's typed instructions"
+        )
+    defined = (
+        {"activation", "weight", "residual", "partials"}
+        if kind == "dense"
+        else {"partials", "residual", "rounded_tiles"}
+    )
+    for inst in incoming:
+        if missing := set(inst["inputs"]) - defined:
+            raise ValueError(
+                f"{inst['op']} reads undefined registers {sorted(missing)}"
+            )
+        defined.update(inst["outputs"])
+    # Instructions inside the K loop must stay inside its lexical scope.
+    if kind == "dense":
+        names = [i["op"] for i in incoming]
+        begin, end = names.index("loop.k.begin"), names.index("loop.k.end")
+        ops = {
+            "load.weight.packet",
+            "load.activation.fragment",
+            "decode.weight.fragment",
+            "mma.m16n8k16",
+        }
+        if any((i["op"] in ops) != (begin < k < end) for k, i in enumerate(incoming)):
+            raise ValueError("K-loop instructions crossed a scope boundary")
+
+
+def _emit_inst(s, i):
+    kind = i["op"]
+    a, v, attrs = i["inputs"], i["outputs"], i["attrs"]
+    r, b, w, d = s.rows, s.batch, s.warps, s.depth
+    layout = str(s.output_fragments).lower()
+    guarded = s.packets % s.splits != 0 or s.packets // s.splits % (d // 4) != 0
+    if kind == "accumulator.zero":
+        return "float4 initial{};"
+    if kind == "load.weight.prefetch":
+        return f'asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + (packet_address<{s.tile_group},{s.packets}>(tile,first)*{w}+warp)*96+lane));'
+    if kind == "pdl.trigger":
+        return "cudaTriggerProgrammaticLaunchCompletion();"
+    if kind == "pdl.acquire":
+        return "cudaGridDependencySynchronize();"
+    if kind == "loop.k.begin":
+        return f"float4 loop_sum = initial;\n#pragma unroll 1\nfor (int iter=first; iter<end; iter+={d // 4}) {{\nfloat4 acc0=loop_sum;"
+    if kind == "loop.k.end":
+        return f"loop_sum={a[0]};\n}}"
+    if kind == "partial.publish":
+        return f"__shared__ float4 shared[{w}][32]; shared[warp][lane]={a[0]};"
+    if kind == "cta.sync":
+        return "__syncthreads(); if (warp) return;"
+    if kind == "partial.reduce.warps":
+        return f"auto reduced=reduce_warps<{w}>({a[0]},shared,lane);"
+    if kind == "partial.store":
+        return f"store_partial<{r},{b}>(partials,{a[0]},split,tile,lane);"
+    if kind == "partial.load":
+        return (
+            f"auto {v[0]}=load_partial<{r},{b}>(partials,{attrs['split']},tile,lane);"
+        )
+    if kind == "partial.sum":
+        return f"auto {v[0]}=add({a[0]},{a[1]});"
+    if kind == "rounded.store":
+        return f"store<{r},{b},false>(output,{a[0]},tile,lane);"
+    if kind == "rounded.load":
+        return f"auto rounded=load_round<{r},{b}>(rounded_tiles,tile,lane);"
+    if kind == "bf16.round":
+        return f"auto rounded=round4({a[0]});"
+    if kind == "silu":
+        return f"auto activated=silu({a[0]});"
+    if kind == "gate.multiply":
+        return f"auto gated=gate_mul({a[0]},{a[1]});"
+    if kind == "residual.add":
+        return f"auto summed=add_residual<{r},{b}>({a[0]},residual,tile,lane);"
+    if kind == "argmax.load_pair":
+        return f"auto local_pairs=argmax_load<{s.argmax_width or r}>({a[0]},tile,lane);"
+    if kind == "argmax.warp_max":
+        return f"auto row_pairs=argmax_rows({a[0]});"
+    if kind == "argmax.cta_max":
+        return f"argmax_publish<{r // 16},{b},{s.argmax_width or r}>({a[0]},pairs,tile,lane);"
+    if kind == "output.store":
+        return f"store<{r},{b},{layout}>(output,{a[0]},tile,lane);"
+    j = attrs.get("step", 4 * attrs.get("packet", 0))
+    p = j // 4
+    q = f"(iter+{p})"
+    check = f"{q}<end"
+    if kind == "load.weight.packet":
+        expression = (
+            f"load_packet<{w},{s.tile_group},{s.packets}>(weight,tile,{q},warp,lane)"
+        )
+        if guarded and p:
+            expression = f"{check} ? {expression} : packed_packet::Quartet{{}}"
+    elif kind == "decode.weight.fragment":
+        expression = f"packed_packet::fragment({a[0]},fallback,{j % 4},lane)"
+    elif kind == "load.activation.fragment":
+        expression = f"load_b<{s.cols},{b},{str(s.input_fragments).lower()}>(activation,iter*{4 * w}+{j * w}+warp,lane)"
+        if guarded and p:
+            expression = f"{check} ? {expression} : uint2{{}}"
+    elif kind == "mma.m16n8k16":
+        expression = f"mma({a[0]},{a[1]},{a[2]})"
+        if guarded and p:
+            expression = f"{check} ? {expression} : {a[0]}"
+    else:
+        raise ValueError(f"Unknown dense instruction {kind}")
+    return f"auto {v[0]}={expression};"
+
+
+def emit(s, lists=None):
+    ref = instruction_lists(s)
+    lists = ref if lists is None else lists
+    if set(lists) != set(ref):
+        raise ValueError("Expected dense and dense_reduce instruction lists")
+    for kind, ops in lists.items():
+        _validate(ops, ref[kind], kind)
+    key = hashlib.sha256(
+        repr(s).encode() + json.dumps(lists, sort_keys=True).encode()
+    ).hexdigest()[:16]
+
+    def body(kind):
+        return "\n".join(_emit_inst(s, i) for i in lists[kind])
+
+    args = "const uint4* weight,const uint4* fallback,const BF* activation,BF* output,float* partials,const BF* residual"
+    if s.argmax_pairs:
+        args += ",unsigned long long* pairs"
+    kernel = f"""__global__ void dense_{key}({args}) {{
+int tile=blockIdx.x, split=blockIdx.y, warp=threadIdx.x/32, lane=threadIdx.x%32;
+int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
+{body("dense")}
+}}"""
+    if s.splits > 1:
+        kernel += f"""\n__global__ void collect_{key}(float* partials,BF* output,const BF* residual) {{
+int tile=blockIdx.x*8+threadIdx.x/32, lane=threadIdx.x%32;
+if (tile>={s.rows // 16}) return;
+{body("dense_reduce")}
+}}"""
+    args6 = "weight,fallback,activation,output,partials,residual"
+    if s.argmax_pairs:
+        args6 += ",pairs"
+
+    def launch(kernel_name, arguments, grid, threads, wait):
+        if wait:
+            return f"""cudaLaunchAttribute attr{{}};
+attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
+attr.val.programmaticStreamSerializationAllowed=1;
+cudaLaunchConfig_t cfg{{}}; cfg.gridDim={grid}; cfg.blockDim=dim3({threads}); cfg.stream=stream;
+cfg.attrs=&attr; cfg.numAttrs=1;
+return cudaLaunchKernelEx(&cfg,{kernel_name},{arguments});"""
+        return f"{kernel_name}<<<{grid},{threads},0,stream>>>({arguments}); return cudaGetLastError();"
+
+    dense_launch = launch("dense_" + key, args6, "grid", s.warps * 32, s.acquire)
+    small_grid = f"dim3({(s.rows // 16 + 7) // 8})"
+    source = f"""{kernel}
+extern "C" int wf_{key}({args},cudaStream_t stream) {{
+dim3 grid({s.rows // 16},{s.splits});
+{dense_launch}
+}}
+"""
+    if s.splits > 1:
+        collect_launch = launch(
+            "collect_" + key,
+            "partials,output,residual",
+            small_grid,
+            256,
+            s.reduce_acquire,
+        )
+        source += f"""extern "C" int wf_collect_{key}(float* partials,BF* output,const BF* residual,cudaStream_t stream) {{
+{collect_launch}
+}}
+"""
+    if s.materialize == "rounded":
+        epilogue_launch = launch(
+            "epilogue_" + key,
+            "rounded_tiles,output,residual",
+            small_grid,
+            256,
+            s.epilogue_acquire,
+        )
+        source += f"""__global__ void epilogue_{key}(const BF* rounded_tiles,BF* output,const BF* residual) {{
+int tile=blockIdx.x*8+threadIdx.x/32, lane=threadIdx.x%32;
+if (tile>={s.rows // 16}) return;
+{body("dense_epilogue")}
+}}
+extern "C" int wf_epilogue_{key}(const BF* rounded_tiles,BF* output,const BF* residual,cudaStream_t stream) {{
+{epilogue_launch}
+}}
+"""
+    return key, source
+
+
+class Library:
+    def __init__(self, path, entries, manifest):
+        self.path, self.manifest = path, manifest
+        self._so = ctypes.CDLL(str(path))
+        self.entries = {}
+        self.collectors = {}
+        self.epilogues = {}
+        for s, key in entries.items():
+            f = getattr(self._so, f"wf_{key}")
+            f.restype = ctypes.c_int
+            f.argtypes = [ctypes.c_void_p] * (8 if s.argmax_pairs else 7)
+            self.entries[s] = f
+
+            if s.materialize == "rounded":
+                epilogue = getattr(self._so, f"wf_epilogue_{key}")
+                epilogue.restype = ctypes.c_int
+                epilogue.argtypes = [ctypes.c_void_p] * 4
+                self.epilogues[s] = epilogue
+            if s.splits > 1:
+                collect = getattr(self._so, f"wf_collect_{key}")
+                collect.restype = ctypes.c_int
+                collect.argtypes = [ctypes.c_void_p] * 4
+                self.collectors[s] = collect
+
+    @staticmethod
+    def _ptr(t):
+        return t.data_ptr() if t is not None else None
+
+    @staticmethod
+    def _bound(t, count, dtype, device):
+        if (
+            t is None
+            or t.numel() < count
+            or t.dtype != dtype
+            or t.device != device
+            or not t.is_contiguous()
+        ):
+            raise ValueError(
+                "Dense instruction operand has incompatible shape, dtype, device or strides"
+            )
+
+    def project(self, spec, weight, x, y=None, partial=None, residual=None, pairs=None):
+        import torch
+
+        if getattr(weight, "inst_layout", "row") != spec.weight_layout:
+            raise ValueError("Packet order does not match the generated weight load")
+        if (
+            weight.kw != spec.warps
+            or weight.packets.numel() * 4 != spec.rows * spec.cols * 3 // 2
+        ):
+            raise ValueError("Mismatched packet weight shape or K warp geometry")
+        device = weight.packets.device
+        stored_input = 8 if spec.input_fragments and spec.batch > 1 else spec.batch
+        self._bound(x, stored_input * spec.cols, torch.bfloat16, device)
+        if spec.splits > 1:
+            self._bound(
+                partial, spec.rows * spec.batch * spec.splits, torch.float32, device
+            )
+        elif spec.materialize == "rounded":
+            self._bound(y, spec.batch * spec.rows, torch.bfloat16, device)
+        else:
+            self._bindings(spec, y, residual, device)
+        extra = []
+        if spec.argmax_pairs:
+            self._bound(pairs, spec.batch * (spec.rows // 16), torch.int64, device)
+            extra = [pairs.data_ptr()]
+        elif pairs is not None:
+            raise ValueError("Unexpected output pairs")
+        result = self.entries[spec](
+            self._ptr(weight.packets),
+            self._ptr(weight.fallback),
+            self._ptr(x),
+            self._ptr(y),
+            self._ptr(partial),
+            self._ptr(residual),
+            *extra,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if result:
+            raise RuntimeError(
+                f"Generated dense operation returned CUDA error {result}"
+            )
+
+    def _bindings(self, spec, y, residual, device):
+        import torch
+
+        stored = 8 if spec.output_fragments and spec.batch > 1 else spec.batch
+        self._bound(
+            y,
+            stored * (spec.rows // 2 if spec.gated else spec.rows),
+            torch.bfloat16,
+            device,
+        )
+        if spec.residual:
+            self._bound(residual, spec.batch * spec.rows, torch.bfloat16, device)
+        elif residual is not None:
+            raise ValueError("Unexpected residual for this generated projection")
+
+    def reduce(self, spec, partial, y, residual=None):
+        import torch
+
+        if spec.splits == 1:
+            raise ValueError("Unsplit dense instructions have no collector")
+        if spec.materialize == "rounded":
+            self._bound(y, spec.batch * spec.rows, torch.bfloat16, partial.device)
+        else:
+            self._bindings(spec, y, residual, partial.device)
+        self._bound(
+            partial, spec.rows * spec.batch * spec.splits, torch.float32, partial.device
+        )
+        result = self.collectors[spec](
+            self._ptr(partial),
+            self._ptr(y),
+            self._ptr(residual),
+            torch.cuda.current_stream(partial.device).cuda_stream,
+        )
+        if result:
+            raise RuntimeError(
+                f"Generated partial reduction returned CUDA error {result}"
+            )
+
+    def epilogue(self, spec, rounded_tiles, y, residual=None):
+        import torch
+
+        if spec.materialize != "rounded":
+            raise ValueError("No rounded-register materialization")
+        self._bound(rounded_tiles, spec.rows * spec.batch, torch.bfloat16, y.device)
+        self._bindings(spec, y, residual, y.device)
+        result = self.epilogues[spec](
+            rounded_tiles.data_ptr(),
+            y.data_ptr(),
+            self._ptr(residual),
+            torch.cuda.current_stream(y.device).cuda_stream,
+        )
+        if result:
+            raise RuntimeError(f"Generated epilogue returned CUDA error {result}")
+
+    def run(
+        self, spec, weight, x, y, partial=None, residual=None, rounded=None, pairs=None
+    ):
+        materialized = spec.materialize == "rounded"
+        target = rounded if materialized else y
+        self.project(
+            spec,
+            weight,
+            x,
+            target,
+            partial,
+            None if materialized else residual,
+            pairs=pairs,
+        )
+        if spec.splits > 1:
+            if spec.defer_collect:
+                return
+            self.reduce(spec, partial, target, None if materialized else residual)
+        if materialized:
+            self.epilogue(spec, rounded, y, residual)
+
+
+def compile_many(specs, instruction_lists=None):
+    """Build supplied SSA instructions once, before capture. Equal specs share one function."""
+    programs = {
+        s: emit(s, None if instruction_lists is None else instruction_lists[s])
+        for s in specs
+    }
+    if not programs:
+        raise ValueError("No dense specs")
+    source = '#include "inst_dense.cuh"\nusing namespace inst_dense;\n' + "\n".join(
+        body for _, body in sorted(set(programs.values()))
+    )
+    extra_headers = []
+    if any(s.argmax_pairs for s in programs):
+        source = '#include "inst_dense_argmax.cuh"\n' + source
+        extra_headers = ["inst_dense_argmax.cuh", "../inst_misc.cuh"]
+    compiler = subprocess.check_output(["nvcc", "--version"], text=True)
+    flags = ["-O3", "-std=c++17", "-arch=sm_90a", "-Xcompiler=-fPIC", "-shared"]
+    header_names = ("inst_dense.cuh", "packed_packet.cuh", "packed.cuh", *extra_headers)
+    header_bytes = {name: (HERE / name).read_bytes() for name in header_names}
+    inputs = {
+        name: hashlib.sha256(content).hexdigest()
+        for name, content in header_bytes.items()
+    }
+    manifest = {
+        "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+        "inputs": inputs,
+        "compiler": compiler,
+        "flags": flags,
+    }
+    hashkey = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[
+        :24
+    ]
+    folder = HERE.parents[2] / "build" / "warp_factory" / "instructions"
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"dense-{hashkey}.so"
+    with target.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not target.exists():
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                cu = Path(tmp) / "dense.cu"
+                so = Path(tmp) / "dense.so"
+                cu.write_text(source)
+                # Compile the bytes included in the cache key, even if another
+                # worker updates the checkout during this compilation.
+                headers = Path(tmp) / "llama"
+                headers.mkdir()
+                for name, content in header_bytes.items():
+                    (headers / name).write_bytes(content)
+                subprocess.run(
+                    ["nvcc", *flags, "-I", str(headers), str(cu), "-o", str(so)],
+                    check=True,
+                )
+                os.replace(cu, target.with_suffix(".cu"))
+                os.replace(so, target)
+    manifest["binary_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
+    return Library(target, {s: k for s, (k, _) in programs.items()}, manifest)
