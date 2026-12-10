@@ -64,3 +64,29 @@ na run python experiments/warp_factory/inst_recompose_check.py --output "$RUN_DI
 na run python experiments/warp_factory/inst_aten_check.py --output "$RUN_DIR/aten.json"
 na run python experiments/warp_factory/inst_partition_check.py --output "$RUN_DIR/partition-h100.json.gz"
 ```
+
+## Search 1B macro composition, placement and connections
+
+Use a local Llama 3.2 1B BF16 snapshot. Run the optimizer on one allocated H100. It compiles every proposal from the instruction DAG, captures complete decode graphs, shuffles candidate order on every round and checks the token, all logits, normalized hidden state and appended KV. The incumbent from one axis becomes an input to the next. The checked-in profile applies to the matching model geometry, opcode histogram, batch, context and SM architecture. Measure other shapes separately.
+
+```sh
+wf=experiments/warp_factory
+mkdir -p "$RUN_DIR"
+na run python "$wf/inst_tune.py" --model "$SNAPSHOT" \
+    --space "$wf/results/inst-search-1b.json" --prefix-cache-dir "$RUN_DIR/prefix" \
+    --warmup 5 --rounds 13 --output "$RUN_DIR/search.json.gz" --emit-profile "$RUN_DIR/profile.json"
+na run python "$wf/inst_bench.py" --model "$SNAPSHOT" --batches 1 \
+    --schedule-profile "$RUN_DIR/profile.json" --fixture-seed 1699 --full-reference \
+    --warmup 8 --repeats 41 --prefix-cache-dir "$RUN_DIR/prefix" --output "$RUN_DIR/holdout.json"
+```
+
+For a matched replay of any archived tuning round, supply its name to `--study`. Available names include `grid`, `mapping`, `queue`, `sm`, `slots`, `combine`, `stripes` and `ablate`. Add `--baseline-plan "$FROZEN_PLAN"` to interleave a previously serialized physical plan. Use `--no-schedule-profile` on the compiler or benchmark to disable the workload scheduling profile while retaining dense calibration. The tuner also accepts a JSON object mapping case names to complete schedules.
+
+```sh
+na run python "$wf/inst_tune.py" --model "$SNAPSHOT" \
+    --proposals "$wf/results/inst-single-h100.json.gz" --study queue \
+    --prefix-cache-dir "$RUN_DIR/prefix" --output "$RUN_DIR/queue.json.gz"
+na run python "$wf/inst_ready_check.py" --output "$RUN_DIR/device-queue.json"
+```
+
+For attribution, run `inst_bench.py` again with `--trace-dir "$RUN_DIR/traces"`. The receipt reports per-role kernel time, wall span, idle time, kernel concurrency and the measured overlap on each captured programmatic edge. Use a separate uninstrumented run for latency. The tile audit records the actual SM and start/end time for each queue job, checks producer completion before consumer start, and reports simultaneous execution on different SMs. Within a queue rule, `home_bank: "sm"` chooses the local FIFO using the SM ID modulo the bank count. Worker CTAs whose SM remainder is less than `producer_sm_residues` prefer producer work and can drain successors. Replays exercise single-worker progress, sharded work stealing, partial tiles, multiple roots, fan-in and same-tile execute-after ordering.

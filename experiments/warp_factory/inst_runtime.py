@@ -70,6 +70,8 @@ def lane_weight(weights, gated):
 
 
 def macro_provider(macro):
+    if macro["kind"] == "ready_group":
+        return "ready"
     if macro["kind"] == "lane":
         return "lane"
     if macro["kind"] == "retire_norm":
@@ -180,10 +182,14 @@ class CompiledProgram:
             resolve(name)
 
     def _bind_calls(self):
-        grouped = {"dense": [], "donor": [], "misc": [], "retire": [], "lane": []}
+        grouped = {"dense": [], "donor": [], "misc": [], "retire": [], "lane": [], "ready":[]}
         for macro in self.macros:
             grouped[macro_provider(macro)].append(macro)
         libraries = {}
+        if grouped["ready"]:
+            from inst_ready import Library
+
+            libraries["ready"]=Library(grouped["ready"],self.model_shape,self.batch,self.context)
         if grouped["misc"]:
             from inst_misc import compile_many
 
@@ -282,7 +288,8 @@ class CompiledProgram:
             )
             encoded = inst_dense.prepare_weight(encoded, spec)
             self.weights.append(encoded)
-            split = spec.splits > 1
+            self.buffers[("weight_packets", mid)] = encoded.packets
+            split = spec.global_partials
             self.calls.append(
                 partial(
                     self._project,

@@ -51,6 +51,13 @@ def dense_choices(graph, indices):
     measured = graph.calibration.get(
         (base["rows"], base["cols"], batch, bool(residual), role == "gateup"), {}
     )
+    physical = graph.schedule.get("projection", {}).get(f"{base['rows']}x{base['cols']}", {})
+    if set(physical) - {"warps", "stages", "order", "weight_layout", "splits"}:
+        raise ValueError("Unsupported projection tile placement")
+    if "warps" in physical and physical["warps"] not in (2, 4, 8, 16, 32):
+        raise ValueError("Unsupported projection warp count")
+    if "splits" in physical and physical["splits"] < 1:
+        raise ValueError("Invalid K partition count")
     if measured:
         for cost, spec in measured.values():
             il = "mma-B" if spec["input_fragments"] else "row"
@@ -67,10 +74,17 @@ def dense_choices(graph, indices):
                 materialize=spec["materialize"],
                 acquire=False,
             )
+            if "splits" in physical and attrs["splits"] != physical["splits"]:
+                continue
+            attrs.update(physical)
+            if attrs["cols"] < 64 * attrs["warps"] * attrs["splits"]:
+                continue
             yield measured_dense_choice(attrs, cost, inp, weights, residual, dst, end)
         return
-    for warps in (4, 8):
-        for splits in (1, 2) if role in ("qkv", "out", "down") else (1,):
+    warp_choices = [physical["warps"]] if "warps" in physical else (4, 8)
+    split_choices = (1, 2) if role in ("qkv", "out", "down") else (1,)
+    for warps in warp_choices:
+        for splits in ([physical["splits"]] if "splits" in physical else split_choices):
             if base["cols"] % (warps * 64 * splits):
                 continue
             for il in ("row", "mma-B") if role in ("qkv", "down", "gateup", "out") else ("row",):
@@ -93,8 +107,9 @@ def dense_choices(graph, indices):
                         out_layout=ol,
                         acquire=False,
                     )
+                    attrs.update(physical)
                     seq = instruction_lists(DenseSpec.from_attrs(attrs))
-                    if depth == 4 and splits == 1:
+                    if not physical and depth == 4 and splits == 1:
                         seq["dense"] = original
                     interim = dst + ".partials"
                     acts = [
@@ -213,6 +228,7 @@ def patterns(graph, match, indices):
                 embed=head is not None,
                 padding_initialized=1 < b < 8 and ol == "mma-B",
             )
+            attrs.update(graph.schedule.get("normalization",{}))
             if "stage_norm" in row[-1].get("attrs", {}):
                 attrs["stage_norm"] = row[-1]["attrs"]["stage_norm"]
             args = [x, w] if head is None else [*head["inputs"], w]
@@ -296,22 +312,48 @@ def patterns(graph, match, indices):
         key0 = "fused" if has_rope else "published"
         p, md, prob = tail[2]["outputs"][0], tail[1]["outputs"][1], tail[1]["outputs"][0]
         output = tail[-1]["outputs"][0]
-        for t in (8, 16):
-            chunks = math.ceil(s / (4 * t))
+        geometry = graph.schedule.get("attention", {})
+        x, y, z = (geometry.get(k, v) for k, v in (("x", 16), ("y", 4), ("z", 4)))
+        for t in [geometry["t"]] if "t" in geometry else (8, 16):
+            if (
+                min(x, y, z, t) <= 0
+                or x not in (16, 32)
+                or (m["heads"] // m["kv_heads"]) % y
+                or x * y * z > 1024
+                or (x * y * z) % 32
+                or max(4 * z * t * m["head_dim"], 4 * z * y * (m["head_dim"] + 2)) > 48 * 1024
+            ):
+                raise ValueError("Invalid attention CTA/position placement")
+            chunks = math.ceil(s / (z * t))
             for ol in ("row", "mma-B"):
                 a = dict(
-                    x=16,
-                    y=4,
-                    z=4,
+                    x=x,
+                    y=y,
+                    z=z,
                     t=t,
                     fused_rope=has_rope,
                     out_layout=ol,
                     padding_initialized=1 < b < 8 and ol == "mma-B",
                 )
-                for cut in ("row", "chunk", "scores"):
+                cuts = ["row", "chunk", "scores"]
+                if graph.sm >= 90 and 2 <= chunks <= 8 and graph.schedule.get("cluster_attention"):
+                    cuts.append("cluster")
+                for cut in cuts:
                     key = f"attention/{key0}/{cut}/t{t}/{ol}"
                     fresh = {}
-                    if cut == "row":
+                    if cut == "cluster":
+                        acts = [
+                            macro(
+                                "attn_row",
+                                block,
+                                inputs,
+                                [*published, output],
+                                cluster_merge=True,
+                                **a,
+                            )
+                        ]
+                        cost = graph.schedule.get("cluster_attention_us", 4.5) + 0.003 * s
+                    elif cut == "row":
                         acts = [macro("attn_row", block, inputs, [*published, output], **a)]
                         cost = 2.2 + 0.055 * s
                     elif cut == "chunk":
@@ -326,9 +368,9 @@ def patterns(graph, match, indices):
                         cost = 4.7 + 0.006 * s + 0.18 * b
                     else:
                         fresh = {
-                            prob: value([b, m["heads"], chunks, 4, t], "fp32"),
-                            md: value([b, m["heads"], chunks, 4, 2], "fp32"),
-                            p: value([b, m["heads"], chunks, 4, m["head_dim"]], "fp32"),
+                            prob: value([b, m["heads"], chunks, z, t], "fp32"),
+                            md: value([b, m["heads"], chunks, z, 2], "fp32"),
+                            p: value([b, m["heads"], chunks, z, m["head_dim"]], "fp32"),
                         }
                         sliced = dict(a, state_slices=True)
                         acts = [
@@ -348,6 +390,39 @@ def patterns(graph, match, indices):
                     if not has_rope:
                         cost -= 0.65
                     yield Choice(end, key, cost, acts, fresh, {inputs[0]: "row"}, {output: ol})
+                    queue = graph.schedule.get("ready_queue", {})
+                    if has_rope and queue.get("cut") == cut and cut in ("scores", "chunk"):
+                        attrs = dict(
+                            a,
+                            banks=queue["banks"],
+                            workers=queue["workers"],
+                            trace=queue.get("trace", False),
+                            home_bank=queue.get("home_bank","cta"),
+                            producer_sm_residues=queue.get("producer_sm_residues",0),
+                        )
+                        group = macro("ready_group", block, inputs, [*published, output], **attrs)
+                        group["stages"] = acts
+                        group["workspace_values"] = fresh
+                        group["connections"] = [
+                            dict(
+                                source=j,
+                                destination=j + 1,
+                                transport="ready_queue",
+                                mapping="same_tile"
+                                if act["kind"] == "attn_scores"
+                                else "reduction",
+                                banks=attrs["banks"],
+                            )
+                            for j, act in enumerate(acts[:-1])
+                        ]
+                        yield Choice(
+                            end,
+                            key + f"/ready/{attrs['banks']}/{attrs['workers']}",
+                            queue["cost_us"] + 0.12 * (ol == "mma-B"),
+                            [group],
+                            reads={inputs[0]: "row"},
+                            writes={output: ol},
+                        )
     elif ops == ARGMAX:
         previous = first
         for op in block[1:]:
@@ -390,6 +465,12 @@ def add_compound_choices(graph, candidates):
 
     for ids, args, outs, width in regions(graph):
         insts = [graph.ops[i] for i in ids]
+        if graph.schedule.get("lane_queue"):
+            from inst_ready_lane import candidate
+
+            queued = candidate(graph, ids, args, outs, width, graph.schedule["lane_queue"])
+            if queued:
+                candidates.append((ids, queued))
         traffic = (len(args) + len(outs)) * width * graph.program["batch"] * 2
         cost = 1.35 + traffic / 2.5e6 + 0.025 * len(insts)
         for transport in ("cuda", "live_queue", "vdcores"):
@@ -459,6 +540,33 @@ def add_compound_choices(graph, candidates):
             )
         )
     candidates.extend(folded)
+    clustered = []
+    for ids, c in candidates:
+        if graph.sm < 90 or len(c.macros) != 2 or c.macros[1]["kind"] != "dense_reduce":
+            continue
+        dense, collector = c.macros
+        attrs = dict(dense["attrs"], cluster_reduce=True)
+        price = graph.schedule.get("cluster_dense", {}).get(f"{attrs['rows']}x{attrs['cols']}")
+        if price is None or not 2 <= attrs["splits"] <= 8:
+            continue
+        insts = instruction_lists(DenseSpec.from_attrs(attrs))["dense"]
+        fused = macro(
+            "dense", insts, dense["inputs"] + collector["inputs"][1:], collector["outputs"], **attrs
+        )
+        clustered.append(
+            (
+                ids,
+                Choice(
+                    c.end,
+                    c.key + "/cluster",
+                    max(0.01, c.cost - price),
+                    [fused],
+                    reads=c.reads,
+                    writes=c.writes,
+                ),
+            )
+        )
+    candidates.extend(clustered)
     n_by_input = defaultdict(list)
     for ids, c in candidates:
         if (
@@ -513,7 +621,7 @@ def add_compound_choices(graph, candidates):
 
 
 def compile_program(
-    program, *, costs=None, strategy="auto", sm=90, allow_pdl=True, profiles=None, explain=False
+    program, *, costs=None, strategy="auto", sm=90, allow_pdl=True, profiles=None, explain=False, schedule_profile=None
 ):
     validate(program)
     if strategy not in ("auto", "cuda", "atomic", "live_queue", "vdcores", "pdl"):
@@ -523,7 +631,15 @@ def compile_program(
         raise ValueError("Candidate costs must be finite nonnegative microseconds")
     from inst_costs import profiles as read_profiles
 
+    from inst_feedback import select, place_dense, place_loads
     graph = Graph(program)
+    graph.sm = sm
+    graph.schedule = (
+        select(program, schedule_profile, sm)
+        if profiles is None or schedule_profile is not None
+        else {}
+    )
+    costs = {**graph.schedule.get("costs",{}), **costs}
     if profiles is None and sm == 90:
         result = Path(__file__).resolve().parent / "results"
         profiles = sorted(result.glob("inst-dense-costs-*-h100.json.gz")) + sorted(
@@ -576,7 +692,9 @@ def compile_program(
         )
     from inst_connections import bind_endpoints
 
+    place_dense(macros,graph.schedule)
     bind_endpoints(macros, values, programmatic)
+    place_loads(macros,graph.schedule)
     from inst_dependencies import realization
 
     transfers = realization(graph, chosen, macros)
@@ -586,6 +704,7 @@ def compile_program(
         if e["payload"] == "completion"
     }
     return dict(
+        **({"schedule":graph.schedule} if graph.schedule else {}),
         search=search,
         calibration=profile_digests,
         transfers=transfers,
@@ -645,6 +764,9 @@ if __name__ == "__main__":
         action="store_true",
         help="Record all candidate instruction sets, boundary costs and rejected cuts",
     )
+    schedule = parser.add_mutually_exclusive_group()
+    schedule.add_argument("--schedule-profile", type=Path)
+    schedule.add_argument("--no-schedule-profile", dest="schedule_profile", action="store_const", const=False)
     parser.add_argument("--emit-ir", type=Path)
     parser.add_argument("--profiles", nargs="*", type=Path)
     parser.add_argument("--costs", type=Path)
@@ -667,6 +789,7 @@ if __name__ == "__main__":
         costs=json.loads(args.costs.read_text()) if args.costs else None,
         strategy=args.strategy,
         profiles=args.profiles,
+        schedule_profile=args.schedule_profile,
         explain=args.explain,
     )
     args.output.write_text(json.dumps(plan, indent=2) + "\n")

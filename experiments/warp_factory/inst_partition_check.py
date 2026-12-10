@@ -173,6 +173,8 @@ def cpu_checks(configs):
         shuffled=scattered_order(program)
         results[name+"/scattered"]=invariance(program,shuffled)
         results[name+"/scattered_measured"]=invariance(program,shuffled,calibrated=True)
+        single = llama_program(cfg,1,256)
+        results[name+"/single_measured"]=invariance(single,scattered_order(single),calibrated=True)
     # The left branch spans indices [0,2,3], enclosing an unrelated donor
     # action whose independent consumer is selected in a different region.
     base=lane_program(3,2056)

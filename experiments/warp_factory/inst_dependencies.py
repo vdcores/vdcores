@@ -143,6 +143,9 @@ def internal_ok(edge, ids, choice, graph):
             return u < v
     if edge["mapping"] == "whole_grid":
         return False
+    if len(m) == 1 and m[0]["kind"] == "ready_group" and m[0]["stages"][0]["kind"] == "pointwise":
+        sequence = [op for stage in m[0]["stages"] for op in stage["insts"]]
+        return edge["mapping"] == "same_tile" and sequence.index(graph.ops[edge["producer"]]) < sequence.index(graph.ops[edge["consumer"]])
     if len(m) == 1 and m[0]["kind"] in ("pointwise", "lane"):
         return edge["mapping"] == "same_tile" and ids.index(edge["producer"]) < ids.index(
             edge["consumer"]
@@ -159,6 +162,12 @@ def internal_ok(edge, ids, choice, graph):
 
 def local_transport(macro, source_op, target_op):
     a = macro["attrs"]
+    if (a.get("cluster_merge") and target_op == "attn_merge") or (
+        a.get("cluster_reduce")
+        and source_op == "partial.reduce.warps"
+        and target_op == "bf16.round"
+    ):
+        return "cluster_barrier"
     if macro["kind"] == "argmax" and target_op == "argmax.merge":
         return a["internal_transport"]
     if macro["kind"] == "lane":
@@ -201,9 +210,12 @@ def realization(graph, chosen, macros):
                 raise ValueError("Early launch cannot satisfy whole-grid execute-after")
         if e["payload"] == "completion" and e["explicit"]:
             src, dst = macros[i], macros[j]
-            if src["kind"] in ("lane", "pointwise"):
-                pos = src["insts"].index(graph.ops[e["producer"]])
-                tokens = src["attrs"].setdefault("publish_tokens", [])
+            publisher = src
+            if src["kind"] == "ready_group" and src["stages"][0]["kind"] == "pointwise":
+                publisher = next(s for s in src["stages"] if graph.ops[e["producer"]] in s["insts"])
+            if publisher["kind"] in ("lane", "pointwise"):
+                pos = publisher["insts"].index(graph.ops[e["producer"]])
+                tokens = publisher["attrs"].setdefault("publish_tokens", [])
                 if pos not in tokens:
                     tokens.append(pos)
             if i == j and dst["kind"] in ("lane", "pointwise"):
@@ -232,6 +244,8 @@ def realization(graph, chosen, macros):
                 )
                 else "register"
             )
+            if transport == "cluster_barrier":
+                storage="cluster_shared"
             if transport in ("atomic", "live_queue") and macros[i]["kind"] == "argmax":
                 # The work cursor distributes tiles. A separate acq_rel counter
                 # publishes their partials to the last-arriving CTA.
@@ -239,5 +253,26 @@ def realization(graph, chosen, macros):
                 transport = "atomic"
         else:
             storage = "cuda_dependency" if e["payload"] == "completion" else "device_global"
-        transfers.append(dict(**e, from_macro=i, to_macro=j, transport=transport, storage=storage))
+        detail = {}
+        if i == j and macros[i]["kind"] == "ready_group":
+            stages = macros[i]["stages"]
+            u, v = (
+                next(k for k, m in enumerate(stages) if graph.ops[e[n]] in m["insts"])
+                for n in ("producer", "consumer")
+            )
+            detail = dict(from_stage=u, to_stage=v)
+            if u != v:
+                transport, storage = "ready_queue", "device_global"
+            if stages[u]["kind"] == "pointwise" and e["explicit"] and e["payload"] == "completion":
+                stage = stages[u]
+                pos = stage["insts"].index(graph.ops[e["producer"]])
+                if u == v:
+                    end = stage["insts"].index(graph.ops[e["consumer"]])
+                    sources = (
+                        stage["attrs"].setdefault("await_sources", {}).setdefault(str(end), [])
+                    )
+                    if pos not in sources:
+                        sources.append(pos)
+                    transport, storage = "warp_sync", "cta_shared"
+        transfers.append(dict(**e, from_macro=i, to_macro=j, transport=transport, storage=storage,**detail))
     return transfers

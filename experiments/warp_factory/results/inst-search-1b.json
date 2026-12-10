@@ -1,0 +1,170 @@
+{
+  "axes": [
+    {
+      "name": "launch_overlap",
+      "choices": {
+        "expanded": {
+          "pdl_credit_us": {
+            "*": 1.5
+          }
+        },
+        "cuda": {
+          "pdl_credit_us": {
+            "*": -100
+          }
+        }
+      }
+    },
+    {
+      "name": "attention_tiles",
+      "choices": {
+        "heads2": {
+          "attention": {
+            "x": 16,
+            "y": 2,
+            "z": 8,
+            "t": 4
+          }
+        },
+        "heads2_z16": {
+          "attention": {
+            "x": 16,
+            "y": 2,
+            "z": 16,
+            "t": 2
+          }
+        },
+        "heads1": {
+          "attention": {
+            "x": 32,
+            "y": 1,
+            "z": 8,
+            "t": 4
+          }
+        }
+      }
+    },
+    {
+      "name": "attention_partition",
+      "choices": {
+        "cluster": {
+          "cluster_attention": true,
+          "cluster_attention_us": 1
+        },
+        "pv_fifo": {
+          "ready_queue": {
+            "cut": "chunk",
+            "banks": 1,
+            "workers": 64,
+            "cost_us": 0.1
+          }
+        },
+        "pv_four_fifos": {
+          "ready_queue": {
+            "cut": "chunk",
+            "banks": 4,
+            "workers": 64,
+            "cost_us": 0.1
+          }
+        },
+        "scores_pv_fifos": {
+          "ready_queue": {
+            "cut": "scores",
+            "banks": 8,
+            "workers": 32,
+            "cost_us": 0.1
+          }
+        }
+      }
+    },
+    {
+      "name": "projection_warps",
+      "choices": {
+        "gate": {
+          "projection": {
+            "16384x2048": {
+              "stages": 16,
+              "order": "packet_first"
+            }
+          }
+        },
+        "projected": {
+          "projection": {
+            "16384x2048": {
+              "stages": 16,
+              "order": "packet_first"
+            },
+            "3072x2048": {
+              "stages": 4,
+              "order": "packet_first",
+              "weight_layout": "row",
+              "warps": 32
+            },
+            "128256x2048": {
+              "warps": 32,
+              "stages": 4,
+              "order": "stream",
+              "weight_layout": "row"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "weights",
+      "choices": {
+        "gate_smem": {
+          "projection": {
+            "16384x2048": {
+              "warps": 8,
+              "stages": 4
+            }
+          },
+          "dense": {
+            "16384x2048": {
+              "packet_delivery": "loader_warp"
+            }
+          }
+        },
+        "compact_down": {
+          "dense": {
+            "2048x8192": {
+              "compact_partials": true
+            }
+          }
+        },
+        "prefetched": {
+          "lookahead": {
+            "16384x2048": {
+              "bytes": 1048576,
+              "distance": 1,
+              "workers": 64
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "down_partition",
+      "choices": {
+        "cluster": {
+          "cluster_dense": {
+            "2048x8192": 2
+          }
+        },
+        "cluster_prefetched": {
+          "cluster_dense": {
+            "2048x8192": 2
+          },
+          "lookahead": {
+            "16384x2048": {
+              "bytes": 1048576,
+              "distance": 1,
+              "workers": 64
+            }
+          }
+        }
+      }
+    }
+  ]
+}

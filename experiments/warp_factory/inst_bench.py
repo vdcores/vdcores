@@ -51,16 +51,48 @@ def trace_summaries(runner, tracer, path):
     runner.graph.replay()
     torch.cuda.synchronize()
     check(tracer, tracer.end_trace())
+    return timeline_summary(path.read_text().splitlines(), runner.macros)
+
+
+def timeline_summary(lines, macros):
+    """Aggregate physical kernel intervals. Overlapping kernels count once in busy time."""
     durations = Counter()
-    ids = set()
-    for line in path.read_text().splitlines():
+    intervals = {}
+    for line in lines:
         start, end, _, _, _, label, _ = line.split("\t")
         mid, role = label.split("/", 1)
-        ids.add(int(mid))
-        durations[role] += (int(end) - int(start)) / 1000
-    if len(ids) != len(runner.macros):
+        start, end = int(start), int(end)
+        if end < start:
+            raise ValueError("Invalid kernel interval")
+        intervals.setdefault(int(mid), []).append((start, end))
+        durations[role] += (end - start) / 1000
+    if set(intervals) != {m["id"] for m in macros}:
         raise ValueError("Profiler missed planned macro nodes")
-    return dict(durations)
+    spans = sorted(span for group in intervals.values() for span in group)
+    first = retired = spans[0][0]
+    busy = 0
+    for start, end in spans:
+        busy += max(0, end - max(start, retired))
+        retired = max(retired, end)
+    edges = []
+    for m in macros:
+        for edge in m["incoming"]:
+            if edge["transport"] != "pdl":
+                continue
+            source, target = edge["source"], m["id"]
+            ns = sum(
+                max(0, min(v, b) - max(u, a))
+                for u, v in intervals[source]
+                for a, b in intervals[target]
+            )
+            edges.append(dict(source=source, target=target, overlap_us=ns / 1000))
+    return dict(durations), dict(
+        span_us=(retired - first) / 1000,
+        busy_us=busy / 1000,
+        idle_us=(retired - first - busy) / 1000,
+        concurrent_kernel_us=sum(durations.values()) - busy / 1000,
+        pdl_edges=edges,
+    )
 
 
 def clocks(device):
@@ -150,6 +182,7 @@ def benchmark(args):
                 args.context,
                 costs=costs,
                 placement_profile=args.placement_profile,
+                schedule_profile=args.schedule_profile,
                 strategy=args.strategy,
                 allow_pdl=not args.no_pdl,
                 tile_batches=(
@@ -248,11 +281,14 @@ def benchmark(args):
             )
         binaries = {}
         for name, lib in runner.libraries.items():
-            path = lib.path if hasattr(lib, "path") else lib.so
-            binaries[name] = {
-                "name": path.name,
-                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            }
+            paths = (
+                set(lib.paths.values())
+                if hasattr(lib, "paths")
+                else [lib.path if hasattr(lib, "path") else lib.so]
+            )
+            for index, path in enumerate(sorted(paths)):
+                key = name if len(paths) == 1 else f"{name}/{index}"
+                binaries[key] = {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         result = dict(
             backend="warp-inst",
             physical_batch=plan["batch"],
@@ -313,9 +349,10 @@ def benchmark(args):
                 and max(full_norm_errors) <= 0.05
                 and max(full_kv_errors) <= 0.10,
             }
+            result["passed"] &= result["full_reference"]["passed"]
         if tracer:
             path = args.trace_dir / f"{args.model.name}-B{b}.tsv"
-            result["profile_total_us"] = trace_summaries(runner, tracer, path)
+            result["profile_total_us"], result["timeline"] = trace_summaries(runner, tracer, path)
         rows.append(result)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(rows, indent=2, allow_nan=False) + "\n")
@@ -338,6 +375,9 @@ if __name__ == "__main__":
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--repeats", type=int, default=11)
     ap.add_argument("--prefix-cache-dir", required=True, type=Path)
+    schedule = ap.add_mutually_exclusive_group()
+    schedule.add_argument("--schedule-profile", type=Path)
+    schedule.add_argument("--no-schedule-profile", dest="schedule_profile", action="store_const", const=False)
     ap.add_argument("--costs", type=Path)
     ap.add_argument("--plans", type=Path)
     ap.add_argument(

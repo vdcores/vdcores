@@ -3,6 +3,7 @@
 // The online update and QK dot loops specialize FlashInfer's compute_qk
 // at the unmasked, already-rotated GQA decode variant. See README.
 #pragma once
+#include <cooperative_groups.h>
 #include <flashinfer/attention/decode.cuh>
 #include <flashinfer/attention/variants.cuh>
 #include "norm.cuh"
@@ -29,8 +30,11 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
         struct { float o[Z*Y*D],md[Z*Y*2]; } states;
     };
     int x=threadIdx.x,y=threadIdx.y,z=threadIdx.z;
-    int tid=(z*Y+y)*X+x,b=blockIdx.z,head=blockIdx.x*Y+y,kv=head/(Q/K);
-    size_t row=size_t(b)*Q+head,base=(size_t(b)*K+kv)*S*D;
+    int group,chunk,b,tid,head,kv;
+    size_t row,base;
+    __device__ Attention(int group=blockIdx.x,int chunk=blockIdx.y,int batch=blockIdx.z)
+        :group(group),chunk(chunk),b(batch),tid((z*Y+y)*X+x),head(group*Y+y),kv(head/(Q/K)),
+         row(size_t(b)*Q+head),base((size_t(b)*K+kv)*S*D) {}
     Params<D,S> params;
     Variant variant{params,uint32_t(b),nullptr};
     Vector q;
@@ -59,7 +63,7 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
                 BF key=rotate<D>(raw,c,s,d),val=raw[K*D+d];
                 sm.kv.k[slot]=key;
                 sm.kv.v[slot]=val;
-                if((blockIdx.x*Y)%(Q/K)==0) {
+                if((group*Y)%(Q/K)==0) {
                     size_t off=base+size_t(S-1)*D+d;
                     k[off]=key;
                     v[off]=val;
@@ -99,7 +103,7 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
 #pragma unroll
         for(int i=0;i<V;++i) st.o[i]*=scale;
     }
-    __device__ size_t slice() const {return (row*C+blockIdx.y)*Z+z;}
+    __device__ size_t slice() const {return (row*C+chunk)*Z+z;}
     __device__ void export_scores(float* prob,float* md) {
         auto i=slice();
         if(x==0) {
@@ -121,8 +125,31 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
     __device__ void merge_z(Storage& sm) {
         flashinfer::sync_state<V,X,Y,Z>(variant,st,sm.states.o,sm.states.md,x,y,z);
     }
+    // Each CTA owns a disjoint KV interval in one hardware cluster. Retain
+    // the per-head numerator and moments until rank zero has consumed them.
+    __device__ void merge_cluster(Storage& sm) {
+        auto cluster=cooperative_groups::this_cluster();
+        __syncthreads();
+        if(z==0) {
+            st.o.store(sm.states.o+y*D+x*V);
+            if(x==0) {sm.states.md[2*y]=st.m; sm.states.md[2*y+1]=st.d;}
+        }
+        cluster.sync();
+        if(chunk==0 && z==0) {
+            State combined;
+#pragma unroll
+            for(int part=0;part<C;++part) {
+                Storage* other=cluster.map_shared_rank(&sm,part);
+                Vector o;
+                o.load(other->states.o+y*D+x*V);
+                combined.merge(o,other->states.md[2*y],other->states.md[2*y+1]);
+            }
+            st=combined;
+        }
+        cluster.sync();
+    }
     __device__ void publish(float* partial,float* md) {
-        size_t i=row*C+blockIdx.y;
+        size_t i=row*C+chunk;
         st.o.store(partial+i*D+x*V);
         if(x==0) {md[2*i]=st.m;md[2*i+1]=st.d;}
     }

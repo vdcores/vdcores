@@ -74,6 +74,9 @@ def emit(macro, model, batch, context):
         check_operands(macro)
     if attrs.get("out_layout","row") not in ("row","mma-B"):
         raise ValueError(f"Unknown physical output layout for {k}")
+    clustered = bool(attrs.get("cluster_merge"))
+    if clustered and k != "attn_row":
+        raise ValueError("Cluster merge requires full attention instructions")
     S, B = int(context), int(batch)
     if B<1:
         raise ValueError("Batch must be positive")
@@ -92,7 +95,14 @@ def emit(macro, model, batch, context):
         width=int(attrs["width"])
         for idx in attrs["prefetch_args"]:
             body.append(f'if((blockIdx.x*128+threadIdx.x)*8<{B*width}) asm volatile("prefetch.global.L2 [%0];" :: "l"(p{idx}+(blockIdx.x*128+threadIdx.x)*8) : "memory");')
-    if attrs.get("acquire"):
+    early_cache = bool(
+        attrs.get("acquire") and fused and k in ("attn_row", "attn_chunk", "attn_scores")
+    )
+    if attrs.get("acquire") and k == "norm" and not embed:
+        body.append(
+            f'for(int j=threadIdx.x*8;j<{H};j+=blockDim.x*8) asm volatile("prefetch.global.L2 [%0];" :: "l"(p1+j) : "memory");'
+        )
+    if attrs.get("acquire") and not early_cache:
         body.append("cudaGridDependencySynchronize();")
     if attrs.get("trigger"):
         body.append("cudaTriggerProgrammaticLaunchCompletion();")
@@ -119,10 +129,11 @@ def emit(macro, model, batch, context):
             sig[0]="const int64_t*"
         row=f"p1+p0[b]*{H}" if embed else f"p0+b*{H}"
         gamma="p2" if embed else "p1"
+        reduce="reduce_in_each_warp" if attrs.get("warp_broadcast") else "reduce"
         statements={"embed.gather":f"const BF* embedding_row={row};",
                     "norm_load":f"a.load({'embedding_row' if embed else row});",
                     "norm_sumsq":"float sum=a.sumsq();",
-                    "norm_reduce":f"float inv=a.reduce(sum,scratch,{eps});",
+                    "norm_reduce":f"float inv=a.{reduce}(sum,scratch,{eps});",
                     "norm_apply":f"a.apply<{B},{str(fragments).lower()},{stage},{padding}>({gamma},inv,p{nin+nout-1},b);"}
         for op in ops:
             body.append(statements[op])
@@ -152,7 +163,9 @@ def emit(macro, model, batch, context):
                       else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);"),
                      f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]
         else:
-            split=k!="attn_row"
+            split = k != "attn_row" or clustered
+            if clustered and not 2 <= C <= 8:
+                raise ValueError("Attention requires two through eight CTAs per cluster")
             grid,block=f"dim3({Q//Y},{C if split else 1},{B})",f"dim3({X},{Y},{Z})"
             body += [f"using A=Attention<{Q},{K},{D},{S},{X},{Y},{Z},{T}>;",
                      "A a; __shared__ A::Storage sm;"]
@@ -161,13 +174,22 @@ def emit(macro, model, batch, context):
                 body += [f"a.stage<false,false,true>(sm,nullptr,p1,blockIdx.y*{Z*T});",
                          "a.import_scores(p0);", "__syncthreads();","a.pv(sm);","a.export_pv(p2);"]
             else:
+                read_v = str(k != "attn_scores").lower()
+                if early_cache:
+                    body += [
+                        f"a.stage<true,true,{read_v}>(sm,p3,p4,blockIdx.y*{Z * T});",
+                        "cudaGridDependencySynchronize();",
+                    ]
                 body += ["a.rope_q(p0,p1,p2);" if fused else "a.load_q(p0);",
                      "int begin=blockIdx.y;" if split else "int begin=0;",
                      f"for(int block=begin;block<{'begin+1' if split else C};++block) {{",
                      f"int first=block*{Z*T};"]
                 read_v=str(k!="attn_scores").lower()
                 if fused:
-                    body += [f"a.stage<true,true,{read_v}>(sm,p3,p4,first);","a.rope_kv(sm,p0,p1,p2,p5,p6,first);"]
+                    if not early_cache or not split:
+                        guard = "if(block!=begin) " if early_cache else ""
+                        body.append(guard + f"a.stage<true,true,{read_v}>(sm,p3,p4,first);")
+                    body.append("a.rope_kv(sm,p0,p1,p2,p5,p6,first);")
                 else:
                     vals="nullptr" if k=="attn_scores" else "p2"
                     body += [f"a.stage<false,true,{read_v}>(sm,p1,{vals},first);"]
@@ -179,8 +201,15 @@ def emit(macro, model, batch, context):
                     sig[-2:]=["float*","float*"]
                     body.append(f"a.export_scores(p{nin+nout-2},p{nin+nout-1});")
                 else:
-                    body += ["a.merge_z(sm);", "if(threadIdx.z!=0) return;"]
-                    if split:
+                    body.append("a.merge_z(sm);")
+                    if clustered:
+                        body += [
+                            "a.merge_cluster(sm);",
+                            "if(blockIdx.y!=0 || threadIdx.z!=0) return;",
+                        ]
+                    else:
+                        body.append("if(threadIdx.z!=0) return;")
+                    if split and not clustered:
                         sig[-2:]=["float*","float*"]
                         body.append(f"a.publish(p{nin+nout-2},p{nin+nout-1});")
                     else:
@@ -194,9 +223,44 @@ def emit(macro, model, batch, context):
             raise ValueError("Elementwise width must be a multiple of 8")
         body += [f"int base=(blockIdx.x*blockDim.x+threadIdx.x)*{per};",
                  f"if(base>={B*width}) return;",*pointwise_instructions(macro)]
+    loads = macro.get("early_loads", [])
+    if loads:
+        # The numeric block ranks are unchanged. Additional x ranks, when
+        # requested, execute only the independent memory instructions.
+        if k == "norm":
+            nx, ny, nz = B, 1, 1
+        elif k == "attn_merge":
+            nx, ny, nz = B * Q, 1, 1
+        else:
+            nx, ny, nz = Q // Y, C if split else 1, B
+        extra = max((r["workers"] + ny * nz - 1) // (ny * nz) for r in loads)
+        grid = f"dim3({nx + extra},{ny},{nz})"
+        prefix = [
+            f"const int yz=blockIdx.y+blockIdx.z*{ny};",
+            "const int tid=threadIdx.x+blockDim.x*(threadIdx.y+blockDim.y*threadIdx.z);",
+        ]
+        for r in loads:
+            ptr = len(sig)
+            sig.append("const char*")
+            size, chunk = r["bytes"], r["chunk"]
+            dedicated = bool(r["workers"])
+            ranks = extra if dedicated else nx
+            guard = f"blockIdx.x>={nx}" if dedicated else f"blockIdx.x<{nx}"
+            start = f"(blockIdx.x-{nx})" if dedicated else "blockIdx.x"
+            prefix.append(f"""if({guard} && tid==0) {{
+                for(int offset=({start}+yz*{ranks})*{chunk};offset<{size};offset+={ranks * ny * nz * chunk}) {{
+                    unsigned n=min({chunk},{size}-offset);
+                    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p{ptr}+offset),"r"(n):"memory");
+                }}
+            }}""")
+        if extra:
+            trigger = "cudaTriggerProgrammaticLaunchCompletion();" if attrs.get("trigger") else ""
+            prefix.append(f"if(blockIdx.x>={nx}) {{{trigger} return;}}")
+        body=prefix+body
     args=",".join(t+" p"+str(i) for i,t in enumerate(sig))
     kernel='\n'.join(body)
-    content=f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
+    cluster_dims = f"__cluster_dims__(1,{C},1) " if clustered else ""
+    content=f"__global__ void {cluster_dims}KERNEL({args}) {{\n{kernel}\n}}\n"
     content+=f'extern "C" int LAUNCH(void** ptr,cudaStream_t stream) {{\n'
     content+=f'void* args[{len(sig)}]; for(int i=0;i<{len(sig)};++i) args[i]=ptr+i;\n'
     if attrs.get("acquire"):
@@ -225,7 +289,7 @@ class Library:
             fn=getattr(self.lib,f"launch_{idx}")
             fn.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
             fn.restype=ctypes.c_int
-            self.bindings[m["id"]]=(fn,tuple(m["inputs"]+m["outputs"]),m["kind"],m.get("attrs",{}))
+            self.bindings[m["id"]]=(fn,tuple(m["inputs"]+m["outputs"]+[("weight_packets",r["consumer"]) for r in m.get("early_loads",[])]),m["kind"],m.get("attrs",{}))
     def run(self,macro,buffers,stream):
         fn,names,k,attrs=self.bindings[macro["id"]]
         tensors=[buffers[n] for n in names]
@@ -250,7 +314,7 @@ def compile_many(macros,model,batch,context):
     for m in macros:
         code=emit(m,model,batch,context)
         ids.append(blocks.setdefault(code,len(blocks)))
-    src='#include "pointwise.cuh"\n#include "norm.cuh"\n#include "attention.cuh"\n'
+    src='#include "pointwise.cuh"\n#include "attention.cuh"\n'
     for block,i in blocks.items():
         src+=block.replace("KERNEL",f"inst_{i}").replace("LAUNCH",f"launch_{i}")
     flags=["-O3","-std=c++17","-arch=sm_90a","-shared","-Xcompiler=-fPIC"]

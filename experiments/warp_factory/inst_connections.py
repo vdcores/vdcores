@@ -1,6 +1,7 @@
 """Legal early-release connections from the available instruction implementations."""
 
 PUBLISH = {
+    "ready_group",
     "norm",
     "norm_apply",
     "retire_norm",
@@ -20,6 +21,11 @@ PUBLISH = {
 def early_inputs(m, values):
     if m["kind"] == "dense" and any(i["op"] == "load.weight.packet" for i in m["insts"]):
         return [j for j, n in enumerate(m["inputs"]) if values[n]["role"] == "weight"]
+    if m["kind"] in ("attn_chunk", "attn_scores", "attn_row") and m["attrs"].get("fused_rope"):
+        # The current position stays private until acquire. Prior cache positions are immutable.
+        return [3, 4] if all(values[n]["role"] == "cache" for n in m["inputs"][3:5]) else []
+    if m["kind"] == "norm" and not m["attrs"].get("embed"):
+        return [1] if values[m["inputs"][1]]["role"]=="weight" else []
     if m["kind"] == "pointwise":
         return [j for j, n in enumerate(m["inputs"]) if values[n]["role"] in ("weight", "input")]
     return []

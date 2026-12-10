@@ -36,6 +36,19 @@ template<int H, int N> struct Norm {
         for(int offset=16;offset;offset/=2) sum+=flashinfer::math::shfl_xor_sync(sum,offset);
         return sum;
     }
+    // Each warp consumes the same small vector of warp sums and computes
+    // the same XOR tree. No second CTA-wide notification is needed.
+    __device__ float reduce_in_each_warp(float sum,float* scratch,float eps) {
+        if constexpr(N>32) {
+            int lane=threadIdx.x%32;
+            if(lane==0) scratch[threadIdx.x/32]=sum;
+            __syncthreads();
+            sum=lane<N/32?scratch[lane]:0.f;
+#pragma unroll
+            for(int offset=16;offset;offset/=2) sum+=flashinfer::math::shfl_xor_sync(sum,offset);
+        }
+        return flashinfer::math::rsqrt(sum/float(H)+eps);
+    }
     __device__ float reduce(float sum,float* scratch,float eps) {
         int lane=threadIdx.x%32,warp=threadIdx.x/32;
         if(lane==0) scratch[warp]=sum;

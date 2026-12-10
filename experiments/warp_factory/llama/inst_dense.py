@@ -38,8 +38,51 @@ class DenseSpec:
     reduce_acquire: bool = False
     epilogue_trigger: bool = False
     epilogue_acquire: bool = False
+    tiles_per_cta: int = 1
+    compact_partials: bool = False
+    unroll_k: bool = False
+    prefetch: str = "l2"
+    cluster_reduce: bool = False
+    worker_ctas: int = 0
+    packet_delivery: str = "register"
+    tile_stripes: int = 1
 
     def __post_init__(self):
+        if self.packet_delivery not in ("register", "loader_warp"):
+            raise ValueError("Unknown weight packet transport")
+        if self.packet_delivery == "loader_warp" and (
+            self.warps > 8
+            or self.depth != 4
+            or self.worker_ctas
+            or self.tiles_per_cta != 1
+            or self.cluster_reduce
+            or self.prefetch != "l2"
+        ):
+            raise ValueError(
+                "The two-slot loader supports one tile and up to eight compute warps per CTA with four K steps"
+            )
+        if self.worker_ctas < 0 or self.worker_ctas and self.cluster_reduce:
+            raise ValueError("Persistent CTA workers require independent tile groups")
+        if self.cluster_reduce and (
+            not 2 <= self.splits <= 8
+            or self.defer_collect
+            or self.reduce_acquire
+            or self.reduce_trigger
+            or self.materialize != "none"
+        ):
+            raise ValueError(
+                "Cluster retirement requires two through eight local K splits"
+            )
+        if (
+            self.tiles_per_cta not in (1, 2, 4, 8)
+            or self.tiles_per_cta * self.warps > 32
+            or self.rows % (16 * self.tiles_per_cta)
+        ):
+            raise ValueError("Output tiles must fit the CTA and evenly cover the grid")
+        if self.compact_partials and self.batch != 1:
+            raise ValueError("Compact partials require a single live MMA column")
+        if self.prefetch not in ("l2", "l2_full", "register", "register_all"):
+            raise ValueError("Unknown weight delivery schedule")
         if self.role not in (
             "projection",
             "gate_up",
@@ -67,6 +110,12 @@ class DenseSpec:
             )
         if not 1 <= self.batch <= 8 or not 1 <= self.splits <= self.packets:
             raise ValueError("Invalid active batch or K partition count")
+        if self.tile_stripes not in (1, 2, 4, 8, 16, 32):
+            raise ValueError("Output tile stripes must be a power of two up to 32")
+        if self.prefetch == "register_all" and (
+            self.packets % self.splits or self.packets // self.splits > 8
+        ):
+            raise ValueError("Full register preload requires at most eight equal-sized packets per warp")
         if self.gated and self.residual or self.defer_collect and self.splits == 1:
             raise ValueError("Invalid gated residual or deferred unsplit collector")
         if (self.reduce_trigger or self.reduce_acquire) and self.splits == 1:
@@ -95,6 +144,10 @@ class DenseSpec:
             raise ValueError("Output tile group does not divide the matrix")
         if self.order not in ("preload", "packet_first", "stream"):
             raise ValueError("Unknown instruction order")
+
+    @property
+    def global_partials(self):
+        return self.splits > 1 and not self.cluster_reduce
 
     @property
     def tile_group(self):
@@ -141,6 +194,14 @@ class DenseSpec:
             reduce_acquire=a.get("reduce_acquire", False),
             epilogue_trigger=a.get("epilogue_trigger", False),
             epilogue_acquire=a.get("epilogue_acquire", False),
+            tiles_per_cta=a.get("tiles_per_cta", 1),
+            compact_partials=a.get("compact_partials", False),
+            unroll_k=a.get("unroll_k", False),
+            prefetch=a.get("prefetch", "l2"),
+            cluster_reduce=a.get("cluster_reduce", False),
+            worker_ctas=a.get("worker_ctas", 0),
+            packet_delivery=a.get("packet_delivery", "register"),
+            tile_stripes=a.get("tile_stripes", 1),
         )
 
 
@@ -293,6 +354,26 @@ def instruction_lists(spec_or_attrs):
             collect.append(instruction("partial.sum", [acc, f"part{i}"], [f"sum{i}"]))
             acc = f"sum{i}"
         collect += _epilogue(s, acc)
+    if s.cluster_reduce:
+        seq[-1:] = [
+            instruction("cluster.publish", ["reduced"], ["local_partial"]),
+            instruction("cluster.arrive", ["local_partial"], ["all_partials"]),
+        ]
+        for op in collect:
+            if op["op"] == "partial.load":
+                seq.append(
+                    instruction(
+                        "cluster.read", ["all_partials"], op["outputs"], **op["attrs"]
+                    )
+                )
+            elif op["op"] == "bf16.round":
+                seq.append(
+                    instruction("cluster.release", op["inputs"], ["retired_sum"])
+                )
+                seq.append(instruction("bf16.round", ["retired_sum"], op["outputs"]))
+            else:
+                seq.append(op)
+        collect=[]
     lists = {"dense": seq, "dense_reduce": collect}
     if s.materialize == "rounded":
         producer = collect if s.splits > 1 else seq
@@ -367,21 +448,56 @@ def _emit_inst(s, i):
     if kind == "accumulator.zero":
         return "float4 initial{};"
     if kind == "load.weight.prefetch":
+        if s.packet_delivery == "loader_warp":
+            return "// The loader warp independently fetches this packet."
+        address = (
+            f"(packet_address<{s.tile_group},{s.packets}>(tile,first)*{w}+warp)*96+lane"
+        )
+        if s.prefetch == "l2_full":
+            return "\n".join(
+                f'asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + {address} + {offset}) : "memory");'
+                for offset in (0, 32, 64)
+            )
+        if s.prefetch.startswith("register"):
+            count = s.packets // s.splits if s.prefetch == "register_all" else 1
+            return f"packed_packet::Quartet resident[{count}];\n#pragma unroll\nfor(int k=0;k<{count};++k) resident[k]=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,first+k,warp,lane);"
         return f'asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + (packet_address<{s.tile_group},{s.packets}>(tile,first)*{w}+warp)*96+lane));'
     if kind == "pdl.trigger":
         return "cudaTriggerProgrammaticLaunchCompletion();"
     if kind == "pdl.acquire":
         return "cudaGridDependencySynchronize();"
     if kind == "loop.k.begin":
-        return f"float4 loop_sum = initial;\n#pragma unroll 1\nfor (int iter=first; iter<end; iter+={d // 4}) {{\nfloat4 acc0=loop_sum;"
+        unroll = (
+            "" if s.unroll_k or s.acquire and s.prefetch == "register_all" else " 1"
+        )
+        return f"float4 loop_sum = initial;\n#pragma unroll{unroll}\nfor (int iter=first; iter<end; iter+={d // 4}) {{\nfloat4 acc0=loop_sum;"
     if kind == "loop.k.end":
         return f"loop_sum={a[0]};\n}}"
     if kind == "partial.publish":
-        return f"__shared__ float4 shared[{w}][32]; shared[warp][lane]={a[0]};"
+        if s.compact_partials:
+            return f"__shared__ float2 shared[{s.tiles_per_cta}][{w}][8]; if(lane%4==0) shared[group][warp][lane/4]=make_float2({a[0]}.x,{a[0]}.z);"
+        return f"__shared__ float4 shared[{s.tiles_per_cta}][{w}][32]; shared[group][warp][lane]={a[0]};"
     if kind == "cta.sync":
+        if s.packet_delivery == "loader_warp":
+            return (
+                f'asm volatile("bar.sync 1, {w * 32};" ::: "memory"); if(warp) return;'
+            )
+        if s.cluster_reduce: return "__syncthreads();"
         return "__syncthreads(); if (warp) return;"
     if kind == "partial.reduce.warps":
-        return f"auto reduced=reduce_warps<{w}>({a[0]},shared,lane);"
+        guard = "warp==0 ? " if s.cluster_reduce else ""
+        otherwise = " : float4{}" if s.cluster_reduce else ""
+        if s.compact_partials:
+            return f"float4 reduced={guard}reduce_column<{w}>({a[0]},shared[group],lane){otherwise};"
+        return f"auto reduced={guard}reduce_warps<{w}>({a[0]},shared[group],lane){otherwise};"
+    if kind == "cluster.publish":
+        return f"__shared__ float4 published[{s.tiles_per_cta}][32]; if(!warp) published[group][lane]={a[0]};"
+    if kind == "cluster.arrive":
+        return "auto cluster=cooperative_groups::this_cluster(); cluster.sync();"
+    if kind == "cluster.read":
+        return f"float4 {v[0]}{{}}; if(!warp && !split) {v[0]}=*cluster.map_shared_rank(&published[group][lane],{attrs['split']});"
+    if kind == "cluster.release":
+        return f"cluster.sync(); if(warp || split) return; auto retired_sum={a[0]};"
     if kind == "partial.store":
         return f"store_partial<{r},{b}>(partials,{a[0]},split,tile,lane);"
     if kind == "partial.load":
@@ -418,6 +534,12 @@ def _emit_inst(s, i):
         expression = (
             f"load_packet<{w},{s.tile_group},{s.packets}>(weight,tile,{q},warp,lane)"
         )
+        if s.packet_delivery == "loader_warp":
+            expression = "pipe.take(iter-first,warp,lane)"
+        elif s.acquire and s.prefetch == "register_all":
+            expression = f"resident[{q}-first]"
+        elif s.acquire and s.prefetch == "register" and p == 0:
+            expression = f"iter==first ? resident[0] : {expression}"
         if guarded and p:
             expression = f"{check} ? {expression} : packed_packet::Quartet{{}}"
     elif kind == "decode.weight.fragment":
@@ -452,12 +574,53 @@ def emit(s, lists=None):
     args = "const uint4* weight,const uint4* fallback,const BF* activation,BF* output,float* partials,const BF* residual"
     if s.argmax_pairs:
         args += ",unsigned long long* pairs"
-    kernel = f"""__global__ void dense_{key}({args}) {{
-int tile=blockIdx.x, split=blockIdx.y, warp=threadIdx.x/32, lane=threadIdx.x%32;
+    cluster_dims = f"__cluster_dims__(1,{s.splits},1) " if s.cluster_reduce else ""
+    groups = s.rows // (16 * s.tiles_per_cta)
+
+    def tile_rank(rank):
+        stripes = s.tile_stripes
+        if stripes == 1:
+            return rank
+        # Transpose CTA ranks across stripes, including a shorter final row.
+        col = f"(int({rank})%{stripes})"
+        return f"({col}*{groups // stripes}+min({col},{groups % stripes})+int({rank})/{stripes})"
+
+    loader = ""
+    if s.packet_delivery == "loader_warp":
+        loader = f"""__shared__ PacketPipe<{s.warps}> pipe;
+if(!threadIdx.x) pipe.init();
+__syncthreads();
+if(threadIdx.x/32=={s.warps}) {{
+    if(!lane) pipe.load<{s.tile_group},{s.packets}>(weight,base_tile,first,end);
+    return;
+}}"""
+    kernel = f"""__global__ void {cluster_dims}dense_{key}({args}) {{
+int group=threadIdx.x/{s.warps * 32};
+int base_tile={tile_rank("blockIdx.x")}*{s.tiles_per_cta};
+int tile=base_tile+group, split=blockIdx.y, warp=(threadIdx.x/32)%{s.warps}, lane=threadIdx.x%32;
 int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
+{loader}
 {body("dense")}
 }}"""
-    if s.splits > 1:
+    if s.worker_ctas and s.worker_ctas < s.rows // (16 * s.tiles_per_cta):
+        # A device call can retire its compute warps locally. Every worker
+        # rejoins before another tile reuses this CTA's partial-sum storage.
+        formals = "weight,fallback,activation,output,partials,residual" + (
+            ",pairs" if s.argmax_pairs else ""
+        )
+        kernel = f"""__device__ __forceinline__ void tile_{key}({args},int block_tile) {{
+int group=threadIdx.x/{s.warps * 32};
+int tile={tile_rank("block_tile")}*{s.tiles_per_cta}+group, split=blockIdx.y, warp=(threadIdx.x/32)%{s.warps}, lane=threadIdx.x%32;
+int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
+{body("dense")}
+}}
+__global__ void dense_{key}({args}) {{
+for(int t=blockIdx.x;t<{s.rows // (16 * s.tiles_per_cta)};t+=gridDim.x) {{
+    tile_{key}({formals},t);
+    __syncthreads();
+}}
+}}"""
+    if s.global_partials:
         kernel += f"""\n__global__ void collect_{key}(float* partials,BF* output,const BF* residual) {{
 int tile=blockIdx.x*8+threadIdx.x/32, lane=threadIdx.x%32;
 if (tile>={s.rows // 16}) return;
@@ -477,15 +640,18 @@ cfg.attrs=&attr; cfg.numAttrs=1;
 return cudaLaunchKernelEx(&cfg,{kernel_name},{arguments});"""
         return f"{kernel_name}<<<{grid},{threads},0,stream>>>({arguments}); return cudaGetLastError();"
 
-    dense_launch = launch("dense_" + key, args6, "grid", s.warps * 32, s.acquire)
+    dense_blocks = s.rows // (16 * s.tiles_per_cta)
+    if s.worker_ctas:
+        dense_blocks = min(dense_blocks, s.worker_ctas)
+    dense_launch = launch("dense_" + key, args6, "grid", (s.tiles_per_cta*s.warps+int(s.packet_delivery=="loader_warp"))*32, s.acquire)
     small_grid = f"dim3({(s.rows // 16 + 7) // 8})"
     source = f"""{kernel}
 extern "C" int wf_{key}({args},cudaStream_t stream) {{
-dim3 grid({s.rows // 16},{s.splits});
+dim3 grid({dense_blocks},{s.splits});
 {dense_launch}
 }}
 """
-    if s.splits > 1:
+    if s.global_partials:
         collect_launch = launch(
             "collect_" + key,
             "partials,output,residual",
@@ -535,7 +701,7 @@ class Library:
                 epilogue.restype = ctypes.c_int
                 epilogue.argtypes = [ctypes.c_void_p] * 4
                 self.epilogues[s] = epilogue
-            if s.splits > 1:
+            if s.global_partials:
                 collect = getattr(self._so, f"wf_collect_{key}")
                 collect.restype = ctypes.c_int
                 collect.argtypes = [ctypes.c_void_p] * 4
@@ -571,7 +737,7 @@ class Library:
         device = weight.packets.device
         stored_input = 8 if spec.input_fragments and spec.batch > 1 else spec.batch
         self._bound(x, stored_input * spec.cols, torch.bfloat16, device)
-        if spec.splits > 1:
+        if spec.global_partials:
             self._bound(
                 partial, spec.rows * spec.batch * spec.splits, torch.float32, device
             )
@@ -618,7 +784,7 @@ class Library:
     def reduce(self, spec, partial, y, residual=None):
         import torch
 
-        if spec.splits == 1:
+        if not spec.global_partials:
             raise ValueError("Unsplit dense instructions have no collector")
         if spec.materialize == "rounded":
             self._bound(y, spec.batch * spec.rows, torch.bfloat16, partial.device)
@@ -668,7 +834,7 @@ class Library:
             None if materialized else residual,
             pairs=pairs,
         )
-        if spec.splits > 1:
+        if spec.global_partials:
             if spec.defer_collect:
                 return
             self.reduce(spec, partial, target, None if materialized else residual)
@@ -684,7 +850,7 @@ def compile_many(specs, instruction_lists=None):
     }
     if not programs:
         raise ValueError("No dense specs")
-    source = '#include "inst_dense.cuh"\nusing namespace inst_dense;\n' + "\n".join(
+    source = '#include "inst_dense.cuh"\n#include "inst_packet_pipe.cuh"\nusing namespace inst_dense;\n' + "\n".join(
         body for _, body in sorted(set(programs.values()))
     )
     extra_headers = []
@@ -693,7 +859,7 @@ def compile_many(specs, instruction_lists=None):
         extra_headers = ["inst_dense_argmax.cuh", "../inst_misc.cuh"]
     compiler = subprocess.check_output(["nvcc", "--version"], text=True)
     flags = ["-O3", "-std=c++17", "-arch=sm_90a", "-Xcompiler=-fPIC", "-shared"]
-    header_names = ("inst_dense.cuh", "packed_packet.cuh", "packed.cuh", *extra_headers)
+    header_names = ("inst_dense.cuh", "inst_packet_pipe.cuh", "packed_packet.cuh", "packed.cuh", *extra_headers)
     header_bytes = {name: (HERE / name).read_bytes() for name in header_names}
     inputs = {
         name: hashlib.sha256(content).hexdigest()

@@ -18,6 +18,9 @@ def mask(ids):
 
 
 def cover(graph, candidates, costs, strategy, sm, allow_pdl, explain=False):
+    from inst_feedback import geometry
+
+    credits=graph.schedule.get("pdl_credit_us",{})
     nodes = graph.ops
     bit = lambda i: 1 << i
     index = defaultdict(list)
@@ -113,10 +116,13 @@ def cover(graph, candidates, costs, strategy, sm, allow_pdl, explain=False):
                     and c.key.split("/")[1] != strategy
                 ):
                     continue
+                if c.macros[0]["kind"] == "ready_group" and strategy not in ("auto", "live_queue"):
+                    continue
                 if (
                     c.key.startswith("lane/")
                     and strategy in ("cuda", "live_queue", "vdcores")
                     and c.macros[0]["attrs"]["transport"] != strategy
+                    and not (strategy == "live_queue" and c.macros[0]["kind"] == "ready_group")
                 ):
                     continue
                 matches.append(ci)
@@ -146,7 +152,7 @@ def cover(graph, candidates, costs, strategy, sm, allow_pdl, explain=False):
                     key = c.key + ("/pdl" if pdl else "")
                     charge = costs.get(
                         key,
-                        max(0.0, costs.get(c.key, c.cost) - (pdl_credit(first) if pdl else 0.0)),
+                        max(0.0, costs.get(c.key, c.cost) - (credits.get(geometry(first),credits.get("*",pdl_credit(first))) if pdl else 0.0)),
                     )
                     layouts_after = {**layouts, **c.writes}
                     live_after = tuple(

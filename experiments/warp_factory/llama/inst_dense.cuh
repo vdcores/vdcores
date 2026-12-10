@@ -1,6 +1,7 @@
 #pragma once
 #include "packed_packet.cuh"
 #include <cuda_bf16.h>
+#include <cooperative_groups.h>
 
 namespace inst_dense {
 using BF = __nv_bfloat16;
@@ -21,6 +22,32 @@ __device__ __forceinline__ packed_packet::Quartet load_packet(const uint4 *weigh
     const uint4 *p =
         weights + (packet_address<Tiles, Packets>(tile, packet) * Warps + warp) * 96 + lane;
     return {__ldcg(p), __ldcg(p + 32), __ldcg(p + 64)};
+}
+
+// A volatile vector load places the immutable packet in the consuming warp's
+// registers before its grid-dependency wait. The MMA subsequently reuses it.
+__device__ __forceinline__ uint4 early_vector(const uint4* ptr) {
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3},[%4];"
+                 : "=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w) : "l"(ptr) : "memory");
+    return v;
+}
+template<int Warps,int Tiles,int Packets>
+__device__ __forceinline__ packed_packet::Quartet early_packet(const uint4* weights,int tile,
+                                                               int packet,int warp,int lane) {
+    const uint4* p=weights+(packet_address<Tiles,Packets>(tile,packet)*Warps+warp)*96+lane;
+    return {early_vector(p), early_vector(p+32), early_vector(p+64)};
+}
+template<int Warps>
+__device__ __forceinline__ float4 reduce_column(float4 first,const float2 (&sm)[Warps][8],int lane) {
+    float x=first.x, z=first.z;
+#pragma unroll
+    for(int i=1;i<Warps;++i) {
+        float2 v=sm[i][lane/4];
+        x+=v.x;
+        z+=v.y;
+    }
+    return make_float4(x,0,z,0);
 }
 
 template <int Cols, int Batch, bool Fragments>

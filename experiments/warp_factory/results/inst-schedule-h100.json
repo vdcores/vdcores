@@ -1,0 +1,93 @@
+{
+  "workloads": [
+    {
+      "signature": {
+        "model": {
+          "hidden": 2048,
+          "intermediate": 8192,
+          "layers": 16,
+          "heads": 32,
+          "kv_heads": 8,
+          "vocab": 128256,
+          "eps": 1e-05,
+          "head_dim": 64
+        },
+        "batch": 1,
+        "context": 256,
+        "opcodes": {
+          "embed.gather": 1,
+          "norm_load": 33,
+          "norm_sumsq": 33,
+          "norm_reduce": 33,
+          "norm_apply": 33,
+          "accumulator.zero": 65,
+          "loop.k.begin": 65,
+          "load.weight.packet": 65,
+          "decode.weight.fragment": 260,
+          "load.activation.fragment": 260,
+          "mma.m16n8k16": 260,
+          "loop.k.end": 65,
+          "partial.publish": 65,
+          "cta.sync": 65,
+          "partial.reduce.warps": 65,
+          "bf16.round": 65,
+          "output.store": 65,
+          "rope_q": 16,
+          "rope_kv": 16,
+          "attn_qk": 16,
+          "attn_online": 16,
+          "attn_pv": 16,
+          "attn_merge": 16,
+          "attn_normalize": 16,
+          "residual.add": 32,
+          "silu": 16,
+          "gate.multiply": 16,
+          "argmax.load_pair": 1,
+          "argmax.warp_max": 1,
+          "argmax.cta_max": 1,
+          "argmax.merge": 1
+        }
+      },
+      "sm": 90,
+      "schedule": {
+        "pdl_credit_us": {
+          "*": 1.5
+        },
+        "attention": {
+          "x": 16,
+          "y": 2,
+          "z": 16,
+          "t": 2
+        },
+        "projection": {
+          "16384x2048": {
+            "stages": 16,
+            "order": "packet_first"
+          },
+          "3072x2048": {
+            "stages": 4,
+            "order": "packet_first",
+            "weight_layout": "row",
+            "warps": 32
+          },
+          "128256x2048": {
+            "warps": 32,
+            "stages": 4,
+            "order": "stream",
+            "weight_layout": "row"
+          }
+        },
+        "lookahead": {
+          "16384x2048": {
+            "bytes": 1048576,
+            "distance": 1,
+            "workers": 64
+          }
+        },
+        "cluster_dense": {
+          "2048x8192": 2
+        }
+      }
+    }
+  ]
+}

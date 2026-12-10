@@ -1,6 +1,30 @@
 # WarpFactory on Hopper
 
-## Warp-instruction compiler and full decode results
+## Single-token 1B scheduling on H100
+
+The default schedule for Llama 3.2 1B, batch 1 and context 256 runs in **0.8573 and 0.8562 ms** on two prompt seeds. The previous frozen warp-instruction plan took **0.9259 and 0.9260 ms** in the same randomized comparisons. Each median covers 61 timed graph replays per candidate after ten warmups. Timing includes embedding, 16 decoder layers and their KV appends, all logits and on-device greedy selection. The 255-token prefix, checkpoint packing, compilation and graph capture precede timing. The two held-out medians are 6–7 µs above 0.850 ms. [Measured schedules and holdouts](../../experiments/warp_factory/results/inst-single-h100.json.gz)
+
+| Checkpoint and prompt seed | Recompiled graph, ms | Native VDCores, ms | Latency reduction |
+|---|---:|---:|---:|
+| 1B, 791 | 0.8635 | 1.3359 | 35.4% |
+| 8B, 791 | 4.3102 | 5.7417 | 24.9% |
+
+These separate runs used the normal model entry point and the same H100 and physical KV prefix within each pair. The 1B compiler also measured 0.8541 ms on seed 1699 through that entry point. Both 1B prompts and the 8B prompt matched the cached and full-prompt HF greedy outputs, with full logits, normalized hidden state and every layer's newly written K/V checked. This tuning pass targeted 1B. The 8B run exercised the same compiler with its existing 8B calibration. [Qualification records](../../experiments/warp_factory/results/inst-single-h100.json.gz)
+
+The compiler selected 131 launches for 1,678 logical 1B instructions. It maps the attention CTA onto 16 lanes across each head, two heads and 16 position groups, with two positions per group. Eight compute warps issue 16 K steps per gate tile. Sixty-four additional CTAs in the upstream normalization launch prefetch 1 MiB of immutable gate packets into L2. The down projection reduces two K partitions through distributed shared memory inside a CTA cluster, saving one global collector launch per layer. CUDA chooses physical SM IDs. The compiler chooses CTA geometry, worker count, tile order, cluster geometry and queue assignments. Erasing provenance, renaming operands and moving 1,665 instructions through a different legal topological order preserved the selected partition. [Compiler profile](../../experiments/warp_factory/results/inst-schedule-h100.json) · [Partition regression](../../experiments/warp_factory/inst_partition_check.py)
+
+The same instruction IR lowers to offline register schedules, a two-slot shared-memory packet pipeline with a dedicated loader warp, and persistent worker grids with one or more global ready FIFOs. Queue producers release completed tiles and workers claim or steal successor tiles. A worker can choose its home FIFO from its CTA rank or its physical SM ID. A configurable subset of SMs can prefer source tiles and switch to ready successors when the source runs dry. The compiler supports chunk-to-merge and score-to-PV-to-merge attention cuts, plus arbitrary connected same-tile DAGs of supported BF16 lane operations, including fork, join and explicit completion operands. Each worker returns to the scheduler after publishing. A single resident worker can drain the graph. Timestamped tests changed inputs and poisoned outputs on every replay, checked every dependency and compared all outputs bit for bit against offline execution. On the two-request, 247-position attention test, a median 29.5 of 32 merge tasks overlapped unrelated producer work on other SMs. [Queue implementation](../../experiments/warp_factory/inst_ready.cuh) · [Tile audit](../../experiments/warp_factory/inst_ready_check.py) · [ThunderKittens worker scheduling](https://hazyresearch.stanford.edu/blog/2025-09-28-tp-llama-main) · [DeepGEMM dynamic task dispatch](https://github.com/deepseek-ai/DeepGEMM/blob/main/deep_gemm/include/deep_gemm/impls/sm100_bf16_mega_moe.cuh)
+
+| Matched 1B scheduling experiment | Control, ms | Alternative, ms |
+|---|---:|---:|
+| Offline attention cut vs. device queue (132 workers, eight SM-selected FIFOs, six of eight SM groups favor producers) | 0.8679 | 1.0259 |
+| Direct register packet delivery vs. gate shared-memory pipeline (four compute warps plus loader) | 0.8773 | 0.9136 |
+| Offline tile grid vs. 132 persistent CTAs for gate and head | 0.8726 | 1.3609 |
+| Selected schedule with PDL vs. the same cuts, placement and prefetch under ordinary CUDA ordering | 0.8570 | 0.9403 |
+
+The last comparison holds the other scheduling decisions fixed. The selected graph had 113 programmatic dependencies. A separate CUPTI replay recorded intersecting producer/consumer intervals on 112 of them and a kernel span of 845.981 µs. The CUDA-event holdouts above measure full graph replay latency. The tuner searches ordered axes of schedule changes and selects from candidates that pass numerical checks. The source DAG, including explicit completion operands, constrains every lowering. [Search space](../../experiments/warp_factory/results/inst-search-1b.json) · [Optimizer](../../experiments/warp_factory/inst_tune.py) · [Replay workflow](../workflows/warp-inst-validation.md)
+
+## Earlier paired sweep across batch sizes
 
 Both Llama models ran through the warp-instruction compiler while its instruction selection, partitioner and CUDA emitters were being developed. The model frontend emits one flat SSA graph per decode step. The compiler chooses executable groups of instructions, layouts and synchronization. The runtime binds their arguments to the checkpoint, generates CUDA, and captures the selected launches. Each timed result identifies its input program, frozen plan, CUDA libraries and graph edges. [Frontend](../../experiments/warp_factory/inst_ir.py) · [Compiler](../../experiments/warp_factory/inst_compiler.py) · [Runtime](../../experiments/warp_factory/inst_runtime.py) · [Replay workflow](../workflows/warp-inst-validation.md)
 
