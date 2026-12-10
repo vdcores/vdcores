@@ -28,9 +28,16 @@ __device__ __forceinline__ uint4 reconstruct(uint2 low, unsigned codes) {
 
 __device__ __forceinline__ uint4 fragment(View weights, int tile, int lane) {
     int exception = weights.exceptions[tile];
-    if (exception >= 0)
-        return __ldcg(weights.fallback + exception * 32 + lane);
     int i = 32 * tile + lane;
+    if (exception >= 0) {
+        if (exception == 0x7fffffff) {
+            uint2 low = __ldcg(weights.low + i);
+            unsigned code = __ldcg(weights.codes + i);
+            return code == 0xffffffffu ? __ldcg(weights.fallback + low.x * 32 + lane)
+                                       : reconstruct(low, code);
+        }
+        return __ldcg(weights.fallback + exception * 32 + lane);
+    }
     return reconstruct(__ldcg(weights.low + i), __ldcg(weights.codes + i));
 }
 

@@ -3,6 +3,44 @@
 
 namespace {
 using BF = __nv_bfloat16;
+// Each lane has an independent fallback stream. Its sparse records use the
+// existing fallback[group * 32 + lane] contract of the shared packet reader.
+template <bool write>
+__global__ void lane_repair(const uint4 *input, unsigned *packets, uint4 *fallback,
+                            unsigned *counts, int rows, int cols, int kw) {
+    int count = rows * (cols / 8);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
+        int lane = i % 32;
+        uint4 v = input[i];
+        unsigned h0 = __byte_perm(v.x, v.y, 0x7531), h1 = __byte_perm(v.z, v.w, 0x7531);
+        unsigned d0 = __vsub4(h0 & ~packed::signs, packed::base);
+        unsigned d1 = __vsub4(h1 & ~packed::signs, packed::base);
+        unsigned code = (d0 & packed::low3) | ((h0 & packed::signs) >> 4) |
+                        ((d1 & packed::low3) << 4) | (h1 & packed::signs);
+        unsigned low0 = __byte_perm(v.x, v.y, 0x6420), low1 = __byte_perm(v.z, v.w, 0x6420);
+        if (((d0 | d1) & ~packed::low3) || code == 0xffffffffu) {
+            unsigned pos = atomicAdd(counts + lane, 1u);
+            if constexpr (write) {
+                fallback[pos * 32 + lane] = v;
+                low0 = pos;
+                low1 = 0;
+                code = 0xffffffffu;
+            }
+        }
+        if constexpr (write) {
+            int k = i / 32 % (cols / 16);
+            int tile = (i / 32) / (cols / 16);
+            int sub = (k / kw) % 4;
+            int rank = k % kw;
+            int first = ((tile * (cols / (64 * kw)) + k / (4 * kw)) * kw + rank) * 384;
+            unsigned *base = packets + first + lane * 4;
+            base[(sub / 2) * 128 + 2 * (sub % 2)] = low0;
+            base[(sub / 2) * 128 + 2 * (sub % 2) + 1] = low1;
+            base[256 + sub] = code;
+        }
+    }
+}
+
 template <int mode, int kw, int prefetch, bool b1>
 __global__ void packet(const uint4 *stream, packed::View weights, const unsigned *input, BF *out,
                        float *partial, const BF *residual, int rows, int cols, int batch,
@@ -96,6 +134,18 @@ __global__ void reduce(const float *part, BF *out, const BF *residual, int n, in
 }
 } // namespace
 
+extern "C" int wf_packet_lane_pack(const uint4 *input, unsigned *packets, uint4 *fallback,
+                                   unsigned *counts, int rows, int cols, int kw, cudaStream_t s) {
+    if (!input || !counts || rows <= 0 || rows % 16 || cols <= 0 ||
+        (kw != 2 && kw != 4 && kw != 8) || cols % (64 * kw))
+        return cudaErrorInvalidValue;
+    if (packets)
+        lane_repair<true><<<512, 256, 0, s>>>(input, packets, fallback, counts, rows, cols, kw);
+    else
+        lane_repair<false><<<512, 256, 0, s>>>(input, packets, fallback, counts, rows, cols, kw);
+    return cudaGetLastError();
+}
+
 extern "C" int wf_packet(int mode, const uint4 *stream, packed::View w, const unsigned *x, BF *out,
                          float *part, const BF *residual, int rows, int cols, int batch, int kw,
                          int splits, int prefetch, int b_layout, int defer_collect,
@@ -153,5 +203,33 @@ extern "C" int wf_packet(int mode, const uint4 *stream, packed::View w, const un
         return error;
     int n = rows * batch;
     reduce<<<(n + 255) / 256, 256, 0, s>>>(part, out, residual, n, splits);
+    return cudaGetLastError();
+}
+
+// Decode the same register fragment the MMA consumes. Compare against the
+// checkpoint's logical [output_channel,input_channel] layout, independently
+// of the packer's temporary buffer.
+template<int KW>
+__global__ void verify_packet_words(const uint4 *stream, const uint4 *fallback,
+                                    const unsigned *matrix, int rows, int cols,
+                                    int *mismatches) {
+    int count = rows * (cols / 8);
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i<count; i+=blockDim.x*gridDim.x) {
+        int lane=i%32, k=(i/32)%(cols/16), tile=(i/32)/(cols/16);
+        auto q=packed_packet::load<KW>(stream,tile,cols/(64*KW),k/(4*KW),k%KW,lane);
+        auto v=packed_packet::fragment(q,fallback,(k/KW)%4,lane);
+        int r=16*tile+lane/4, col_pair=8*k+lane%4;
+        const unsigned *top=matrix+size_t(r)*(cols/2)+col_pair;
+        const unsigned *bottom=top+size_t(8)*(cols/2);
+        if (v.x != top[0] || v.y != bottom[0] || v.z != top[4] || v.w != bottom[4])
+            atomicAdd(mismatches,1);
+    }
+}
+
+extern "C" int wf_packet_verify(const uint4 *stream, const uint4 *fallback, const unsigned *matrix,
+                                int rows,int cols,int kw,int *mismatches,cudaStream_t s) {
+    if (kw!=4 && kw!=8) return cudaErrorInvalidValue;
+    if (kw==4) verify_packet_words<4><<<2048,256,0,s>>>(stream,fallback,matrix,rows,cols,mismatches);
+    else verify_packet_words<8><<<2048,256,0,s>>>(stream,fallback,matrix,rows,cols,mismatches);
     return cudaGetLastError();
 }
