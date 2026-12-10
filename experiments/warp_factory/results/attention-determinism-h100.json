@@ -1,0 +1,171 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "torch": "2.14.1+cu130",
+  "cudnn": 92400,
+  "seq": 256,
+  "repeat_count": 64,
+  "records": [
+    {
+      "seed": 921,
+      "q": "05a48f8297db065e6bf688c9679a7ff376830ee231c922692e996ed4bd982642",
+      "k": "ea84f64ef2951b011f99cfd6cf157e1526820fa26517e6b81db3f4405bcb8bf4",
+      "v": "2487fa8fa12678d045302f44b48f82fef74f63f64a9d2f07d82c0daff2815d02",
+      "backends": [
+        {
+          "backend": "torch-cudnn",
+          "output_hash_counts": {
+            "2d8903f6d84deb9f642936c72eae34a0c7956f84e4609cd8eb51c0e5cef1dfa1": 64
+          }
+        },
+        {
+          "backend": "torch-flash",
+          "output_hash_counts": {
+            "46938da6ced585799f101d5f4faad1774666ee7ff27ca9fc84317addb53dc312": 64
+          }
+        },
+        {
+          "backend": "chunk",
+          "output_hash_counts": {
+            "af8388e5856e5ee9db023a4628dbf97943b47f53ad91047cc9c4ad7dfbba8ca8": 64
+          }
+        }
+      ],
+      "batch": 7
+    },
+    {
+      "seed": 922,
+      "q": "6a23d9176842199cbeffbf671e72a091bf48fcf95372531a5ddc0cab04261690",
+      "k": "f3ef46defc62d34a66972806459136b6e7fa21b84c026be20b2eb1cf64e80096",
+      "v": "88e56a37f69f369bc5f7dca1d9b5912549c12b65efe2587ea845b513f60e370c",
+      "backends": [
+        {
+          "backend": "torch-cudnn",
+          "output_hash_counts": {
+            "17609dcebfe8467fbe871dcebc94cf084ef7b2351fbd6f036bd07a45246033a8": 64
+          }
+        },
+        {
+          "backend": "torch-flash",
+          "output_hash_counts": {
+            "2341ff7409803102c8c58a32cd4e74999a59bb005b971cebe096806d2375a6f2": 64
+          }
+        },
+        {
+          "backend": "chunk",
+          "output_hash_counts": {
+            "404c839fe1377d86607848459557d62351ca7950d33b6ee5fd5d3a60b885135d": 64
+          }
+        }
+      ],
+      "batch": 7
+    },
+    {
+      "seed": 923,
+      "q": "c127e007e510d0992c5f196623d188f2d0289d65785b45617133d54967548b7a",
+      "k": "9e15c52adb2c9b12587fd36994d39e9fe2bc91ed3101ae3bf002012f1ca54a9a",
+      "v": "20043973b276a7c51c820fca3757fcc1289c05ff847c0bf500083cd4a07d2fd7",
+      "backends": [
+        {
+          "backend": "torch-cudnn",
+          "output_hash_counts": {
+            "7dd4fdc953482d08042e8d9976d9c085965a55315a5b4a8e1676bf11d60fbb42": 64
+          }
+        },
+        {
+          "backend": "torch-flash",
+          "output_hash_counts": {
+            "532f669ece7e95d7b6c9e6376fbe6f96da8275efbe92b88b23bfc0c9e2359651": 64
+          }
+        },
+        {
+          "backend": "chunk",
+          "output_hash_counts": {
+            "5d9d3fdd15a6090f21d2e889bceac8341eddf9c6e42f1c4327884299ba1fd17f": 64
+          }
+        }
+      ],
+      "batch": 7
+    },
+    {
+      "seed": 921,
+      "q": "2d5a2db7281fd61807aeedc6a57a71d025794c46f6d74f8a076534673c2de478",
+      "k": "37aadd19a366508a248da28ac92ee70198e15f400d3bc75b2ef113f8af6d246e",
+      "v": "f5b4d36b41e4f15a60ba329d8ce3bf229d982991c83d868f43f13933713eb85a",
+      "backends": [
+        {
+          "backend": "torch-cudnn",
+          "output_hash_counts": {
+            "2ee11ef34b6ccf818def1fd3e0239d7936cb12c7dc8e21455fae48285d55bfac": 64
+          }
+        },
+        {
+          "backend": "torch-flash",
+          "output_hash_counts": {
+            "40e0aa871fd28cc378c1844392692ee76043103c62d981ffe64efbcdfbfd2b27": 64
+          }
+        },
+        {
+          "backend": "chunk",
+          "output_hash_counts": {
+            "e9d504648739f87152b1f4be4a4c85d6ec15c8bea4d152d25a216fb89b8ce2b3": 64
+          }
+        }
+      ],
+      "batch": 8
+    },
+    {
+      "seed": 922,
+      "q": "06cb635b52e9a4b24ab752e77c363db233043ef6ce29c2d26fa5bce4d807ce97",
+      "k": "e54c4b0ad0428979c5c3106b3e3e0030d5775765dfaa9bb6e56018440d48752b",
+      "v": "79c1448b54b69736a6cfbc8575018f804894db31b5ebbf18748ad6b07bd191ac",
+      "backends": [
+        {
+          "backend": "torch-cudnn",
+          "output_hash_counts": {
+            "c50c92e689387b707d4f4f808fd88e93df3053d02a7b67366a7e7780efac1dec": 64
+          }
+        },
+        {
+          "backend": "torch-flash",
+          "output_hash_counts": {
+            "e6b2562f60ef9eb7ad47478d500a7db50645d9768845f16815c26661a6208d9c": 64
+          }
+        },
+        {
+          "backend": "chunk",
+          "output_hash_counts": {
+            "4eef6efff1a45eb0d199be299ded9d044a96c4bd194286da5b4459dc9a56c31e": 64
+          }
+        }
+      ],
+      "batch": 8
+    },
+    {
+      "seed": 923,
+      "q": "6bfc4b9341c6ed5d3c0ce9e10f2878ffc1b138e60af69534ff4f7fc5ecc05b91",
+      "k": "dce5168e5ea113873e6ea7292899e8930c583eee515dc74234cf291326b24e4a",
+      "v": "292a2404e4eeae812f38a117120bcbf76a24e1ed5b7d02b5b7e570a4cfe61ca8",
+      "backends": [
+        {
+          "backend": "torch-cudnn",
+          "output_hash_counts": {
+            "5acd4bde9dbb2de170ab47d75055cafd414fcf5466ddac6d5e11517430d2bef0": 64
+          }
+        },
+        {
+          "backend": "torch-flash",
+          "output_hash_counts": {
+            "0ab702515933cfa357e9714583c2e27a1a52d20f5fc1fbcaf6197a37cf79d243": 64
+          }
+        },
+        {
+          "backend": "chunk",
+          "output_hash_counts": {
+            "282179df6a9b0bb0537a52eca6015128856c625f93409fe1451ad4d7d7e4ded5": 64
+          }
+        }
+      ],
+      "batch": 8
+    }
+  ]
+}
