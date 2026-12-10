@@ -52,6 +52,23 @@ def compare(native, candidates, threshold):
             r["argmax_consistent"] and max(r["logits_relative_mae"]) <= 0.10
             for r in ref["records"]
         )
+        complete_metrics = all(
+            "norm_relative_mae" in r and "cache_max_layer_mae" in r
+            for r in ref["records"]
+        )
+
+        def native_qualified(r):
+            return (
+                complete_metrics
+                and r["argmax_consistent"]
+                and r["tokens"] == ref["expected"]
+                and max(r["logits_relative_mae"]) <= 0.10
+                and max(r["norm_relative_mae"]) <= 0.05
+                and r["cache_max_layer_mae"] <= 0.10
+            )
+
+        valid_native = [r["milliseconds"] for r in control if native_qualified(r)]
+        valid_base = statistics.median(valid_native) if valid_native else None
         results.append(
             dict(
                 model=key[0],
@@ -70,7 +87,37 @@ def compare(native, candidates, threshold):
                     r["tokens"] == ref["expected"] for r in ref["records"]
                 ),
                 native_replays=len(ref["records"]),
-                native_valid=baseline_valid,
+                physical_batch=cand.get("physical_batch", cand["batch"]),
+                native_output_valid=baseline_valid,
+                native_all_checks_passed=(
+                    sum(native_qualified(r) for r in ref["records"])
+                    if complete_metrics
+                    else None
+                ),
+                native_qualified_samples=len(valid_native),
+                native_qualified_median_ms=valid_base,
+                qualified_baseline_latency_reduction=(1 - generated / valid_base)
+                if valid_base
+                else None,
+                native_max_logits_relative_mae=max(
+                    max(r["logits_relative_mae"]) for r in ref["records"]
+                ),
+                native_max_norm_relative_mae=max(
+                    (
+                        max(r["norm_relative_mae"])
+                        for r in ref["records"]
+                        if "norm_relative_mae" in r
+                    ),
+                    default=None,
+                ),
+                native_max_layer_kv_relative_mae=max(
+                    (
+                        r["cache_max_layer_mae"]
+                        for r in ref["records"]
+                        if "cache_max_layer_mae" in r
+                    ),
+                    default=None,
+                ),
                 candidate_valid=good,
                 samples=len(control),
                 passed=good and baseline_valid and reduction > threshold,
