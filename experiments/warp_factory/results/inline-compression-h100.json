@@ -1,0 +1,79 @@
+{
+  "weight": "model.layers.0.mlp.gate_proj.weight",
+  "matrix_bytes": 117440512,
+  "weight_sha256": "e58d44d3af1a05868b0a10d635ad29b5121c785e370b397e3ac8eb90f0d41bec",
+  "kernel_sha256": "e757787ef46533fdef7d93fe838cc88e749812fa660b508f28aad41d561e52e4",
+  "rounds": 9,
+  "loads_per_round": 10,
+  "validated": "per-thread XOR of reconstructed words across modes",
+  "samples": [
+    {
+      "bit_transpose": false,
+      "ilc": false,
+      "granted": false,
+      "ms": [
+        0.0433696,
+        0.0433792,
+        0.0433408,
+        0.0431584,
+        0.0432992,
+        0.0430496,
+        0.043392,
+        0.0432032,
+        0.0434816
+      ],
+      "median_us": 43.3408
+    },
+    {
+      "bit_transpose": false,
+      "ilc": true,
+      "granted": true,
+      "ms": [
+        0.0428288,
+        0.0429696,
+        0.0427456,
+        0.0429856,
+        0.042672,
+        0.0431136,
+        0.0428864,
+        0.0438656,
+        0.04272
+      ],
+      "median_us": 42.886399999999995
+    },
+    {
+      "bit_transpose": true,
+      "ilc": false,
+      "granted": false,
+      "ms": [
+        0.157296,
+        0.1575648,
+        0.1574528,
+        0.1576384,
+        0.1575232,
+        0.1577184,
+        0.1573568,
+        0.1577536,
+        0.1572608
+      ],
+      "median_us": 157.5232
+    },
+    {
+      "bit_transpose": true,
+      "ilc": true,
+      "granted": true,
+      "ms": [
+        0.1576768,
+        0.157616,
+        0.1576064,
+        0.1575488,
+        0.1579008,
+        0.1575328,
+        0.1575904,
+        0.1575392,
+        0.1576224
+      ],
+      "median_us": 157.6064
+    }
+  ]
+}

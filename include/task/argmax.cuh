@@ -3,6 +3,18 @@
 #include "virtualcore.cuh"
 #include "type.cuh"
 
+// Match torch.argmax for ties and NaNs regardless of the reduction tree.
+// A negative index represents an empty lane, including in an all-infinity row.
+template <typename T>
+__device__ __forceinline__ bool argmax_prefer(T candidate, long long candidate_idx,
+                                             T current, long long current_idx) {
+  if (candidate_idx < 0) return false;
+  if (current_idx < 0) return true;
+  const float a = float(candidate), b = float(current);
+  if (a == b || (isnan(a) && isnan(b))) return candidate_idx < current_idx;
+  return a > b || isnan(a);
+}
+
 template <typename T>
 __device__ __forceinline__ void warp_reduce_max_idx(T &val, long long &idx) {
   #pragma unroll
@@ -10,7 +22,7 @@ __device__ __forceinline__ void warp_reduce_max_idx(T &val, long long &idx) {
     float tmp = __shfl_down_sync(0xffffffff, (float)val, offset);
     T other_val = (T)tmp;
     long long other_idx = __shfl_down_sync(0xffffffff, idx, offset);
-    if (other_val > val) {
+    if (argmax_prefer(other_val, other_idx, val, idx)) {
       val = other_val;
       idx = other_idx;
     }
@@ -47,7 +59,7 @@ __device__ __forceinline__ void block_reduce_max_idx(void *smem, T &val, long lo
     for (int i = 0; i < num_warps; i++) {
       T warp_val = smem_vals[i];
       long long warp_idx = smem_idxs[i];
-      if (warp_val > block_max_val) {
+      if (argmax_prefer(warp_val, warp_idx, block_max_val, block_max_idx)) {
         block_max_val = warp_val;
         block_max_idx = warp_idx;
       }
@@ -56,6 +68,9 @@ __device__ __forceinline__ void block_reduce_max_idx(void *smem, T &val, long lo
     val = block_max_val;
     idx = block_max_idx;
   }
+  // Thread 0 must finish reading every warp's pair before the next row
+  // overwrites this scratch, also when the next row belongs to another op.
+  __sync_compute_group(nThreads);
 }
 
 // assume half, vectorize it
@@ -77,11 +92,11 @@ __device__ __forceinline__ void _argmax_partial_helper(
     #pragma unroll
     for (int i = tid; i < CHUNK_SIZE / 2; i += nThreads) {
       auto val = input[i + batch_idx * I_STRIDE / 2];
-      if (val.x > local_max) {
+      if (argmax_prefer(val.x, i * 2, local_max, local_idx)) {
         local_max = val.x;
         local_idx = i * 2;
       }
-      if (val.y > local_max) {
+      if (argmax_prefer(val.y, i * 2 + 1, local_max, local_idx)) {
         local_max = val.y;
         local_idx = i * 2 + 1;
       }
@@ -149,11 +164,12 @@ __device__ __forceinline__ void task_argmax_reduce_kernel(int num_active_tokens,
     #pragma unroll
     for (int i = tid; i < NUM_PARTIAL_TASKS; i += nThreads) {
       data_t current_val = output_val[i + batch_idx * NUM_PARTIAL_TASKS];
-      if (current_val > local_max) {
+      long long candidate = ((long long)i << 32) |
+                            output_idx[i + batch_idx * NUM_PARTIAL_TASKS];
+      if (argmax_prefer(current_val, candidate, local_max, local_packed_idx)) {
         local_max = current_val;
         // Higher 32 bits for chunk_index (i), lower 32 for relative_index
-        local_packed_idx = ((long long)i << 32) |
-                           output_idx[i + batch_idx * NUM_PARTIAL_TASKS];
+        local_packed_idx = candidate;
       }
     }
 

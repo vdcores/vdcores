@@ -21,6 +21,25 @@ CUDA events enclose the complete kernel. The app's compute timer is also saved. 
 
 Three of the 112 warmup and timed launches returned a different greedy index from PyTorch argmax on their own logits. The raw baseline includes every replay. [Baseline measurements](../../experiments/warp_factory/results/vdcores-h100.json)
 
+## Model execution and dispatch
+
+The compute specializer consumes the placed VDCores instruction list for each CTA. It deduplicates CTA programs and emits direct calls with constant operands into the same warp handlers. The memory interpreter, dynamic shared slots, ready queues, TMA issuing warps, and per-layer global barriers still run. This is a mixed static/dynamic megakernel. Its outlined calls lost time at all eight batch sizes. The pure graph executor independently groups Q/K/V and Gate/Up jobs, chooses a K partition count and warp count per projection, and can keep the residual in the tile epilogue. The cooperative-grid executor reuses its projection, RoPE, normalization, gate and attention actions across all 32 layers in a single launch. [Compute specialization](../../experiments/warp_factory/specialize.py) · [Model compiler](../../experiments/warp_factory/llama/executor.py)
+
+A second VDCores baseline orders each layer's split-K buffer clears and gives reductions a consistent first-index tie rule and scratch lifetime. Before the change, a native stress test exposed stale partials when a reader warp was delayed. The following VDCores and outlined results use those repairs. All 224 native/outlined calls agreed with the argmax of their own logits. Comparisons use a 255-token seed and one decode step; the original candidate graphs use HF's dynamic prefill cache and these native trials use the static prefill cache. Later matched trials also fingerprint the physical prefix data after undoing VDCores' key permutation.
+
+| Batch | VDCores ms | Outlined compute ms | Graph with cuBLAS ms | Graph with warp MMA ms | Lossless packed graph ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 5.754 | 6.556 | 6.548 | 6.339 | 5.746 |
+| 2 | 5.740 | 6.755 | 6.582 | 6.704 | 5.790 |
+| 3 | 5.780 | 6.650 | 6.617 | 6.737 | 5.845 |
+| 4 | 5.777 | 6.697 | 6.635 | 6.786 | 5.904 |
+| 5 | 5.703 | 6.619 | 6.700 | 6.835 | 5.960 |
+| 6 | 5.727 | 6.705 | 6.726 | 6.869 | 6.029 |
+| 7 | 5.782 | 6.522 | 6.745 | 6.925 | 6.087 |
+| 8 | 5.711 | 6.690 | 6.784 | 6.731 | 6.157 |
+
+The three graph columns use the same chunked FlashInfer actions. All of their measured requests produced the reference tokens. The cooperative kernel with local attention measured 7.048/7.093 ms at B1/B8, compared to 7.069/7.323 ms for the equivalent separate graph at those endpoints. [Dispatch replays](../../experiments/warp_factory/results/dispatch-h100.json) · [Graph and megakernel measurements](../../experiments/warp_factory/llama/measurements.json)
+
 ## Production kernel decomposition
 
 Source snapshot on 2026-12-10. Release pins are vLLM 0.35.0, PyTorch 2.15.0, FlashInfer 0.7.6.post1 and CUTLASS 4.9.0. vLLM builds its own FlashAttention fork at `1b32c5c`. DeepGEMM scheduling below uses upstream commit `09e7d8e` (2026-11-26). These source traces establish which variants are eligible and how they work. Identifying the kernel in a particular serving run requires its launch trace. [vLLM FlashAttention build pin](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/cmake/external_projects/vllm_flash_attn.cmake#L24-L46)
@@ -93,3 +112,23 @@ Values are median microseconds per graph replay over seven shuffled-order rounds
 - On 509 uniform GEMV+SiLU×up tiles the two-kernel interval fell from 6.21 to 5.41 µs with PDL. At 32,771 it moved from 108.95 to 108.30 µs. For the large RMSNorm+RoPE example, it increased from 18.85 to 23.08 µs. Full-grid fusion achieved 7.73 µs there. The graph edge should be selected together with tile ownership and working-set size.
 
 Build and run: `nvcc -O3 -std=c++17 -arch=sm_90 -Xptxas=-v experiments/warp_factory/composition.cu -o composition`; invoke `na run ./composition 7 1 1`, then `509 7 30`, `4099 7 30`, and `32771 7 12` sequentially. Golden H100 artifacts are recorded as CUDA events and CPU-reference results. Temporary raw CSV files reside in `.agentlog/warp-factory-composition-final-*.csv`. This controlled comparison is independent of the model benchmark and its BF16 kernels.
+
+## Compressed weight delivery into MMA registers
+
+The 225 dense matrices in the checkpoint contain 15,009,316,864 BF16 bytes. Prior task7 packed SIMD and native WGMMA experiments reconstructed exact weights but paid for bit unpacking in an ordered scalar dot or shared-memory staging. WarpFactory instead stores each 16×16 weight tile in the register order required by the warp's BF16 m16n8k16 MMA. A common tile covers exponent values 108–123. Each lane decodes its eight original BF16 words from eight untouched low bytes and four bytes of sign/exponent nibbles. Integer masks, bytewise addition and four PRMT instructions make four BF162 registers. Outlier tiles load their original 512 bytes from a verbatim side buffer. The fixed-stride compact planes support direct address computation. The original first trial stored a four-byte exception index per tile.
+
+The full checkpoint census found 3.5454% exceptional tiles and an allocation of 11,906,387,968 bytes, down 20.67%. This counts both the primary slots reserved for exceptions and the side buffer. H100 tests compared every decoded word with its original in layer 0 Gate, Down, and the LM head, plus an independent fixture covering all 65,536 BF16 bit patterns. For each matrix and B1/B8 the two deliveries were bitwise equal for 2 warp shapes × 4 K partitions × 2 preload depths, including the residual and BF16 epilogue. On these pairs the minimum median latencies across each delivery's configurations were:
+
+| Actual FP32-accumulating BF16 MMA | B1 dense / packed µs | B8 dense / packed µs |
+|---|---:|---:|
+| Gate 14336×4096 | 42.27 / 36.89 | 43.45 / 39.04 |
+| Down 4096×14336 | 42.83 / 39.64 | 44.97 / 42.34 |
+| LM head 128256×4096 | 337.54 / 278.51 | 344.23 / 285.78 |
+
+Each matrix exceeds L2 in either representation. The paired graph run includes the split reduction and uses five shuffled-order rounds of eight replays. Exact binary digests, all 96 paired results, and per-matrix storage census are in `experiments/warp_factory/results/packed-dense-h100.json`. The original direct kernels are `experiments/warp_factory/llama/packed.cu`, `packed.cuh`, and `packed.py`; `packed_bench.py` repeats the real-matrix comparison. The full decoder requires its own qualification.
+
+## Hopper inline compression
+
+The driver granted generic compression on a virtual memory allocation containing the 117,440,512-byte BF16 Gate weight. A matched streaming read took 43.34 µs with ordinary allocation and 42.89 µs with inline compression. Transposing the bits and reconstructing them in the read kernel took 157.52 and 157.61 µs respectively. This screening result motivated direct packed fragments for the model experiments. [Hopper tuning guide](https://docs.nvidia.com/cuda/hopper-tuning-guide/) · [Paired timings](../../experiments/warp_factory/results/inline-compression-h100.json)
+
+See the [reproduction workflow](../workflows/warp-factory.md) for the build and launch commands.

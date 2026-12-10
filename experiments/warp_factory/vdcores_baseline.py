@@ -10,7 +10,7 @@ import tempfile
 
 import torch
 
-from fixture import token_ids
+from fixture import cache_digest, token_ids
 from specialize import TimedKernel, build_library
 
 
@@ -53,7 +53,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--backend", choices=("vdcores", "static-compute"), default="vdcores")
+    parser.add_argument("--backend", choices=("vdcores", "static-compute", "static-merged"), default="vdcores")
     parser.add_argument("--program", type=Path, help="Save the per-SM compute instruction lists")
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats <= 0:
@@ -64,6 +64,13 @@ def main():
     program = [[(i.compute_operator_name(), i.args) for i in b.cinsts] for b in dae.builder]
     if args.program:
         args.program.write_text(json.dumps(program))
+    def canonical_kv():
+        pos = args.context - 1
+        for k, v in zip(state["attnKs"], state["attnVs"], strict=True):
+            k = k[:args.batch, :pos].reshape(args.batch, pos, 8, 64, 2)
+            k = k.transpose(-1, -2).reshape(args.batch, pos, 8, 128).transpose(1, 2)
+            yield k, v[:args.batch, :pos].view(args.batch, pos, 8, 128).transpose(1, 2)
+    prefix_digest = cache_digest(canonical_kv())
     # Independent eager reference uses the actual weights and full prefix.
     with torch.inference_mode():
         logits = state["model"](input_ids=ids.cuda(), use_cache=False, logits_to_keep=1).logits[:, -1].float()
@@ -71,7 +78,8 @@ def main():
     margins = logits.topk(2).values.diff().neg().flatten().tolist()
     build_dir = ROOT / "build/warp_factory"
     kernel = TimedKernel(build_library(build_dir / f"{args.backend}.so",
-                                       program if args.backend == "static-compute" else None))
+                                       program if args.backend != "vdcores" else None,
+                                       merged=args.backend == "static-merged"))
     # Exercise the stock extension once, including its persisting-L2 policy.
     # The event bridge then launches the same dae2 source with the same tensors.
     reset(state, args.context - 1)
@@ -94,7 +102,7 @@ def main():
                             argmax_consistent=torch.equal(tokens, actual.argmax(-1))))
         print(f"{elapsed:.4f} ms, tokens={tokens.tolist()}, relative MAE={relative}", flush=True)
     result = dict(backend=args.backend, reference_top_margin=margins, gpu=torch.cuda.get_device_name(), model=args.model.name,
-                  torch=torch.__version__, batch=args.batch, physical_tile=8, context=args.context,
+                  torch=torch.__version__, prefix_kv_sha256=prefix_digest, batch=args.batch, physical_tile=8, context=args.context,
                   input_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest(),
                   expected=expected.tolist(), records=records, passed=all(x["passed"] for x in records),
                   median_ms=statistics.median(x["milliseconds"] for x in records if not x["warmup"]))

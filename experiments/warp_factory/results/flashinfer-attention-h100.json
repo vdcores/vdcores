@@ -1,0 +1,508 @@
+{
+  "date": "2026-12-10",
+  "upstream_and_environment": {
+    "device": "NVIDIA H100 80GB HBM3",
+    "flashinfer": "f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd",
+    "cccl": "16bd510c9b712e82b0ab6cbb630d8e29ba1f7116",
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "replays_per_sample": 25
+  },
+  "na_job": "fb484b420aa4454e93b5ac7620e64ff7",
+  "command": "na run python experiments/warp_factory/donors/check_decode.py --rounds 25",
+  "binary_sha256": "6ef94e12c0ed18cc44a22506fdf7a17796706ace91b17c2e999db8c2e5c31d30",
+  "source_sha256": {
+    "check_decode.py": "096e754fd72cb1918a16686c883cff548d6a2e7f64642f73c74ce6e7356cc9d8",
+    "flashinfer_attention.cu": "a4dcd2b7416c0b06a3766633cae8bcf77d5f25e800e6802d9f2ee89385772bd9",
+    "flashinfer_decode.py": "fbb7a31d3aebf18d0f388ff58414dee985bc48d0033faadded03e6e640f7c6f4"
+  },
+  "check": "Contiguous BF16 decode outputs compared with independent CPU FP64 for B1\u20138, S256 plus S1,17,257. Separate QK scores, local m/d, and unnormalized PV checked with FP64. Reported max_abs_error compares BF16 output to unrounded FP64.",
+  "measurement": "Each sample uses two CUDA events enclosing 25 complete graph replays on one H100 allocation. Fixed order separate/chunk/row. Q,K,V operands persist across runs. S includes the current token. Times cover attention only.",
+  "cuobjdump_resources": {
+    "units": "registers per thread, shared bytes per CTA, stack and local bytes all zero",
+    "separate_qk": [
+      40,
+      5120
+    ],
+    "separate_pv": [
+      32,
+      5120
+    ],
+    "chunk_qk_pv": [
+      48,
+      9216
+    ],
+    "row_qk_pv": [
+      40,
+      9216
+    ],
+    "merge": [
+      32,
+      0
+    ]
+  },
+  "measurements": [
+    {
+      "batch": 1,
+      "kv_tokens_including_query": 1,
+      "mode": "separate",
+      "max_abs_error": 0.0,
+      "median_us": 6.095359921455383,
+      "samples_us": [
+        7.313920259475708,
+        6.132479906082153,
+        6.086400151252747,
+        6.086400151252747,
+        6.095359921455383
+      ]
+    },
+    {
+      "batch": 1,
+      "kv_tokens_including_query": 1,
+      "mode": "chunk",
+      "max_abs_error": 0.0,
+      "median_us": 4.759039878845215,
+      "samples_us": [
+        4.948480129241943,
+        4.785920083522797,
+        4.743680059909821,
+        4.756479859352112,
+        4.759039878845215
+      ]
+    },
+    {
+      "batch": 1,
+      "kv_tokens_including_query": 1,
+      "mode": "row",
+      "max_abs_error": 0.0,
+      "median_us": 3.349759876728058,
+      "samples_us": [
+        3.530240058898926,
+        3.349759876728058,
+        3.3638399839401245,
+        3.347199857234955,
+        3.3344000577926636
+      ]
+    },
+    {
+      "batch": 3,
+      "kv_tokens_including_query": 17,
+      "mode": "separate",
+      "max_abs_error": 0.0038606470296564943,
+      "median_us": 6.712319850921631,
+      "samples_us": [
+        7.184640169143677,
+        6.735360026359558,
+        6.696959733963013,
+        6.686720252037048,
+        6.712319850921631
+      ]
+    },
+    {
+      "batch": 3,
+      "kv_tokens_including_query": 17,
+      "mode": "chunk",
+      "max_abs_error": 0.0038606470296564943,
+      "median_us": 5.259519815444946,
+      "samples_us": [
+        5.4527997970581055,
+        5.259519815444946,
+        5.2403199672698975,
+        5.227519869804382,
+        5.263360142707825
+      ]
+    },
+    {
+      "batch": 3,
+      "kv_tokens_including_query": 17,
+      "mode": "row",
+      "max_abs_error": 0.0038606470296564943,
+      "median_us": 5.012480020523071,
+      "samples_us": [
+        5.196800231933594,
+        5.038080215454102,
+        5.012480020523071,
+        5.012480020523071,
+        5.0009602308273315
+      ]
+    },
+    {
+      "batch": 1,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0009732246041260773,
+      "median_us": 8.385279774665833,
+      "samples_us": [
+        8.863999843597412,
+        8.38271975517273,
+        8.385279774665833,
+        8.362240195274353,
+        8.387839794158936
+      ]
+    },
+    {
+      "batch": 1,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0009732246041260773,
+      "median_us": 6.67136013507843,
+      "samples_us": [
+        6.817280054092407,
+        6.691840291023254,
+        6.618880033493042,
+        6.65727972984314,
+        6.67136013507843
+      ]
+    },
+    {
+      "batch": 1,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0009732246041260773,
+      "median_us": 27.731199264526367,
+      "samples_us": [
+        27.896320819854736,
+        27.77087926864624,
+        27.728641033172607,
+        27.71967887878418,
+        27.731199264526367
+      ]
+    },
+    {
+      "batch": 2,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.000975120323210843,
+      "median_us": 8.911359906196594,
+      "samples_us": [
+        9.38751995563507,
+        8.929280042648315,
+        8.906239867210388,
+        8.911359906196594,
+        8.880640268325806
+      ]
+    },
+    {
+      "batch": 2,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.000975120323210843,
+      "median_us": 7.479040026664734,
+      "samples_us": [
+        7.623680233955383,
+        7.5148797035217285,
+        7.475200295448303,
+        7.462400197982788,
+        7.479040026664734
+      ]
+    },
+    {
+      "batch": 2,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.000975120323210843,
+      "median_us": 27.94368028640747,
+      "samples_us": [
+        28.042240142822266,
+        27.959039211273193,
+        27.929599285125732,
+        27.94368028640747,
+        27.932159900665283
+      ]
+    },
+    {
+      "batch": 3,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0009709440490420773,
+      "median_us": 9.422079920768738,
+      "samples_us": [
+        9.918720126152039,
+        9.442560076713562,
+        9.42080020904541,
+        9.422079920768738,
+        9.397760033607483
+      ]
+    },
+    {
+      "batch": 3,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0009709440490420773,
+      "median_us": 7.756800055503845,
+      "samples_us": [
+        7.896320223808289,
+        7.756800055503845,
+        7.704319953918457,
+        8.008959889411926,
+        7.7452802658081055
+      ]
+    },
+    {
+      "batch": 3,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0009709440490420773,
+      "median_us": 28.147199153900146,
+      "samples_us": [
+        28.307199478149414,
+        28.149759769439697,
+        28.1331205368042,
+        28.147199153900146,
+        28.129279613494873
+      ]
+    },
+    {
+      "batch": 4,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0014801837358781045,
+      "median_us": 9.794560074806213,
+      "samples_us": [
+        10.234880447387695,
+        9.794560074806213,
+        9.81760025024414,
+        9.757440090179443,
+        9.776639938354492
+      ]
+    },
+    {
+      "batch": 4,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0014801837358781045,
+      "median_us": 8.047360181808472,
+      "samples_us": [
+        8.216320276260376,
+        8.047360181808472,
+        8.026880025863647,
+        8.061439990997314,
+        8.025599718093872
+      ]
+    },
+    {
+      "batch": 4,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0014801837358781045,
+      "median_us": 28.570880889892578,
+      "samples_us": [
+        28.85119915008545,
+        28.570880889892578,
+        28.56192111968994,
+        28.55168104171753,
+        28.582398891448975
+      ]
+    },
+    {
+      "batch": 5,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0009752013068297649,
+      "median_us": 10.327039957046509,
+      "samples_us": [
+        10.819840431213379,
+        10.338560342788696,
+        10.327039957046509,
+        10.306559801101685,
+        10.295039415359497
+      ]
+    },
+    {
+      "batch": 5,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0009752013068297649,
+      "median_us": 8.640000224113464,
+      "samples_us": [
+        8.893439769744873,
+        8.640000224113464,
+        8.62335979938507,
+        8.62720012664795,
+        8.640000224113464
+      ]
+    },
+    {
+      "batch": 5,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0009752013068297649,
+      "median_us": 28.499200344085693,
+      "samples_us": [
+        28.693759441375732,
+        28.50303888320923,
+        28.46719980239868,
+        28.499200344085693,
+        28.450560569763184
+      ]
+    },
+    {
+      "batch": 6,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0010699010205127424,
+      "median_us": 10.707199573516846,
+      "samples_us": [
+        11.203839778900146,
+        10.734080076217651,
+        10.680320262908936,
+        10.707199573516846,
+        10.664960145950317
+      ]
+    },
+    {
+      "batch": 6,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0010699010205127424,
+      "median_us": 8.895999789237976,
+      "samples_us": [
+        9.125120043754578,
+        8.895999789237976,
+        8.871679902076721,
+        8.906239867210388,
+        8.8755202293396
+      ]
+    },
+    {
+      "batch": 6,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0010699010205127424,
+      "median_us": 28.24064016342163,
+      "samples_us": [
+        28.44032049179077,
+        28.25472116470337,
+        28.23040008544922,
+        28.24064016342163,
+        28.236799240112305
+      ]
+    },
+    {
+      "batch": 7,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0009756702135964024,
+      "median_us": 11.422719955444336,
+      "samples_us": [
+        11.992319822311401,
+        11.422719955444336,
+        11.400959491729736,
+        11.42143964767456,
+        11.601920127868652
+      ]
+    },
+    {
+      "batch": 7,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0009756702135964024,
+      "median_us": 9.520639777183533,
+      "samples_us": [
+        9.872639775276184,
+        9.566720128059387,
+        9.507840275764465,
+        9.520639777183533,
+        9.483519792556763
+      ]
+    },
+    {
+      "batch": 7,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0009756702135964024,
+      "median_us": 28.447999954223633,
+      "samples_us": [
+        28.70271921157837,
+        28.463358879089355,
+        28.447999954223633,
+        28.445439338684082,
+        28.423678874969482
+      ]
+    },
+    {
+      "batch": 8,
+      "kv_tokens_including_query": 256,
+      "mode": "separate",
+      "max_abs_error": 0.0009759876638889553,
+      "median_us": 11.860480308532715,
+      "samples_us": [
+        12.5273597240448,
+        11.88480019569397,
+        11.860480308532715,
+        11.848959922790527,
+        11.807999610900879
+      ]
+    },
+    {
+      "batch": 8,
+      "kv_tokens_including_query": 256,
+      "mode": "chunk",
+      "max_abs_error": 0.0009759876638889553,
+      "median_us": 10.032639503479004,
+      "samples_us": [
+        10.380799770355225,
+        10.388480424880981,
+        10.012160539627075,
+        10.032639503479004,
+        10.000640153884888
+      ]
+    },
+    {
+      "batch": 8,
+      "kv_tokens_including_query": 256,
+      "mode": "row",
+      "max_abs_error": 0.0009759876638889553,
+      "median_us": 28.446719646453857,
+      "samples_us": [
+        28.752639293670654,
+        28.45952033996582,
+        28.446719646453857,
+        28.433918952941895,
+        28.433918952941895
+      ]
+    },
+    {
+      "batch": 2,
+      "kv_tokens_including_query": 257,
+      "mode": "separate",
+      "max_abs_error": 0.0009745141898237497,
+      "median_us": 9.329919815063477,
+      "samples_us": [
+        10.287359952926636,
+        9.33247983455658,
+        9.329919815063477,
+        9.31327998638153,
+        9.32096004486084
+      ]
+    },
+    {
+      "batch": 2,
+      "kv_tokens_including_query": 257,
+      "mode": "chunk",
+      "max_abs_error": 0.0009745141898237497,
+      "median_us": 7.873280048370361,
+      "samples_us": [
+        8.007680177688599,
+        7.900159955024719,
+        7.861760258674622,
+        7.873280048370361,
+        7.852799892425537
+      ]
+    },
+    {
+      "batch": 2,
+      "kv_tokens_including_query": 257,
+      "mode": "row",
+      "max_abs_error": 0.0009745141898237497,
+      "median_us": 29.224960803985596,
+      "samples_us": [
+        29.34783935546875,
+        29.224960803985596,
+        29.24799919128418,
+        29.20703887939453,
+        29.203200340270996
+      ]
+    }
+  ]
+}

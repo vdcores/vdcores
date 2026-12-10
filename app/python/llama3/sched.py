@@ -296,6 +296,7 @@ layerg.addBarrier('bar_silu_out1')
 layerg.addBarrier('bar_silu_out2')
 layerg.addBarrier('bar_pre_attn_rms')
 layerg.addBarrier('bar_post_attn_rms')
+layerg.addBarrier('bar_mlp_zeroed')
 
 ###################################
 # Define tensors
@@ -410,7 +411,8 @@ def seed_prefill_kv_cache():
     inputs = input_batch1(*prefill_tokens, mat=matTokens[0], positions=prefill_positions)
   else:
     inputs = {"input_ids": request_ids[:, :-1].contiguous().to(gpu)}
-  static_cache = StaticKVCache(config=config, max_cache_len=MAX_SEQ_LEN)
+  # The independent-request harness and candidate start from the same HF prefill.
+  static_cache = StaticKVCache(config=config, max_cache_len=MAX_SEQ_LEN) if request_ids is None else None
   with torch.no_grad():
     output = model(**inputs, use_cache=True, past_key_values=static_cache, logits_to_keep=1)
 
@@ -609,22 +611,6 @@ def schedule_single_token(
     ),
   )
 
-  # TODO(zhiyuang): finish a set of clear functions
-  clear_interm = SchedCopy(
-    size = 2048 * matInterm.element_size(),
-    tmas = wrap_static(
-      TmaLoad1D(matZero[:2048]),
-      TmaStore1D(matInterm[0,4096:4096+2048]),
-    ),
-  )
-  clear_gateout = SchedCopy(
-    size = 2048 * matGateOut.element_size(),
-    tmas = wrap_static(
-      TmaLoad1D(matZero[:2048]),
-      TmaStore1D(matGateOut[0, 4096:4096+2048]),
-    ),
-  )
-
   pre_attn_rms = SchedRMSShared(
     num_token=N, epsilon=eps,
     tmas=(layerg['loadRMSInputW'].cord(0), loadHidden1D, storeRMSHidden1D)
@@ -721,7 +707,7 @@ def schedule_single_token(
   gate_proj_high = SchedGemv(Gemv_M64N8,
     MNK=((4096, 2048), N, HIDDEN),
     tmas=(layerg['loadGate'], layerg['loadRMSLayer'], layerg['reduceGateOut']),
-  ).bar("store", layerg['bar_silu_in'])
+  ).bar("load", layerg['bar_mlp_zeroed']).bar("store", layerg['bar_silu_in'])
   up_proj_low = SchedGemv(Gemv_M64N8,
     MNK=(4096, N, HIDDEN),
     tmas=(layerg['loadUp'], layerg['loadRMSLayer'], layerg['storeInterm']),
@@ -729,7 +715,7 @@ def schedule_single_token(
   up_proj_high = SchedGemv(Gemv_M64N8,
     MNK=((4096, 2048), N, HIDDEN),
     tmas=(layerg['loadUp'], layerg['loadRMSLayer'], layerg['reduceInterm']),
-  ).bar("store", layerg['bar_silu_in'])
+  ).bar("load", layerg['bar_mlp_zeroed']).bar("store", layerg['bar_silu_in'])
 
   mlp_split = 6144
   silu1 = SchedSmemSiLUInterleaved(
@@ -802,8 +788,6 @@ def schedule_single_token(
 
   embed_rms = embed_rms.place(rms_sms)
   copy_hidden = copy_hidden.place(N, base_sm=64)
-  clear_interm = clear_interm.place(1, base_sm=128)
-  clear_gateout = clear_gateout.place(1, base_sm=129)
   if request_ids is not None:
     # Each row gets its own token address. A CC0 offset is relative to the
     # embedding table base, while the destination is relative to the request.
@@ -819,13 +803,19 @@ def schedule_single_token(
         wrap_static(loadEmbed1D, TmaStore1D(matHidden[row])),
         size=HIDDEN * matHidden.element_size(), before_copy=embedding,
       ).place(1, base_sm=64 + row))
-    # The two split-K partials reduce into these rows on every layer.
-    def clear_partials(target, base_sm):
-      return [SchedCopy(wrap_static(TmaLoad1D(matZero[:2048]),
-                                    TmaStore1D(target[row, 4096:6144]))).place(1, base_sm=base_sm)
-              for row in range(active_requests)]
-    clear_interm = clear_partials(matInterm, 128)
-    clear_gateout = clear_partials(matGateOut, 129)
+  # Each layer reuses the partials after its predecessor's down projection.
+  # The clear stores must finish before this layer starts its split-K adds.
+  def clear_partials(target, base_sm):
+    schedules = []
+    for row in range(1 if request_ids is None else active_requests):
+      tensors = wrap_static(TmaLoad1D(matZero[:2048]).group(),
+                            TmaStore1D(target[row, 4096:6144]).group())
+      sched = SchedCopy(tensors).bar("load", layerg['bar_pre_attn_rms'])
+      schedules.append(sched.bar("store", layerg['bar_mlp_zeroed']).place(1, base_sm=base_sm))
+    return schedules
+
+  clear_interm = clear_partials(matInterm, 128)
+  clear_gateout = clear_partials(matGateOut, 129)
   clear_q = SchedClearQ(
     TmaLoad1D(matZero[:N * TileM], bytes=N * TileM * matZero.element_size()),
     ToSplitMCordAdapter(layerg['storeQClear'], 64, TileM),
@@ -1052,6 +1042,20 @@ def print_generated_text():
 
 
 def run_correctness_check():
+  if request_ids is not None:
+    with torch.inference_mode():
+      reference = model(request_ids.to(gpu), use_cache=False, logits_to_keep=1).logits[:, -1]
+    actual = torch.cat(matLogits, dim=1)[:active_requests, :vocab_size]
+    ok = []
+    for row in range(active_requests):
+      passed, _ = check_tensor_threshold(f"logits[{row}]", reference[row], actual[row], 10.0)
+      ok.append(passed)
+    expected = reference.argmax(-1)
+    tokens = matTokens[:active_requests, decode_offset + 1]
+    if not all(ok) or not torch.equal(expected, tokens):
+      raise RuntimeError(f"Batch correctness failed: expected={expected.tolist()}, actual={tokens.tolist()}")
+    print(f"[correctness] all {active_requests} requests passed")
+    return
   if parsed_args.control_flow:
     print(
       "[correctness] running control-flow greedy reference "
