@@ -90,3 +90,50 @@ na run python "$wf/inst_ready_check.py" --output "$RUN_DIR/device-queue.json"
 ```
 
 For attribution, run `inst_bench.py` again with `--trace-dir "$RUN_DIR/traces"`. The receipt reports per-role kernel time, wall span, idle time, kernel concurrency and the measured overlap on each captured programmatic edge. Use a separate uninstrumented run for latency. The tile audit records the actual SM and start/end time for each queue job, checks producer completion before consumer start, and reports simultaneous execution on different SMs. Within a queue rule, `home_bank: "sm"` chooses the local FIFO using the SM ID modulo the bank count. Worker CTAs whose SM remainder is less than `producer_sm_residues` prefer producer work and can drain successors. Replays exercise single-worker progress, sharded work stealing, partial tiles, multiple roots, fan-in and same-tile execute-after ordering.
+
+## Evolving a single-token schedule
+
+Run the observer, compiler and randomized replay comparison in one GPU allocation. The selected schedule is a set of choices matched against the workload signature. Each trial runs the compiler on warp SSA again. The initial profile supplies the timing control.
+
+```sh
+wf=experiments/warp_factory
+na run python "$wf/inst_evolve.py" --model "$SNAPSHOT" \
+    --prefix-cache-dir "$RUN_DIR/prefix" --run-dir "$RUN_DIR/evolve" \
+    --catalog "$wf/inst-register-approaches.json" \
+    --iterations 6 --width 6 --screen 21 --confirm 41 --holdout 81 --warmup 7
+```
+
+Each round records a CUPTI replay of the incumbent, including kernel intervals and overlap by PDL source and consumer. Concurrent kernels divide each busy interval equally for attribution. The proposer prioritizes families using their attributed busy time and prior trial counts. The catalog gives each family a profile signal, an approach, a tradeoff and concrete patches. For example, the same normalized SSA row may be materialized globally, recomputed in each projection CTA, or produced by one CTA for its cluster. The solver checks live outputs, external users and tile dependencies for each possible fusion.
+
+Screening uses uninstrumented CUDA graph events, shuffled candidate order per round and HF numerical checks on every replay. Promotion requires at least 1 µs of median paired gain by default and a positive one-sided 95% bootstrap lower bound, then another pass on a different prompt and replay order. Two further prompts qualify the published profile. Gates compare logits, final normalized hidden state, every layer's appended K/V, greedy selection and replay stability. The observer also runs a full-prompt HF comparison. Decode latency excludes prefill, JIT, checkpoint packing and graph capture.
+
+Each run writes `report.md`, `history.json`, a loadable `profile.json` and compressed `evidence.json.gz` with the raw timing samples, correctness checks and CUPTI intervals. The round directories retain the emitted plans. Reuse the run directory and increase `--iterations` to continue within the same compiler and timing configuration. After changing the compiler, start a new directory with `--start-profile PREVIOUS_RUN/profile.json`.
+
+Supply a data-only family list via another `--catalog`. Geometry keys such as `$qkv` resolve from the observed physical projection dimensions. An external optimizer, including a local Codex wrapper, can participate through `--proposer EXECUTABLE`. The executable receives one JSON request-file path as its argument and writes a JSON array in the catalog format to stdout. Its input includes the incumbent, history, profile, trace, SSA and plan paths. The run saves its returned suggestions before compiling them, so a resumed round reuses the original proposals.
+
+The cluster regression captures ordinary pointwise → clustered normalization → ordinary pointwise at batches 1 and 3 under both CUDA and programmatic dependencies. Each replay changes inputs and poisons outputs. Kernel-specific occupancy checks report the requested size, device maximum and active cluster count. Sixteen-CTA launches use Hopper's nonportable opt-in. CUDA assigns CTAs to physical SMs. [NVIDIA Hopper Tuning Guide](https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html#thread-block-clusters)
+
+```sh
+python tests/script/warp_evolution_check.py
+na run python "$wf/inst_cluster_check.py" --output "$RUN_DIR/cluster-check.json"
+```
+
+The included executable `examples/observed_rows.py` illustrates the proposer protocol. It follows SSA uses of private normalized rows into tiled MMA regions, inspects the observed warp geometry and PDL overlaps, and proposes a shared-row or register-preload placement. To rerun the archived H100 comparison from its original 131-launch control, recover the starting profile and run the search with the recorded budgets.
+
+```sh
+mkdir -p "$RUN_DIR"
+python - "$wf/results/inst-evolution-h100.json.gz" "$RUN_DIR/initial.json" <<'PY'
+import gzip, json, sys
+with gzip.open(sys.argv[1], "rt") as stream:
+    run = json.load(stream)
+profile = run["profile"]
+profile["workloads"][0]["schedule"] = run["history"]["initial"]
+with open(sys.argv[2], "w") as stream:
+    json.dump(profile, stream)
+PY
+na run python "$wf/inst_evolve.py" --model "$SNAPSHOT" \
+    --prefix-cache-dir "$RUN_DIR/prefix" --run-dir "$RUN_DIR/replay" \
+    --start-profile "$RUN_DIR/initial.json" --catalog "$wf/inst-register-approaches.json" \
+    --proposer "$wf/examples/observed_rows.py" --iterations 4 --width 7 \
+    --seed 3203 --order-seed 1253 --screen 21 --confirm 41 --holdout 81 --warmup 7
+```

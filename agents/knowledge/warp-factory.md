@@ -1,8 +1,23 @@
 # WarpFactory on Hopper
 
-## Single-token 1B scheduling on H100
+## Profile-guided single-token schedule
 
-The default schedule for Llama 3.2 1B, batch 1 and context 256 runs in **0.8573 and 0.8562 ms** on two prompt seeds. The previous frozen warp-instruction plan took **0.9259 and 0.9260 ms** in the same randomized comparisons. Each median covers 61 timed graph replays per candidate after ten warmups. Timing includes embedding, 16 decoder layers and their KV appends, all logits and on-device greedy selection. The 255-token prefix, checkpoint packing, compilation and graph capture precede timing. The two held-out medians are 6–7 µs above 0.850 ms. [Measured schedules and holdouts](../../experiments/warp_factory/results/inst-single-h100.json.gz)
+The H100 profile for Llama 3.2 1B, batch 1 and context 256 compiles 1,678 logical warp instructions into 100 macro launches. The partitioner follows the normalized SSA row to its consumers and checks external users and exported values before eliding its global publication. It combines the four normalization instructions with 16 QKV and 16 gate/up projections. Each CTA normalizes into shared memory, each consuming warp reduces the warp sums into a register, and four lanes share each QKV output-column reduction. The final normalized hidden state remains available to the caller. Down projections retain the two-CTA DSM split-K reduction.
+
+| H100 decode comparison | Control, ms | Selected, ms | Latency reduction |
+|---|---:|---:|---:|
+| 1B, held-out seed 1003203, previous 131-launch schedule | 0.85629 | 0.83197 | 2.84% |
+| 1B, held-out seed 1003204, previous 131-launch schedule | 0.85386 | 0.83213 | 2.54% |
+| 1B, seed 791, native VDCores | 1.3347 | 0.8304 | 37.78% |
+| 8B, seed 791, native VDCores | 5.7480 | 4.3200 | 24.84% |
+
+The held-out medians use 81 uninstrumented CUDA graph replays per schedule and prompt after seven warmups, randomized within each round. The paired median gains were 24.26 and 21.54 µs, with one-sided bootstrap lower bounds of 23.42 and 19.87 µs. Both held-out prompts passed cached and full-prompt HF comparisons for greedy token, all logits, normalized hidden state and appended K/V. On an additional seed, 1001689, full-prompt HF tied tokens 83 and 198 and returned 83. Cached HF, the previous schedule and the selected schedule returned 198. The strict full-prompt greedy check failed for both schedules on that seed. [Search receipts](../../experiments/warp_factory/results/inst-evolution-h100.json.gz) · [Additional experiments and paired native receipts](../../experiments/warp_factory/results/inst-evolution-checks-h100.json.gz)
+
+The release search tested 28 proposals across four observation rounds. A trace of the selected graph showed overlapping intervals on 80 of 81 PDL edges. In a matched round against 0.84118 ms, a 16-CTA DSM attention merge took 0.85814 ms, a four-bank global ready queue took 0.97952 ms, and using ordinary CUDA ordering for the gate/up consumer took 0.86899 ms. The cluster merge and queue both lowered the graph to 84 launches. A separate regression exercised 2-, 4-, 8- and 16-CTA reductions and broadcasts between ordinary kernels, with fresh input on each replay. [Per-trial profile, approach and tradeoff](../../experiments/warp_factory/results/inst-evolution-h100.md) · [Reproduction and proposer contract](../workflows/warp-inst-validation.md)
+
+## Previous 131-launch 1B schedule on H100
+
+The previous schedule for Llama 3.2 1B, batch 1 and context 256 runs in **0.8573 and 0.8562 ms** on two prompt seeds. The previous frozen warp-instruction plan took **0.9259 and 0.9260 ms** in the same randomized comparisons. Each median covers 61 timed graph replays per candidate after ten warmups. Timing includes embedding, 16 decoder layers and their KV appends, all logits and on-device greedy selection. The 255-token prefix, checkpoint packing, compilation and graph capture precede timing. The two held-out medians are 6–7 µs above 0.850 ms. [Measured schedules and holdouts](../../experiments/warp_factory/results/inst-single-h100.json.gz)
 
 | Checkpoint and prompt seed | Recompiled graph, ms | Native VDCores, ms | Latency reduction |
 |---|---:|---:|---:|

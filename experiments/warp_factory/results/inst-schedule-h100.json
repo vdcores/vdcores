@@ -86,6 +86,23 @@
         },
         "cluster_dense": {
           "2048x8192": 2
+        },
+        "fuse_norm": {
+          "3072x2048": {
+            "ranks": 1,
+            "credit_us": 8,
+            "reduction": "each_warp"
+          },
+          "16384x2048": {
+            "ranks": 1,
+            "credit_us": 8,
+            "reduction": "each_warp"
+          }
+        },
+        "dense": {
+          "3072x2048": {
+            "parallel_columns": true
+          }
         }
       }
     }
