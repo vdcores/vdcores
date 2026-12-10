@@ -1,0 +1,29 @@
+[
+  {
+    "id": "warp-reduction",
+    "roles": ["norm", "dense/gateup", "dense/qkv"],
+    "signal": "A fused normalization waits twice for one warp to publish a single scale.",
+    "approach": "Replicate the final reduction of shared warp sums in each consuming warp and hold the scale in registers.",
+    "tradeoff": "Removes one CTA barrier. Each warp repeats shuffles and reciprocal square root.",
+    "variants": {
+      "both": {"fuse_norm": {"$qkv": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}, "$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "gate": {"fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "qkv": {"fuse_norm": {"$qkv": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}}
+    }
+  },
+  {
+    "id": "register-prologue",
+    "roles": ["dense/qkv", "dense/out", "dense/down", "dense/head"],
+    "signal": "An incoming PDL edge allows immutable weights to be read before the activation arrives.",
+    "approach": "Schedule packet loads into live warp registers before the incoming dependency wait. Reuse those packets for MMA after the wait.",
+    "tradeoff": "Hides a global load on the dependent path. Registers stay live during the wait or normalization and can reduce active warps.",
+    "variants": {
+      "qkv-out-head": {"dense": {"$qkv": {"prefetch": "register_all"}, "$out": {"prefetch": "register_all"}, "$head": {"prefetch": "register_all"}}},
+      "qkv": {"dense": {"$qkv": {"prefetch": "register_all"}}},
+      "qkv-out": {"dense": {"$qkv": {"prefetch": "register_all"}, "$out": {"prefetch": "register_all"}}},
+      "out": {"dense": {"$out": {"prefetch": "register_all"}}},
+      "down-first": {"dense": {"$down": {"prefetch": "register"}}},
+      "head": {"dense": {"$head": {"prefetch": "register_all"}}}
+    }
+  }
+]

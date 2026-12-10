@@ -40,6 +40,11 @@ class DenseSpec:
     epilogue_acquire: bool = False
     tiles_per_cta: int = 1
     compact_partials: bool = False
+    parallel_columns: bool = False
+    norm_ranks: int = 0
+    norm_eps: float = 1e-5
+    norm_round: bool = False
+    norm_reduction: str = "leader"
     unroll_k: bool = False
     prefetch: str = "l2"
     cluster_reduce: bool = False
@@ -48,6 +53,12 @@ class DenseSpec:
     tile_stripes: int = 1
 
     def __post_init__(self):
+        if self.norm_reduction not in ("leader", "each_warp"):
+            raise ValueError("Unknown inline normalization reduction")
+        if self.norm_ranks and (self.norm_ranks not in (1,2,4,8,16) or self.batch!=1 or
+                self.splits!=1 or self.input_fragments or self.residual or self.cols>8192 or
+                self.rows//16%self.norm_ranks or self.worker_ctas or self.tiles_per_cta!=1 or self.packet_delivery!="register"):
+            raise ValueError("Inline normalization requires one complete unsplit row tile per CTA")
         if self.packet_delivery not in ("register", "loader_warp"):
             raise ValueError("Unknown weight packet transport")
         if self.packet_delivery == "loader_warp" and (
@@ -79,9 +90,9 @@ class DenseSpec:
             or self.rows % (16 * self.tiles_per_cta)
         ):
             raise ValueError("Output tiles must fit the CTA and evenly cover the grid")
-        if self.compact_partials and self.batch != 1:
+        if (self.compact_partials or self.parallel_columns) and self.batch != 1:
             raise ValueError("Compact partials require a single live MMA column")
-        if self.prefetch not in ("l2", "l2_full", "register", "register_all"):
+        if self.prefetch not in ("l2", "l2_full", "register", "register_all", "none", "bulk_cta", "bulk_warp"):
             raise ValueError("Unknown weight delivery schedule")
         if self.role not in (
             "projection",
@@ -195,6 +206,9 @@ class DenseSpec:
             epilogue_trigger=a.get("epilogue_trigger", False),
             epilogue_acquire=a.get("epilogue_acquire", False),
             tiles_per_cta=a.get("tiles_per_cta", 1),
+            norm_reduction=a.get("norm_reduction","leader"),
+            norm_ranks=a.get("norm_ranks",0), norm_eps=a.get("norm_eps",1e-5), norm_round=a.get("norm_round",False),
+            parallel_columns=a.get("parallel_columns", False),
             compact_partials=a.get("compact_partials", False),
             unroll_k=a.get("unroll_k", False),
             prefetch=a.get("prefetch", "l2"),
@@ -295,6 +309,11 @@ def instruction_lists(spec_or_attrs):
             instruction("pdl.acquire", ["activation", "prefetched"], ["ready"]),
         ]
         ready = "ready"
+    if s.norm_ranks:
+        seq.extend([instruction("norm_load",[ready],["xv"]), instruction("norm_sumsq",["xv"],["ss"]),
+                    instruction("norm_reduce",["ss"],["inv"]), instruction("norm_apply",["xv","gamma","inv"],["smrow"]),
+                    instruction("cluster.broadcast" if s.norm_ranks>1 else "cta.broadcast",["smrow"],["normalized"])])
+        ready="normalized"
     seq.append(instruction("loop.k.begin", ["initial"], ["iter", "acc0"]))
     loads, decodes, acts, mmas = [], [], [], []
     for j in range(s.depth):
@@ -415,7 +434,7 @@ def _validate(incoming, reference, kind):
             f"{kind} differs from this specialization's typed instructions"
         )
     defined = (
-        {"activation", "weight", "residual", "partials"}
+        {"activation", "weight", "residual", "partials","gamma"}
         if kind == "dense"
         else {"partials", "residual", "rounded_tiles"}
     )
@@ -445,6 +464,34 @@ def _emit_inst(s, i):
     r, b, w, d = s.rows, s.batch, s.warps, s.depth
     layout = str(s.output_fragments).lower()
     guarded = s.packets % s.splits != 0 or s.packets // s.splits % (d // 4) != 0
+    if s.norm_ranks and kind.startswith("norm_"):
+        n=min(s.warps*32, 32*((s.cols+255)//256))
+        if kind=="norm_load":
+            rank="cooperative_groups::this_cluster().block_rank()" if s.norm_ranks>1 else "0"
+            return f"__shared__ __align__(16) BF smrow[{s.cols}]; __shared__ float scratch[{n//32}]; int rank={rank}; Norm<{s.cols},{n}> normal; if(!rank && threadIdx.x<{n}) normal.load(activation);"
+        if kind=="norm_sumsq":
+            return f"float ss=0; if(!rank && threadIdx.x<{n}) ss=normal.sumsq();"
+        if kind=="norm_reduce":
+            if s.norm_reduction == "each_warp":
+                return (f"float inv=0; if(!rank) {{ if(threadIdx.x<{n} && !lane) scratch[warp]=ss; "
+                        f"__syncthreads(); float t=lane<{n//32}?scratch[lane]:0.f; "
+                        f"for(int i=16;i;i/=2)t+=__shfl_xor_sync(0xffffffff,t,i); "
+                        f"inv=flashinfer::math::rsqrt(t/{s.cols}.f+{s.norm_eps:.16e}f);}}")
+            # Every thread in the leader CTA participates in CTA barriers.
+            # Extra warps have no row vectors, so use a separate warp/CTA reduction.
+            return (f"if(!rank) {{ if(threadIdx.x<{n} && !lane) scratch[warp]=ss; __syncthreads(); "
+                    f"if(!warp) {{float t=lane<{n//32}?scratch[lane]:0.f; "
+                    f"for(int i=16;i;i/=2)t+=__shfl_xor_sync(0xffffffff,t,i); "
+                    f"if(!lane)scratch[0]=flashinfer::math::rsqrt(t/{s.cols}.f+{s.norm_eps:.16e}f);}} __syncthreads();}}")
+        inverse = "inv" if s.norm_reduction == "each_warp" else "scratch[0]"
+        return f"if(!rank && threadIdx.x<{n}) normal.apply<1,false,{str(s.norm_round).lower()}>(gamma,{inverse},smrow,0);"
+    if kind=="cta.broadcast":
+        return "__syncthreads(); activation=smrow;"
+    if kind=="cluster.broadcast":
+        return (f"auto group_cluster=cooperative_groups::this_cluster(); group_cluster.sync(); "
+                f"if(rank) {{auto source=group_cluster.map_shared_rank((uint4*)smrow,0); "
+                f"for(int i=threadIdx.x;i<{s.cols//8};i+=blockDim.x) ((uint4*)smrow)[i]=source[i];}} "
+                "group_cluster.sync(); activation=smrow;")
     if kind == "accumulator.zero":
         return "float4 initial{};"
     if kind == "load.weight.prefetch":
@@ -453,6 +500,13 @@ def _emit_inst(s, i):
         address = (
             f"(packet_address<{s.tile_group},{s.packets}>(tile,first)*{w}+warp)*96+lane"
         )
+        if s.prefetch == "none":
+            return "// This schedule releases the dependent grid without a packet hint."
+        if s.prefetch in ("bulk_cta", "bulk_warp"):
+            whole = s.prefetch == "bulk_cta"
+            condition = "!warp && !lane" if whole else "!lane"
+            count = (w if whole else 1) * 96 * 16
+            return f'if({condition}) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(weight + {address}),"n"({count}) : "memory");'
         if s.prefetch == "l2_full":
             return "\n".join(
                 f'asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + {address} + {offset}) : "memory");'
@@ -474,7 +528,7 @@ def _emit_inst(s, i):
     if kind == "loop.k.end":
         return f"loop_sum={a[0]};\n}}"
     if kind == "partial.publish":
-        if s.compact_partials:
+        if s.compact_partials or s.parallel_columns:
             return f"__shared__ float2 shared[{s.tiles_per_cta}][{w}][8]; if(lane%4==0) shared[group][warp][lane/4]=make_float2({a[0]}.x,{a[0]}.z);"
         return f"__shared__ float4 shared[{s.tiles_per_cta}][{w}][32]; shared[group][warp][lane]={a[0]};"
     if kind == "cta.sync":
@@ -487,6 +541,8 @@ def _emit_inst(s, i):
     if kind == "partial.reduce.warps":
         guard = "warp==0 ? " if s.cluster_reduce else ""
         otherwise = " : float4{}" if s.cluster_reduce else ""
+        if s.parallel_columns:
+            return f"float4 reduced={guard}reduce_four_lanes<{w}>(shared[group],lane){otherwise};"
         if s.compact_partials:
             return f"float4 reduced={guard}reduce_column<{w}>({a[0]},shared[group],lane){otherwise};"
         return f"auto reduced={guard}reduce_warps<{w}>({a[0]},shared[group],lane){otherwise};"
@@ -572,6 +628,8 @@ def emit(s, lists=None):
         return "\n".join(_emit_inst(s, i) for i in lists[kind])
 
     args = "const uint4* weight,const uint4* fallback,const BF* activation,BF* output,float* partials,const BF* residual"
+    if s.norm_ranks:
+        args=args.replace("const BF* residual","const BF* gamma")
     if s.argmax_pairs:
         args += ",unsigned long long* pairs"
     cluster_dims = f"__cluster_dims__(1,{s.splits},1) " if s.cluster_reduce else ""
@@ -627,6 +685,8 @@ if (tile>={s.rows // 16}) return;
 {body("dense_reduce")}
 }}"""
     args6 = "weight,fallback,activation,output,partials,residual"
+    if s.norm_ranks:
+        args6=args6.replace("residual","gamma")
     if s.argmax_pairs:
         args6 += ",pairs"
 
@@ -644,8 +704,15 @@ return cudaLaunchKernelEx(&cfg,{kernel_name},{arguments});"""
     if s.worker_ctas:
         dense_blocks = min(dense_blocks, s.worker_ctas)
     dense_launch = launch("dense_" + key, args6, "grid", (s.tiles_per_cta*s.warps+int(s.packet_delivery=="loader_warp"))*32, s.acquire)
+    probe = ""
+    if s.norm_ranks > 1:
+        threads=s.warps*32
+        addresses=",".join("&"+arg for arg in args6.split(","))
+        dense_launch=f"void* params[]={{{addresses}}}; return wf_cluster::launch((const void*)dense_{key},params,grid,dim3({threads}),{s.norm_ranks},{str(s.acquire).lower()},stream,true);"
+        probe=f'extern "C" int probe_{key}(int* max,int* active) {{return wf_cluster::inspect((const void*)dense_{key},dim3({dense_blocks}),dim3({threads}),{s.norm_ranks},max,active,true);}}'
     small_grid = f"dim3({(s.rows // 16 + 7) // 8})"
     source = f"""{kernel}
+{probe}
 extern "C" int wf_{key}({args},cudaStream_t stream) {{
 dim3 grid({dense_blocks},{s.splits});
 {dense_launch}
@@ -689,8 +756,12 @@ class Library:
         self._so = ctypes.CDLL(str(path))
         self.entries = {}
         self.collectors = {}
+        self.cluster_info={}
         self.epilogues = {}
         for s, key in entries.items():
+            if s.norm_ranks>1:
+                from inst_cluster import inspect
+                self.cluster_info[key]=inspect(self._so,f"probe_{key}",s.norm_ranks)
             f = getattr(self._so, f"wf_{key}")
             f.restype = ctypes.c_int
             f.argtypes = [ctypes.c_void_p] * (8 if s.argmax_pairs else 7)
@@ -724,7 +795,7 @@ class Library:
                 "Dense instruction operand has incompatible shape, dtype, device or strides"
             )
 
-    def project(self, spec, weight, x, y=None, partial=None, residual=None, pairs=None):
+    def project(self, spec, weight, x, y=None, partial=None, residual=None, pairs=None, gamma=None):
         import torch
 
         if getattr(weight, "inst_layout", "row") != spec.weight_layout:
@@ -735,6 +806,10 @@ class Library:
         ):
             raise ValueError("Mismatched packet weight shape or K warp geometry")
         device = weight.packets.device
+        if spec.norm_ranks:
+            self._bound(gamma,spec.cols,torch.bfloat16,device)
+        elif gamma is not None:
+            raise ValueError("Unexpected normalization weight")
         stored_input = 8 if spec.input_fragments and spec.batch > 1 else spec.batch
         self._bound(x, stored_input * spec.cols, torch.bfloat16, device)
         if spec.global_partials:
@@ -757,7 +832,7 @@ class Library:
             self._ptr(x),
             self._ptr(y),
             self._ptr(partial),
-            self._ptr(residual),
+            self._ptr(gamma if spec.norm_ranks else residual),
             *extra,
             torch.cuda.current_stream(device).cuda_stream,
         )
@@ -860,6 +935,13 @@ def compile_many(specs, instruction_lists=None):
     compiler = subprocess.check_output(["nvcc", "--version"], text=True)
     flags = ["-O3", "-std=c++17", "-arch=sm_90a", "-Xcompiler=-fPIC", "-shared"]
     header_names = ("inst_dense.cuh", "inst_packet_pipe.cuh", "packed_packet.cuh", "packed.cuh", *extra_headers)
+    if any(s.norm_ranks for s in programs):
+        from inst_donors import lower
+        upstream=lower.upstream_sources()
+        cccl=upstream/f"cccl-{lower.CCCL_REV}"
+        flags.extend(f"-I{p}" for p in [upstream/"include",cccl/"libcudacxx/include",cccl/"cub",cccl/"thrust"])
+        source='#include "../inst_donors/norm.cuh"\n#include "../inst_cluster.cuh"\n'+source
+        header_names+=("../inst_donors/norm.cuh","../inst_cluster.cuh")
     header_bytes = {name: (HERE / name).read_bytes() for name in header_names}
     inputs = {
         name: hashlib.sha256(content).hexdigest()
@@ -869,6 +951,7 @@ def compile_many(specs, instruction_lists=None):
         "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
         "inputs": inputs,
         "compiler": compiler,
+        **({"flashinfer_headers": lower.HEADERS_SHA256, "cccl": lower.CCCL_SHA256} if any(s.norm_ranks for s in programs) else {}),
         "flags": flags,
     }
     hashkey = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[
@@ -889,6 +972,7 @@ def compile_many(specs, instruction_lists=None):
                 headers = Path(tmp) / "llama"
                 headers.mkdir()
                 for name, content in header_bytes.items():
+                    (headers / name).parent.mkdir(exist_ok=True,parents=True)
                     (headers / name).write_bytes(content)
                 subprocess.run(
                     ["nvcc", *flags, "-I", str(headers), str(cu), "-o", str(so)],

@@ -2,6 +2,7 @@
 
 import argparse
 import gzip
+import hashlib
 import json
 import math
 import random
@@ -93,14 +94,20 @@ def measure(args, proposals, ir, sm, model, prefix, ref, ids):
                 cases[name] = dict(schedule=schedule, passed=False, rejected=str(exc))
                 print(f"{name}: rejected by compiler ({exc})", flush=True)
                 continue
-        runner = CompiledDecode(plan, model, prefix)
+        try:
+            runner = CompiledDecode(plan, model, prefix)
+        except ValueError as exc:
+            cases[name] = dict(schedule=schedule, passed=False, rejected=str(exc))
+            continue
         runner.capture(ids[:, -1].to("cuda"))
         runners[name] = runner
         cases[name] = dict(
             schedule=schedule,
             plan_sha256=runner.plan_sha,
+            execution_sha256=hashlib.sha256(json.dumps(plan["macros"],sort_keys=True).encode()).hexdigest(),
             macros=len(plan["macros"]),
             graph_edges=runner.captured_edges,
+            clusters={k:v.cluster_info for k,v in runner.libraries.items() if getattr(v,"cluster_info",{})},
             samples_ms=[],
             checks=[],
             passed=True,

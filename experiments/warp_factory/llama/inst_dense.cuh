@@ -50,6 +50,23 @@ __device__ __forceinline__ float4 reduce_column(float4 first,const float2 (&sm)[
     return make_float4(x,0,z,0);
 }
 
+// Four adjacent lanes consume disjoint K-warp partials for one output row.
+template<int Warps>
+__device__ __forceinline__ float4 reduce_four_lanes(const float2 (&sm)[Warps][8],int lane) {
+    float x=0.f, z=0.f;
+#pragma unroll
+    for (int i=lane%4; i<Warps; i+=4) {
+        float2 v=sm[i][lane/4];
+        x+=v.x;
+        z+=v.y;
+    }
+    for (int offset=2; offset; offset/=2) {
+        x+=__shfl_down_sync(0xffffffff,x,offset,4);
+        z+=__shfl_down_sync(0xffffffff,z,offset,4);
+    }
+    return make_float4(x,0,z,0);
+}
+
 template <int Cols, int Batch, bool Fragments>
 __device__ __forceinline__ uint2 load_b(const BF *activation, int k, int lane) {
     if constexpr (Fragments) {

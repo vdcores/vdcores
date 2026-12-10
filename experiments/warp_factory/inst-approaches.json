@@ -1,0 +1,101 @@
+[
+  {
+    "id": "partition",
+    "roles": ["norm", "dense/gateup", "dense/qkv"],
+    "signal": "Repeated normalized rows feed a single MMA region in the warp SSA graph.",
+    "approach": "Merge the private row producer into each selected projection. Each CTA reconstructs its input in shared memory.",
+    "tradeoff": "Removes a launch and a global row write per match. Duplicates the row reduction and uses CTA scratch.",
+    "variants": {
+      "qkv-gate": {"fuse_norm": {"$qkv": {"ranks": 1, "credit_us": 8}, "$gateup": {"ranks": 1, "credit_us": 8}}},
+      "gate": {"fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8}, "$qkv": null}},
+      "qkv": {"fuse_norm": {"$qkv": {"ranks": 1, "credit_us": 8}, "$gateup": null}},
+      "materialize": {"fuse_norm": null}
+    }
+  },
+  {
+    "id": "cluster-broadcast",
+    "roles": ["norm", "dense/qkv", "dense/gateup"],
+    "signal": "Multiple CTAs consume the same normalized activation row.",
+    "approach": "Normalize once per cluster and broadcast the BF16 row through distributed shared memory into the MMA CTAs.",
+    "tradeoff": "Saves duplicate reductions. Remote reads, cluster barriers and simultaneous CTA residency add cost.",
+    "variants": {
+      "qkv4": {"fuse_norm": {"$qkv": {"ranks": 4, "credit_us": 8}}},
+      "gate2": {"fuse_norm": {"$gateup": {"ranks": 2, "credit_us": 8}}},
+      "qkv16": {"fuse_norm": {"$qkv": {"ranks": 16, "credit_us": 8}}}
+    }
+  },
+  {
+    "id": "load-schedule",
+    "roles": ["dense/gateup", "dense/down", "dense/head"],
+    "signal": "Packet loads and MMA occupy a large share of the GPU timeline.",
+    "approach": "Change load depth, physical tile order or loop unrolling in the offline warp schedule.",
+    "tradeoff": "More independent reads can hide memory latency. Live fragments consume registers and a larger loop body uses more instruction cache.",
+    "variants": {
+      "gate8": {"projection": {"$gateup": {"stages": 8, "order": "packet_first"}}},
+      "unroll-down": {"dense": {"$down": {"unroll_k": true}}},
+      "gate4": {"projection": {"$gateup": {"stages": 4, "order": "packet_first"}}},
+      "head-stripe4": {"dense": {"$head": {"tile_stripes": 4}}},
+      "gate-bulk": {"dense": {"$gateup": {"prefetch": "bulk_cta"}}}
+    }
+  },
+  {
+    "id": "partial-runtime",
+    "roles": ["dense/gateup", "dense/down", "dense/out"],
+    "signal": "Dense CTAs alternate between weight loads and MMA.",
+    "approach": "Assign packet delivery to a producer warp feeding two shared-memory slots on each SM.",
+    "tradeoff": "Producer and compute warps progress independently. Extra shared memory, a warp and synchronization can reduce residency.",
+    "variants": {
+      "out": {"projection": {"$out": {"warps": 8, "stages": 4, "order": "stream"}}, "dense": {"$out": {"packet_delivery": "loader_warp"}}},
+      "gate": {"fuse_norm": {"$gateup": null}, "projection": {"$gateup": {"warps": 8, "stages": 4, "order": "stream"}}, "dense": {"$gateup": {"packet_delivery": "loader_warp"}}}
+    }
+  },
+  {
+    "id": "connection",
+    "roles": ["dense/down", "dense/gateup", "dense/qkv", "norm"],
+    "signal": "Programmatic edges expose measurable overlap or have no overlapping intervals on the trace.",
+    "approach": "Reprice programmatic dependencies against ordinary CUDA graph edges for each consumer geometry.",
+    "tradeoff": "An early consumer may preload immutable input. Co-residency can slow the producer or extend time waiting for dependent data.",
+    "variants": {
+      "cuda": {"pdl_credit_us": {"*": -20}},
+      "gate-cuda": {"pdl_credit_us": {"$gateup": -20}},
+      "qkv-cuda": {"pdl_credit_us": {"$qkv": -20}},
+      "norm-cuda": {"pdl_credit_us": {"norm": -20}}
+    }
+  },
+  {
+    "id": "cluster-reduction",
+    "roles": ["attn_chunk", "attn_merge", "norm", "dense/down"],
+    "signal": "A grid reduction or broadcast lies between adjacent warp instruction groups.",
+    "approach": "Merge attention chunks in DSM, or shard sum-of-squares and broadcast the inverse RMS from rank zero.",
+    "tradeoff": "Eliminates a global reduction boundary or distributes a row. Cluster launch, barriers and collective residency cost time.",
+    "variants": {
+      "attn16": {"attention": {"x": 16, "y": 2, "z": 8, "t": 2}, "cluster_attention": true, "cluster_attention_us": 0.1},
+      "norm4": {"normalization": {"norm_cluster": 4}},
+      "norm16": {"normalization": {"norm_cluster": 16}},
+      "attn8": {"attention": {"x": 16, "y": 2, "z": 8, "t": 4}, "cluster_attention": true, "cluster_attention_us": 0.1}
+    }
+  },
+  {
+    "id": "ready-queue",
+    "roles": ["attn_chunk", "attn_merge", "ready_group", "attn_scores", "attn_values"],
+    "signal": "Attention stages retire tile work at different times.",
+    "approach": "Build a resident attention megakernel. Workers publish ready tiles and steal tasks from sharded global queues.",
+    "tradeoff": "Consumers can start as individual tiles become ready. Counters, polling and extra global state consume time and bandwidth.",
+    "variants": {
+      "chunk4": {"ready_queue": {"cut": "chunk", "banks": 4, "workers": 132, "home_bank": "sm", "producer_sm_residues": 1, "cost_us": 0.1}},
+      "scores8": {"ready_queue": {"cut": "scores", "banks": 8, "workers": 96, "home_bank": "sm", "producer_sm_residues": 2, "cost_us": 0.1}}
+    }
+  },
+  {
+    "id": "cta-placement",
+    "roles": ["dense/head", "dense/qkv", "dense/down"],
+    "signal": "The projection tail or warp reduction occupies exposed GPU time.",
+    "approach": "Change how instruction instances share reduction columns or partition output tiles across CTA workers.",
+    "tradeoff": "Shortens serial reduction work or bounds the worker grid. Warp shuffles, tile loops and CTA residency can offset it.",
+    "variants": {
+      "qkv-columns": {"dense": {"$qkv": {"parallel_columns": true}}},
+      "head-workers": {"dense": {"$head": {"worker_ctas": 264}}},
+      "head-columns": {"dense": {"$head": {"parallel_columns": true}}}
+    }
+  }
+]

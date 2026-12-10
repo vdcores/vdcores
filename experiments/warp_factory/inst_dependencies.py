@@ -162,6 +162,12 @@ def internal_ok(edge, ids, choice, graph):
 
 def local_transport(macro, source_op, target_op):
     a = macro["attrs"]
+    if a.get("norm_ranks") and source_op == "norm_apply" and target_op == "load.activation.fragment":
+        return "cluster_barrier" if a["norm_ranks"] > 1 else "cta_shared_barrier"
+    if macro["kind"] == "norm" and a.get("norm_cluster", 1) > 1 and (
+        (source_op, target_op) in (("norm_sumsq", "norm_reduce"), ("norm_reduce", "norm_apply"))
+    ):
+        return "cluster_barrier"
     if (a.get("cluster_merge") and target_op == "attn_merge") or (
         a.get("cluster_reduce")
         and source_op == "partial.reduce.warps"
@@ -245,7 +251,7 @@ def realization(graph, chosen, macros):
                 else "register"
             )
             if transport == "cluster_barrier":
-                storage="cluster_shared"
+                storage = "cluster_shared"
             if transport in ("atomic", "live_queue") and macros[i]["kind"] == "argmax":
                 # The work cursor distributes tiles. A separate acq_rel counter
                 # publishes their partials to the last-arriving CTA.

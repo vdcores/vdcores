@@ -89,6 +89,7 @@ def emit(macro, model, batch, context):
         if H != D*Q or Q%K or D not in (64,128) or B>8 or S<=0:
             raise ValueError("Expected BF16 Llama decode dimensions")
     padding=str(bool(attrs.get("padding_initialized",False))).lower()
+    ranks = attrs.get("norm_cluster",1) if k=="norm" else 1
     sig = ["BF*"]*(nin+nout)
     body = []
     if k=="pointwise" and attrs.get("acquire"):
@@ -107,14 +108,16 @@ def emit(macro, model, batch, context):
     if attrs.get("trigger"):
         body.append("cudaTriggerProgrammaticLaunchCompletion();")
     if k.startswith("norm"):
-        n=int(attrs.get("threads", min(1024,H//8)))
+        if ranks not in (1,2,4,8,16) or H%(8*ranks):
+            raise ValueError("Clustered norm needs whole BF16 vectors per rank")
+        n=int(attrs.get("threads", min(1024,max(32,H//(8*ranks)))))
         if n not in (32,64,128,256,512,1024):
             raise ValueError(f"Unsupported norm CTA width {n}")
         fragments=attrs.get("out_layout","row")=="mma-B"
-        grid,block=f"dim3({B})",f"dim3({n})"
-        body += [f"Norm<{H},{n}> a;", "int b=blockIdx.x;"]
+        grid,block=f"dim3({B},{ranks})",f"dim3({n})"
+        body += [f"Norm<{H//ranks},{n}> a;", f"int b=blockIdx.x, offset=blockIdx.y*{H//ranks};"]
         if k!="norm_apply":
-            body.append(f"__shared__ float scratch[{n//32}];")
+            body.append(f"__shared__ float scratch[{max(n//32,2) if ranks>1 else n//32}];")
         eps=format(float(model.get("eps",1e-5)),".16e")+"f"
         rounding=next((i.get("attrs",{}) for i in macro["insts"] if i["op"]=="norm_apply"),{})
         if "stage_norm" in attrs and "stage_norm" in rounding and attrs["stage_norm"]!=rounding["stage_norm"]:
@@ -128,17 +131,20 @@ def emit(macro, model, batch, context):
         if embed:
             sig[0]="const int64_t*"
         row=f"p1+p0[b]*{H}" if embed else f"p0+b*{H}"
+        row += "+offset"
         gamma="p2" if embed else "p1"
         reduce="reduce_in_each_warp" if attrs.get("warp_broadcast") else "reduce"
+        if ranks>1:
+            reduce=f"cluster_inverse<{ranks}>"
         statements={"embed.gather":f"const BF* embedding_row={row};",
                     "norm_load":f"a.load({'embedding_row' if embed else row});",
                     "norm_sumsq":"float sum=a.sumsq();",
                     "norm_reduce":f"float inv=a.{reduce}(sum,scratch,{eps});",
-                    "norm_apply":f"a.apply<{B},{str(fragments).lower()},{stage},{padding}>({gamma},inv,p{nin+nout-1},b);"}
+                    "norm_apply":f"a.apply<{B},{str(fragments).lower()},{stage},{padding},{H}>({gamma},inv,p{nin+nout-1},b,offset);"}
         for op in ops:
             body.append(statements[op])
             if embed and op=="norm_load":
-                body.append(f"a.publish(p3+b*{H});")
+                body.append(f"a.publish(p3+b*{H}+offset);")
         if k=="norm_reduce":
             body.append("if(threadIdx.x==0) p1[b]=inv;")
     elif k=="rope":
@@ -164,8 +170,8 @@ def emit(macro, model, batch, context):
                      f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]
         else:
             split = k != "attn_row" or clustered
-            if clustered and not 2 <= C <= 8:
-                raise ValueError("Attention requires two through eight CTAs per cluster")
+            if clustered and not C in (2,4,8,16):
+                raise ValueError("Attention requires two through sixteen CTAs per cluster")
             grid,block=f"dim3({Q//Y},{C if split else 1},{B})",f"dim3({X},{Y},{Z})"
             body += [f"using A=Attention<{Q},{K},{D},{S},{X},{Y},{Z},{T}>;",
                      "A a; __shared__ A::Storage sm;"]
@@ -228,7 +234,7 @@ def emit(macro, model, batch, context):
         # The numeric block ranks are unchanged. Additional x ranks, when
         # requested, execute only the independent memory instructions.
         if k == "norm":
-            nx, ny, nz = B, 1, 1
+            nx, ny, nz = B, ranks, 1
         elif k == "attn_merge":
             nx, ny, nz = B * Q, 1, 1
         else:
@@ -244,11 +250,11 @@ def emit(macro, model, batch, context):
             sig.append("const char*")
             size, chunk = r["bytes"], r["chunk"]
             dedicated = bool(r["workers"])
-            ranks = extra if dedicated else nx
+            prefetch_ranks = extra if dedicated else nx
             guard = f"blockIdx.x>={nx}" if dedicated else f"blockIdx.x<{nx}"
             start = f"(blockIdx.x-{nx})" if dedicated else "blockIdx.x"
             prefix.append(f"""if({guard} && tid==0) {{
-                for(int offset=({start}+yz*{ranks})*{chunk};offset<{size};offset+={ranks * ny * nz * chunk}) {{
+                for(int offset=({start}+yz*{prefetch_ranks})*{chunk};offset<{size};offset+={prefetch_ranks * ny * nz * chunk}) {{
                     unsigned n=min({chunk},{size}-offset);
                     asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p{ptr}+offset),"r"(n):"memory");
                 }}
@@ -259,10 +265,14 @@ def emit(macro, model, batch, context):
         body=prefix+body
     args=",".join(t+" p"+str(i) for i,t in enumerate(sig))
     kernel='\n'.join(body)
-    cluster_dims = f"__cluster_dims__(1,{C},1) " if clustered else ""
-    content=f"__global__ void {cluster_dims}KERNEL({args}) {{\n{kernel}\n}}\n"
+    ranks = C if clustered else ranks
+    content = f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
+    if ranks > 1:
+        content += f'extern "C" int inspect_KERNEL(int* maximum,int* active) {{return wf_cluster::inspect((const void*)KERNEL,{grid},{block},{ranks},maximum,active);}}\n'
     content+=f'extern "C" int LAUNCH(void** ptr,cudaStream_t stream) {{\n'
     content+=f'void* args[{len(sig)}]; for(int i=0;i<{len(sig)};++i) args[i]=ptr+i;\n'
+    if ranks > 1:
+        return content+f'return wf_cluster::launch((const void*)KERNEL,args,{grid},{block},{ranks},{str(bool(attrs.get("acquire"))).lower()},stream);}}\n'
     if attrs.get("acquire"):
         content+=f"""cudaLaunchAttribute attr{{}};
 attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -278,14 +288,23 @@ return cudaLaunchKernelExC(&cfg,(const void*)KERNEL,args);
 
 
 class Library:
-    def __init__(self, macrolist, indices, so, source):
+    def __init__(self, macrolist, indices, so, source, context):
         self.source=source
         self.so=so
         self.lib=ctypes.CDLL(str(so))
+        self.cluster_info={}
         self.bindings={}
         self.symbols={}
         for m,idx in zip(macrolist,indices,strict=True):
             self.symbols[m["id"]]=f"inst_{idx}"
+            attrs = m["attrs"]
+            ranks = attrs.get("norm_cluster", 1) if m["kind"] == "norm" else 1
+            if attrs.get("cluster_merge"):
+                chunk = attrs.get("z", 4) * attrs.get("t", 16)
+                ranks = (context + chunk - 1) // chunk
+            if ranks > 1:
+                from inst_cluster import inspect
+                self.cluster_info[m["id"]]=inspect(self.lib,f"inspect_inst_{idx}",ranks)
             fn=getattr(self.lib,f"launch_{idx}")
             fn.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
             fn.restype=ctypes.c_int
@@ -304,6 +323,14 @@ class Library:
             raise RuntimeError(f"{macro['id']} launch failed with CUDA error {rc}")
 
 
+def upstream_sources():
+    directory = ROOT / "build/warp_factory/donors"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return acquire_sources(directory)
+
+
 def compile_many(macros,model,batch,context):
     """Build from the declared ordered instruction lists, sharing code across layers."""
     macros=list(macros)
@@ -314,11 +341,11 @@ def compile_many(macros,model,batch,context):
     for m in macros:
         code=emit(m,model,batch,context)
         ids.append(blocks.setdefault(code,len(blocks)))
-    src='#include "pointwise.cuh"\n#include "attention.cuh"\n'
+    src='#include "../inst_cluster.cuh"\n#include "pointwise.cuh"\n#include "attention.cuh"\n'
     for block,i in blocks.items():
         src+=block.replace("KERNEL",f"inst_{i}").replace("LAUNCH",f"launch_{i}")
     flags=["-O3","-std=c++17","-arch=sm_90a","-shared","-Xcompiler=-fPIC"]
-    key=hashlib.sha256(src.encode()+b"".join((HERE/n).read_bytes() for n in ("pointwise.cuh","norm.cuh","attention.cuh"))
+    key=hashlib.sha256(src.encode()+b"".join((HERE/n).read_bytes() for n in ("pointwise.cuh","norm.cuh","attention.cuh","../inst_cluster.cuh"))
                        +subprocess.check_output(["nvcc","--version"])
                        +str(flags).encode()+(HEADERS_SHA256+CCCL_SHA256).encode()).hexdigest()[:24]
     source=directory/(key+".cu")
@@ -326,11 +353,7 @@ def compile_many(macros,model,batch,context):
     with source.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         if not so.exists():
-            upstream_dir=ROOT/"build/warp_factory/donors"
-            upstream_dir.mkdir(parents=True,exist_ok=True)
-            with (upstream_dir/"build.lock").open("a") as upstream_lock:
-                fcntl.flock(upstream_lock,fcntl.LOCK_EX)
-                upstream=acquire_sources(upstream_dir)
+            upstream = upstream_sources()
             cccl=upstream/f"cccl-{CCCL_REV}"
             source.write_text(src)
             includes=[HERE,upstream/"include",cccl/"libcudacxx/include",cccl/"cub",cccl/"thrust"]
@@ -338,4 +361,4 @@ def compile_many(macros,model,batch,context):
                 output=Path(tmp)/so.name
                 subprocess.run(["nvcc",*flags,*[f"-I{p}" for p in includes],str(source),"-o",str(output)],check=True)
                 os.replace(output,so)
-    return Library(macros,ids,so,source)
+    return Library(macros,ids,so,source,context)

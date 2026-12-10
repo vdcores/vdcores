@@ -5,6 +5,7 @@
 #include <flashinfer/vec_dtypes.cuh>
 #include <flashinfer/math.cuh>
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
 using BF = __nv_bfloat16;
 template<int B> __device__ __forceinline__ int b_offset(int b, int feature) {
     constexpr int width = B == 1 ? 4 : 32;
@@ -62,11 +63,34 @@ template<int H, int N> struct Norm {
         __syncthreads();
         return flashinfer::math::rsqrt(scratch[0]/float(H)+eps);
     }
-    template<int B,bool Fragments,bool StageNorm=false,bool PaddingInitialized=false> __device__ void apply(const BF* gamma,float inv,BF* out,int b) {
+    // One CTA owns a contiguous portion of the row. Rank zero reduces the
+    // per-rank sums; all ranks read the same scale before its owner retires.
+    template<int Ranks> __device__ float cluster_inverse(float sum,float* scratch,float eps) {
+        const int lane=threadIdx.x%32;
+        if (!lane) scratch[threadIdx.x/32]=sum;
+        __syncthreads();
+        if (threadIdx.x<32) {
+            sum=lane<N/32?scratch[lane]:0.f;
+            for (int i=16;i;i/=2) sum+=__shfl_xor_sync(0xffffffff,sum,i);
+            if (!lane) scratch[0]=sum;
+        }
+        auto cluster=cooperative_groups::this_cluster();
+        cluster.sync();
+        if (cluster.block_rank()==0 && threadIdx.x<32) {
+            float part=lane<Ranks ? *cluster.map_shared_rank(scratch,lane) : 0.f;
+            for (int i=16;i;i/=2) part+=__shfl_xor_sync(0xffffffff,part,i);
+            if (!lane) scratch[1]=flashinfer::math::rsqrt(part/float(H*Ranks)+eps);
+        }
+        cluster.sync();
+        float inv=*cluster.map_shared_rank(scratch+1,0);
+        cluster.sync();
+        return inv;
+    }
+    template<int B,bool Fragments,bool StageNorm=false,bool PaddingInitialized=false,int Full=H> __device__ void apply(const BF* gamma,float inv,BF* out,int b,int offset=0) {
 #pragma unroll
         for(int r=0;r<rounds;++r) if(column(r)<H) {
             Vec w,y;
-            w.load(gamma+column(r));
+            w.load(gamma+offset+column(r));
 #pragma unroll
             for(int j=0;j<V;++j) {
                 if constexpr (StageNorm) {
@@ -76,15 +100,15 @@ template<int H, int N> struct Norm {
                     y[j]=float(x[r][j])*inv*float(w[j]);
                 }
             }
-            if constexpr (!Fragments) y.store(out+b*H+column(r));
+            if constexpr (!Fragments) y.store(out+b*Full+offset+column(r));
             else {
 #pragma unroll
                 for(int j=0;j<V;j+=2) {
                     const auto val=*reinterpret_cast<const __nv_bfloat162*>(&y[j]);
-                    *reinterpret_cast<__nv_bfloat162*>(out+b_offset<B>(b,column(r)+j))=val;
+                    *reinterpret_cast<__nv_bfloat162*>(out+b_offset<B>(b,offset+column(r)+j))=val;
                     if constexpr (B>1 && B<8 && !PaddingInitialized) if(b==0)
                         for(int empty=B;empty<8;++empty)
-                            *reinterpret_cast<unsigned*>(out+b_offset<B>(empty,column(r)+j))=0;
+                            *reinterpret_cast<unsigned*>(out+b_offset<B>(empty,offset+column(r)+j))=0;
                 }
             }
         }
