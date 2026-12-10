@@ -117,7 +117,7 @@ def mark_nodes(program, tr):
     def call(name, *args):
         if state["phase"] != "framework":
             return state["phase"]
-        role = {"rope":"rope_cache", "gate":"silu", "gate_project":"gateup",
+        role = {"rope":"rope_cache", "rope_prefetch":"rope_cache", "gate":"silu", "gate_project":"gateup","fixed_gate":"gateup",
                 "attention":"attention", "prefetch":"prefetch"}.get(name, name)
         return f'{state["layer"]}/{role}'
 
@@ -130,9 +130,11 @@ def mark_nodes(program, tr):
         else:
             mark(program.attention_backend, "run", lambda *a, **k: f'{state["layer"]}/attention')
 
+    return state
+
 
 def weight_reads(w):
-    if torch.is_tensor(w) or hasattr(w,"compact_k"):
+    if torch.is_tensor(w) or hasattr(w,"compact_k") or hasattr(w,"packets"):
         # A partitioned weight stores disjoint raw and compact fragments.
         return w.nbytes
     # Each fragment contains 256 BF16 values. Tagged inline loads the compact
@@ -272,6 +274,8 @@ def run(args):
                         args.context-1, policy=Policy(dense_backend=args.backend), library=lib,
                         tuning=tuning.get(str(batch),{}), attention=args.attention,
                         attention_shape=args.attention_shape, norm_threads=args.norm_threads,stage_norm=args.stage_norm,
+                        rotary_prefetch_percent=args.rotary_prefetch_percent,gate_stages=args.gate_stages,
+                        gate_b_fragments=args.gate_b_fragments,
                         fuse_gate=plan in ("fused","pdl"), pdl=plan=="pdl")
             tr.reset_labels()
             mark_nodes(program,tr)
@@ -289,7 +293,8 @@ def run(args):
             result["raw_trace"] = archive_traces(args.output,trace_paths)
             row = dict(batch=batch, context=args.context, plan=plan, attention=args.attention,
                        attention_shape=args.attention_shape,norm_threads=args.norm_threads,stage_norm=args.stage_norm,
-                       prefix_kv_sha256=prefix_hash,
+                       prefix_kv_sha256=prefix_hash,rotary_prefetch_percent=args.rotary_prefetch_percent,
+                       gate_stages=args.gate_stages,gate_b_fragments=args.gate_b_fragments,
                        dense=[dataclasses.asdict(a) for a in (*program.plan,program.head)],
                        untraced_ms=plain, traced_ms=traced_ms, tokens=program.tokens.tolist(),
                        pdl_edges=getattr(program,"pdl_edges",0), **data)
@@ -315,6 +320,9 @@ if __name__ == "__main__":
     parser.add_argument("--norm-threads",type=int,choices=(0,128,256,512),default=0)
     parser.add_argument("--stage-norm",action="store_true")
     parser.add_argument("--attention-shape")
+    parser.add_argument("--rotary-prefetch-percent",type=int,default=0)
+    parser.add_argument("--gate-stages",type=int,default=0)
+    parser.add_argument("--gate-b-fragments",action="store_true")
     parser.add_argument("--plans", nargs="+", choices=["ordinary","fused","pdl"], default=["ordinary","fused","pdl"])
     parser.add_argument("--tuning", type=Path, help="Per-batch tuning policy, or a saved profile JSON containing its tuning policy")
     parser.add_argument("--output", type=Path, required=True)
