@@ -465,7 +465,7 @@ class Launcher:
             mi += len(b.minsts)
         return ci / self.num_sms, mi / self.num_sms
 
-    def launch(self):
+    def launch(self, *, launch_kernel=None):
         self.build_instructions()
 
         supported_compute_ops = getattr(runtime, "supported_compute_ops", None)
@@ -523,7 +523,8 @@ class Launcher:
                 cache_window["num_bytes"] if cache_window["num_bytes"] is not None else -1,
             )
 
-        ret = runtime.launch_dae(
+        launch_kernel = runtime.launch_dae if launch_kernel is None else launch_kernel
+        ret = launch_kernel(
             self.num_sms, self.smem_size,
             cinsts, minsts, tma,
             self.bars, profile,

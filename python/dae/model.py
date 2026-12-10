@@ -111,6 +111,15 @@ def cord_func_MN_major_cord2(mat: torch.Tensor, rank: int, iK = -2):
                 raise ValueError(f"Unsupported rank {rank} for mn-major cord function")
     return cord_func
 
+def _collapsed_tma_extent(mat, other_dims):
+    # Coordinates in the collapsed dimension are physical offsets in units of
+    # the innermost unselected stride. Intervening tile dimensions leave holes.
+    unit = mat.stride(other_dims[-1])
+    if any(mat.stride(i) % unit for i in other_dims):
+        raise ValueError("Unrepresentable strides for a collapsed TMA dimension")
+    return 1 + sum((mat.shape[i] - 1) * (mat.stride(i) // unit) for i in other_dims)
+
+
 def build_tma_wgmma_mn(mat: torch.Tensor, tileM: int, tileK: int, iK = -2):
     assert iK != -1 and iK < len(mat.shape) - 1, "iK must not be the last dim"
     # build 4d by default
@@ -134,14 +143,9 @@ def build_tma_wgmma_mn(mat: torch.Tensor, tileM: int, tileK: int, iK = -2):
     
     if len(mat.shape) > 2:
         # collapse other dims
-        size_otherthan_k_or_m = 1
         other_dims = get_other_dims(len(mat.shape), iK)
         inner_most_others = other_dims[-1]
-        for i in other_dims:
-            # consider M = negative index
-            size_otherthan_k_or_m *= mat.shape[i]
-        
-        global_dims.append(size_otherthan_k_or_m)
+        global_dims.append(_collapsed_tma_extent(mat, other_dims))
         global_strides.append(mat.stride(inner_most_others))
         box_dims.append(1)
 
@@ -195,14 +199,9 @@ def build_tma_wgmma_k(mat: torch.Tensor, tileK: int, tileN: int, iN: int = -2):
 
     if len(mat.shape) > 2:
         # collapse other dims
-        size_otherthan_k_or_n = 1
         other_dims = get_other_dims(len(mat.shape), iN)
         inner_most_others = other_dims[-1]
-        for i in other_dims:
-            size_otherthan_k_or_n *= mat.shape[i]
-        
-        # find stride of inner most dims other than K or N
-        glob_dims.append(size_otherthan_k_or_n)
+        glob_dims.append(_collapsed_tma_extent(mat, other_dims))
         glob_strides.append(mat.stride(inner_most_others))
         box_dims.append(1)
 

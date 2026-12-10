@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 import argparse
+import json
 import sys
 from functools import partial
 from dae.launcher import *
@@ -21,6 +22,8 @@ DEFAULT_MAX_DECODE_STEPS = 128
 arg_parser = argparse.ArgumentParser(add_help=False)
 arg_parser.add_argument("-N", "--num-generates", type=int, default=None)
 arg_parser.add_argument("--max-decode-steps", type=int, default=DEFAULT_MAX_DECODE_STEPS)
+arg_parser.add_argument("--model-path", default="meta-llama/Llama-3.1-8B-Instruct")
+arg_parser.add_argument("--request-ids", help="JSON array of equal-length independent requests for single-step decoding")
 arg_parser.add_argument("--hf-cache-dir", default="/tmp/huggingface_cache")
 arg_parser.add_argument("--correctness", action="store_true")
 arg_parser.add_argument("--prompt", default=None)
@@ -80,7 +83,7 @@ def dae_execution_iterations(argv):
 # load model
 ###################################
 
-model_name = 'meta-llama/Llama-3.1-8B-Instruct'
+model_name = parsed_args.model_path
 cache_dir = parsed_args.hf_cache_dir
 
 model = AutoModelForCausalLM.from_pretrained(
@@ -88,9 +91,9 @@ model = AutoModelForCausalLM.from_pretrained(
     cache_dir=cache_dir,
     dtype=torch.bfloat16,
     device_map="auto",
-    token=os.environ['HF_TOKEN']
+    token=os.environ.get("HF_TOKEN")
 )
-config = AutoConfig.from_pretrained(model_name, cache_dir=cache_dir, token=os.environ['HF_TOKEN'])
+config = AutoConfig.from_pretrained(model_name, cache_dir=cache_dir, token=os.environ.get("HF_TOKEN"))
 eps = config.rms_norm_eps # 1e-6
 rope_theta = config.rope_parameters["rope_theta"]
 
@@ -98,7 +101,7 @@ layers = model.model.layers
 tokenizer = AutoTokenizer.from_pretrained(
   model_name,
   cache_dir=cache_dir,
-  token=os.environ['HF_TOKEN'],
+  token=os.environ.get("HF_TOKEN"),
 )
 
 def normalize_token_ids(tokens, *, add_special_tokens=False):
@@ -176,7 +179,20 @@ full_sms = 132
 dae = Launcher(132, device=gpu)
 
 
-prompt_tokens = prompt_token_ids()
+request_ids = None
+if parsed_args.request_ids:
+  with open(parsed_args.request_ids) as f:
+    request_ids = torch.tensor(json.load(f), dtype=torch.long)
+  if (request_ids.ndim != 2 or not 1 <= len(request_ids) <= N
+      or not 1 <= request_ids.shape[1] < MAX_SEQ_LEN
+      or request_ids.min() < 0 or request_ids.max() >= config.vocab_size):
+    raise ValueError("Invalid batch shape or token ID")
+  if has_user_prompt or parsed_args.num_generates != 1 or parsed_args.control_flow:
+    raise ValueError("--request-ids requires --no-control-flow -N 1 and supplies the prompt")
+  prompt_tokens = request_ids[0].tolist()
+else:
+  prompt_tokens = prompt_token_ids()
+active_requests = N if request_ids is None else len(request_ids)
 prefill_token_id_and_pos = [(token, pos) for pos, token in enumerate(prompt_tokens[:-1])]
 input_token_id_and_pos = [(prompt_tokens[-1], len(prefill_token_id_and_pos))]
 initial_decode_pos = input_token_id_and_pos[0][1]
@@ -359,8 +375,7 @@ matLmHeadW = model.lm_head.weight.detach()
 vocab_size = matLmHeadW.shape[0]
 
 # TODO(zhiyuang): tune for qwen
-matLmHeadW.resize_(logits_slice * logits_epoch, 4096) # pad to 64*full_sms*6, to simplify the scheduling
-matLmHeadW[vocab_size:,].zero_() # zero padding
+matLmHeadW = F.pad(matLmHeadW, (0, 0, 0, logits_slice * logits_epoch - vocab_size))
 
 matArgmaxIdx = torch.zeros(N, 128, dtype=torch.long, device=gpu)
 matArgmaxVal = torch.zeros(N, 128, dtype=dtype, device=gpu)
@@ -391,30 +406,22 @@ def seed_prefill_kv_cache():
       f"{expected_positions}, got {prefill_positions}"
     )
 
-  inputs = input_batch1(
-    *prefill_tokens,
-    mat=matTokens[0],
-    positions=prefill_positions,
-  )
-  cache_position = torch.arange(len(prefill_tokens), dtype=torch.long, device=gpu)
+  if request_ids is None:
+    inputs = input_batch1(*prefill_tokens, mat=matTokens[0], positions=prefill_positions)
+  else:
+    inputs = {"input_ids": request_ids[:, :-1].contiguous().to(gpu)}
   static_cache = StaticKVCache(config=config, max_cache_len=MAX_SEQ_LEN)
   with torch.no_grad():
-    output = model(
-      **inputs,
-      use_cache=True,
-      past_key_values=static_cache,
-      cache_position=cache_position,
-    )
+    output = model(**inputs, use_cache=True, past_key_values=static_cache, logits_to_keep=1)
 
   cache = output.past_key_values
   prefill_len = len(prefill_tokens)
-  for layer_idx in range(num_layers):
+  for layer_idx, (layer_k, layer_v) in enumerate(zip(attnKs, attnVs)):
     layer_cache = cache.layers[layer_idx]
-    k_cache = layer_cache.keys[0, :, :prefill_len, :].permute(1, 0, 2).reshape(prefill_len, KW)
-    v_cache = layer_cache.values[0, :, :prefill_len, :].permute(1, 0, 2).reshape(prefill_len, VW)
-    k_cache = permute_rope_activation(k_cache, KW // HEAD_DIM)
-    attnKs[layer_idx][:, :prefill_len].copy_(k_cache.unsqueeze(0).expand(REQ, -1, -1))
-    attnVs[layer_idx][:, :prefill_len].copy_(v_cache.unsqueeze(0).expand(REQ, -1, -1))
+    k_cache = layer_cache.keys[:, :, :prefill_len].transpose(1, 2).reshape(-1, prefill_len, KW)
+    v_cache = layer_cache.values[:, :, :prefill_len].transpose(1, 2).reshape(-1, prefill_len, VW)
+    layer_k[:active_requests, :prefill_len].copy_(permute_rope_activation(k_cache, KW // HEAD_DIM))
+    layer_v[:active_requests, :prefill_len].copy_(v_cache)
 
   print(f"[prefill] seeded {prefill_len} prompt tokens with {type(static_cache).__name__}")
   return output
@@ -686,7 +693,7 @@ def schedule_single_token(
 
   QWen8BGemvs = layers_like(GemvLayer, dae, Gemv_M64N8)
   Gqa = SchedAttentionDecoding(
-    reqs = N, seq_len = token_pos + 1,
+    reqs = active_requests, seq_len = token_pos + 1,
     KV_BLOCK_SIZE = KVBlockSize,
     NUM_KV_HEADS = NUM_KV_HEAD,
     matO = matO_attn_view,
@@ -797,6 +804,28 @@ def schedule_single_token(
   copy_hidden = copy_hidden.place(N, base_sm=64)
   clear_interm = clear_interm.place(1, base_sm=128)
   clear_gateout = clear_gateout.place(1, base_sm=129)
+  if request_ids is not None:
+    # Each row gets its own token address. A CC0 offset is relative to the
+    # embedding table base, while the destination is relative to the request.
+    embed_rms = []
+    copy_hidden = []
+    for row in range(N):
+      embedding = CC0(matTokens[row], token_offset, hidden_size=HIDDEN)
+      embed_rms.append(SchedRMSShared(
+        1, eps, (TmaLoad1D(matRMSInputW[0]), loadEmbed1D,
+                 TmaStore1D(matRMSHidden[row])), embedding=embedding,
+      ).bar("output", layerg['bar_pre_attn_rms']).place(1, base_sm=row))
+      copy_hidden.append(SchedCopy(
+        wrap_static(loadEmbed1D, TmaStore1D(matHidden[row])),
+        size=HIDDEN * matHidden.element_size(), before_copy=embedding,
+      ).place(1, base_sm=64 + row))
+    # The two split-K partials reduce into these rows on every layer.
+    def clear_partials(target, base_sm):
+      return [SchedCopy(wrap_static(TmaLoad1D(matZero[:2048]),
+                                    TmaStore1D(target[row, 4096:6144]))).place(1, base_sm=base_sm)
+              for row in range(active_requests)]
+    clear_interm = clear_partials(matInterm, 128)
+    clear_gateout = clear_partials(matGateOut, 129)
   clear_q = SchedClearQ(
     TmaLoad1D(matZero[:N * TileM], bytes=N * TileM * matZero.element_size()),
     ToSplitMCordAdapter(layerg['storeQClear'], 64, TileM),
@@ -812,7 +841,7 @@ def schedule_single_token(
   KProj = KProj.place(64, base_sm=64)
   KRope = KRope.place(64, base_sm=64)
   VProj = VProj.place(64)
-  Gqa = Gqa.place(N * NUM_KV_HEAD)
+  Gqa = Gqa.place(active_requests * NUM_KV_HEAD)
   OutProj = OutProj.place(num_sms)
   gate_proj_low = gate_proj_low.place(64)
   gate_proj_high = gate_proj_high.place(64)
@@ -937,6 +966,8 @@ def schedule_single_token(
 ###################################
 
 seed_prefill_kv_cache()
+if request_ids is not None:
+  matTokens[:active_requests, :request_ids.shape[1]].copy_(request_ids)
 
 decode_offset = len(prefill_token_id_and_pos)
 cur_offset = decode_offset - 1

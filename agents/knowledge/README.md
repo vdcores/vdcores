@@ -41,3 +41,5 @@ Use this directory as the first stop when a task needs stable repo context.
   - start with [project-map.md](/home1/11362/depctg/vdcores/agents/knowledge/project-map.md)
 - If the task asks for runtime internals or opcode semantics:
   - start with [runtime/README.md](/home1/11362/depctg/vdcores/agents/knowledge/runtime/README.md)
+
+[WarpFactory](warp-factory.md) records production warp-action contracts, Hopper composition experiments, and the full Llama 3.1 8B benchmark.

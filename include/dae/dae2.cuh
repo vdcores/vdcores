@@ -6,6 +6,10 @@
 #include "queue.cuh"
 #include "compute_dispatch.cuh"
 
+#ifdef DAE_COMPUTE_PROGRAM
+#include DAE_COMPUTE_PROGRAM
+#endif
+
 #include <cuda.h>
 #include <cuda/barrier>
 #include <cuda/ptx>
@@ -42,23 +46,33 @@ void dae2(
   __kprint("[DAE2 SM %d] Kernel launched with %d threads (%d warps)\n", sm_id, blockDim.x, blockDim.x / 32);
 
 
+#ifndef DAE_COMPUTE_PROGRAM
   const CInst* __restrict__ cinsts;
+#endif
   const MInst* __restrict__ minsts;
 
   // local datastructures
   if constexpr (dae2LoadInstructions) {
+#ifndef DAE_COMPUTE_PROGRAM
     __shared__ CInst smem_cinsts[numInsts];
+#endif
     __shared__ MInst smem_minsts[numInsts];
 
     for (int i = thread_id; i < numInsts; i += blockDim.x) {
+#ifndef DAE_COMPUTE_PROGRAM
       smem_cinsts[i] = compute_instructions[sm_id * numInsts + i];
+#endif
       smem_minsts[i] = memory_instructions[sm_id * numInsts + i];
     }
 
+#ifndef DAE_COMPUTE_PROGRAM
     cinsts = smem_cinsts;
+#endif
     minsts = smem_minsts;
   } else {
+#ifndef DAE_COMPUTE_PROGRAM
     cinsts = compute_instructions + sm_id * numInsts;
+#endif
     minsts = memory_instructions + sm_id * numInsts;
   }
 
@@ -115,6 +129,9 @@ void dae2(
 
   // start memory and computation execution
   if (threadIdx.x < numComputeWarps * 32) {
+#ifdef DAE_COMPUTE_PROGRAM
+    run_compute_program(sm_id, thread_id, smem_base, scratch_space, st_insts, m2c, c2m, g_events);
+#else
     CInst inst;
     uint32_t pc = 0;
     uint32_t count[numComputeLoopCounters] = {};
@@ -143,6 +160,7 @@ void dae2(
       // }
     }
     __cprint("Finished execution pc=%d", pc-1);
+#endif
   } else { // memory warp group
     // TODO(zhiyuang): reduce the register usage in memory warps
     // cuda::ptx::set_max_nreg();
