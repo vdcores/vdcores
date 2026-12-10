@@ -77,7 +77,7 @@ def merged_schedule(rows, actions):
     trip, reg = loop
     for i, phase in enumerate(phases):
         if i == 1:
-            result += ["    #pragma unroll 1", f"    for (count[{reg}] = 0; count[{reg}] < {trip}; ++count[{reg}]) {{"]
+            result += ["    const uint32_t loop_start = pc;", "    #pragma unroll 1", f"    for (count[{reg}] = 0; count[{reg}] < {trip}; ++count[{reg}]) {{"]
         # Collapse adjacent identical calls. This prevents 16 identical lm_head
         # calls from multiplying the instruction-cache footprint.
         for item, occurrences in groupby(align(phase)):
@@ -87,12 +87,15 @@ def merged_schedule(rows, actions):
                 result.append(f"    if ({pred}) {{")
             repeat = sum(1 for _ in occurrences)
             if repeat > 1:
-                result += ["    #pragma unroll 1", f"    for (int n = 0; n < {repeat}; ++n)"]
-            result.append(f"        action_{action}({ARGS});")
+                result += ["    #pragma unroll 1", f"    for (int n = 0; n < {repeat}; ++n) {{"]
+            result += ["        ++pc;", f"        action_{action}({ARGS});"]
+            if repeat > 1:
+                result.append("    }")
             if pred:
                 result.append("    }")
         if i == 1:
-            result += ["        __sync_compute_group(128);", "    }", f"    count[{reg}] = 0;"]
+            result += [f"        pc = count[{reg}] + 1 < {trip} ? loop_start : pc + 1;",
+                       "        __sync_compute_group(128);", "    }", f"    count[{reg}] = 0;"]
     return result
 
 
@@ -107,7 +110,7 @@ def generate(program, merged=False):
                 raise ValueError(f"Invalid operands for {op}")
             item = (op, tuple(args))
             seq.append(actions.setdefault(item, len(actions)))
-        if not row or row[-1][0] != "OP_TERMINATEC":
+        if not row or row[-1][0] != "OP_TERMINATEC" or any(op == "OP_TERMINATEC" for op, _ in row[:-1]):
             raise ValueError("Each CTA requires a terminating compute stream")
         owners.append(classes.setdefault(tuple(seq), len(classes)))
 

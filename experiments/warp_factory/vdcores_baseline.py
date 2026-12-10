@@ -10,7 +10,7 @@ import tempfile
 
 import torch
 
-from fixture import cache_digest, token_ids
+from fixture import cache_digest, shared_prefix, token_ids
 from specialize import TimedKernel, build_library
 
 
@@ -53,6 +53,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--prefix-cache-dir", type=Path, help="Share exact prefill tensors across runs")
     parser.add_argument("--backend", choices=("vdcores", "static-compute", "static-merged"), default="vdcores")
     parser.add_argument("--program", type=Path, help="Save the per-SM compute instruction lists")
     args = parser.parse_args()
@@ -70,6 +71,13 @@ def main():
             k = k[:args.batch, :pos].reshape(args.batch, pos, 8, 64, 2)
             k = k.transpose(-1, -2).reshape(args.batch, pos, 8, 128).transpose(1, 2)
             yield k, v[:args.batch, :pos].view(args.batch, pos, 8, 128).transpose(1, 2)
+    if args.prefix_cache_dir:
+        saved = shared_prefix(args.prefix_cache_dir,args.model.name,ids,canonical_kv())
+        pos = args.context - 1
+        for (key,val), dest_k, dest_v in zip(saved,state["attnKs"],state["attnVs"],strict=True):
+            k = key.transpose(1,2).reshape(args.batch,pos,-1)
+            dest_k[:args.batch,:pos].copy_(state["permute_rope_activation"](k,8))
+            dest_v[:args.batch,:pos].copy_(val.transpose(1,2).reshape(args.batch,pos,-1))
     prefix_digest = cache_digest(canonical_kv())
     # Independent eager reference uses the actual weights and full prefix.
     with torch.inference_mode():
@@ -101,7 +109,8 @@ def main():
                             compute_ms=compute_ms, logits_relative_mae=relative, passed=ok,
                             argmax_consistent=torch.equal(tokens, actual.argmax(-1))))
         print(f"{elapsed:.4f} ms, tokens={tokens.tolist()}, relative MAE={relative}", flush=True)
-    result = dict(backend=args.backend, reference_top_margin=margins, gpu=torch.cuda.get_device_name(), model=args.model.name,
+    result = dict(backend=args.backend, reference_top_margin=margins, gpu=torch.cuda.get_device_name(),
+                  gpu_uuid=str(torch.cuda.get_device_properties(0).uuid), model=args.model.name,
                   torch=torch.__version__, prefix_kv_sha256=prefix_digest, batch=args.batch, physical_tile=8, context=args.context,
                   input_sha256=hashlib.sha256(ids.numpy().tobytes()).hexdigest(),
                   expected=expected.tolist(), records=records, passed=all(x["passed"] for x in records),

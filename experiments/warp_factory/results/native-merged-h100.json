@@ -1,0 +1,619 @@
+[
+  {
+    "backend": "static-merged",
+    "reference_top_margin": [
+      0.140625
+    ],
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "model": "a2856192dd7c25b842431f39c179a6c2c2f627d1",
+    "torch": "2.14.1+cu130",
+    "prefix_kv_sha256": "126a7e5075a2ee2675ede815203f8a409b130194af43161b522b51d8230c095f",
+    "batch": 1,
+    "physical_tile": 8,
+    "context": 256,
+    "input_sha256": "cb1378d87b5711616c8d914a2b91cda57ae7132be060fadac441d7d671bf46bc",
+    "expected": [
+      198
+    ],
+    "records": [
+      {
+        "warmup": true,
+        "milliseconds": 6.0352959632873535,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.6993279999999995,
+        "logits_relative_mae": [
+          0.002524969168007374
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": true,
+        "milliseconds": 5.696447849273682,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.68192,
+        "logits_relative_mae": [
+          0.005515256430953741
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": true,
+        "milliseconds": 5.708064079284668,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.6940479999999996,
+        "logits_relative_mae": [
+          0.0028941305354237556
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.785696029663086,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.7126399999999995,
+        "logits_relative_mae": [
+          0.002538990695029497
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.6935038566589355,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.6798399999999996,
+        "logits_relative_mae": [
+          0.0023961220867931843
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.775807857513428,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.702464,
+        "logits_relative_mae": [
+          0.0026536639779806137
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.725855827331543,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.712416,
+        "logits_relative_mae": [
+          0.00266154739074409
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.761055946350098,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.687424,
+        "logits_relative_mae": [
+          0.002660637255758047
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.805568218231201,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.699744,
+        "logits_relative_mae": [
+          0.0055098459124565125
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.899168014526367,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.69552,
+        "logits_relative_mae": [
+          0.0027950876392424107
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.719103813171387,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.705952,
+        "logits_relative_mae": [
+          0.002746420446783304
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.708576202392578,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.695296,
+        "logits_relative_mae": [
+          0.004856862593442202
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.808896064758301,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.735264,
+        "logits_relative_mae": [
+          0.003057169960811734
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.7633280754089355,
+        "tokens": [
+          198
+        ],
+        "compute_ms": 5.690816,
+        "logits_relative_mae": [
+          0.003623343538492918
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      }
+    ],
+    "passed": true,
+    "median_ms": 5.7633280754089355
+  },
+  {
+    "backend": "static-merged",
+    "reference_top_margin": [
+      0.140625,
+      0.484375,
+      0.5,
+      0.046875,
+      0.4375,
+      0.125,
+      0.0625,
+      0.046875
+    ],
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "gpu_uuid": "e91370ff-8fd9-75d4-3d93-db68fb781828",
+    "model": "a2856192dd7c25b842431f39c179a6c2c2f627d1",
+    "torch": "2.14.1+cu130",
+    "prefix_kv_sha256": "0bee69c1661ed2ff80c7755e20f6267872251a55362e0c90a0b2112479f089ff",
+    "batch": 8,
+    "physical_tile": 8,
+    "context": 256,
+    "input_sha256": "a455cf75284b2e3403defeebfe5dcebfdea3eae261055de1d2bbd6edad7f0002",
+    "expected": [
+      198,
+      319,
+      198,
+      77,
+      367,
+      1769,
+      334,
+      261
+    ],
+    "records": [
+      {
+        "warmup": true,
+        "milliseconds": 5.768608093261719,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          322,
+          261
+        ],
+        "compute_ms": 5.692832,
+        "logits_relative_mae": [
+          0.005793804302811623,
+          0.004614750389009714,
+          0.00346203800290823,
+          0.007685027550905943,
+          0.0040111537091434,
+          0.005590367130935192,
+          0.005570247769355774,
+          0.005345688667148352
+        ],
+        "passed": false,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": true,
+        "milliseconds": 5.738560199737549,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          322,
+          261
+        ],
+        "compute_ms": 5.723488,
+        "logits_relative_mae": [
+          0.003853684524074197,
+          0.0027064145542681217,
+          0.004449405241757631,
+          0.0052907951176166534,
+          0.00299989921040833,
+          0.0026790534611791372,
+          0.0047973282635211945,
+          0.003029916202649474
+        ],
+        "passed": false,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": true,
+        "milliseconds": 5.985375881195068,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.7143679999999994,
+        "logits_relative_mae": [
+          0.0044839950278401375,
+          0.0037565724924206734,
+          0.0037137868348509073,
+          0.007250087335705757,
+          0.002895166864618659,
+          0.004683953709900379,
+          0.003639828646555543,
+          0.003629004815593362
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.75167989730835,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.737248,
+        "logits_relative_mae": [
+          0.0025285554584115744,
+          0.002815291751176119,
+          0.003928611986339092,
+          0.004861302673816681,
+          0.0034839720465242863,
+          0.002474950160831213,
+          0.003849690780043602,
+          0.006194754969328642
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.700096130371094,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.685919999999999,
+        "logits_relative_mae": [
+          0.003137747058644891,
+          0.002314542420208454,
+          0.0030826088041067123,
+          0.0032709017395973206,
+          0.003597300499677658,
+          0.0024696127511560917,
+          0.004004830028861761,
+          0.006869869772344828
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.664480209350586,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.6504639999999995,
+        "logits_relative_mae": [
+          0.002509934362024069,
+          0.005778052378445864,
+          0.003223925828933716,
+          0.0031551262363791466,
+          0.0028777034021914005,
+          0.0036785826086997986,
+          0.004067617934197187,
+          0.006694122217595577
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 6.06601619720459,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.698048,
+        "logits_relative_mae": [
+          0.0024854850489646196,
+          0.002880457555875182,
+          0.003341884817928076,
+          0.005361046642065048,
+          0.0031132737640291452,
+          0.002835607621818781,
+          0.005403258837759495,
+          0.002972616348415613
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 6.137728214263916,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.67424,
+        "logits_relative_mae": [
+          0.002311194781213999,
+          0.004412950947880745,
+          0.0027306650299578905,
+          0.0034445913042873144,
+          0.004141302779316902,
+          0.0033566157799214125,
+          0.007833286188542843,
+          0.0067729405127465725
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 6.044832229614258,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.67568,
+        "logits_relative_mae": [
+          0.004717262461781502,
+          0.004822523333132267,
+          0.0039039519615471363,
+          0.0036559905856847763,
+          0.004300220869481564,
+          0.003855664050206542,
+          0.0047549596056342125,
+          0.003595822723582387
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.687871932983398,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.648128,
+        "logits_relative_mae": [
+          0.0033715511672198772,
+          0.0027821199037134647,
+          0.003124222159385681,
+          0.0034009390510618687,
+          0.004974569659680128,
+          0.0038563539274036884,
+          0.004910899791866541,
+          0.0032427399419248104
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.697184085845947,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.683456,
+        "logits_relative_mae": [
+          0.0025576322805136442,
+          0.0026805675588548183,
+          0.0035048332065343857,
+          0.0027313451282680035,
+          0.003836832707747817,
+          0.0032226042822003365,
+          0.003974223509430885,
+          0.008170931600034237
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.718207836151123,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.703583999999999,
+        "logits_relative_mae": [
+          0.0028411305975168943,
+          0.006552894599735737,
+          0.002603064989671111,
+          0.002801840426400304,
+          0.0045447503216564655,
+          0.0030257238540798426,
+          0.0052077737636864185,
+          0.003373962827026844
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.743711948394775,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.670496,
+        "logits_relative_mae": [
+          0.002887463429942727,
+          0.0023712601978331804,
+          0.002588520059362054,
+          0.004091158043593168,
+          0.0039244284853339195,
+          0.0034763680305331945,
+          0.005888679530471563,
+          0.0028877723962068558
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      },
+      {
+        "warmup": false,
+        "milliseconds": 5.81001615524292,
+        "tokens": [
+          198,
+          319,
+          198,
+          77,
+          367,
+          1769,
+          334,
+          261
+        ],
+        "compute_ms": 5.736416,
+        "logits_relative_mae": [
+          0.003204705659300089,
+          0.002862942172214389,
+          0.0025261484552174807,
+          0.003709208220243454,
+          0.0033199749886989594,
+          0.004193599801510572,
+          0.003830577712506056,
+          0.0030352759640663862
+        ],
+        "passed": true,
+        "argmax_consistent": true
+      }
+    ],
+    "passed": false,
+    "median_ms": 5.743711948394775
+  }
+]

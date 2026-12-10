@@ -1,0 +1,36 @@
+{
+  "baseline": "native-independent-h100.json.gz",
+  "recipes": [
+    {
+      "name": "flashinfer-norm-and-fused-rope",
+      "receipt": "norm512-independent-h100.json.gz",
+      "tuning": "llama-layout-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--attention",
+        "fused-rope",
+        "--fuse-gate",
+        "--pdl",
+        "--norm-threads",
+        "512"
+      ]
+    },
+    {
+      "name": "partitioned-and-cudnn",
+      "receipt": "cudnn-staged-independent-h100.json.gz",
+      "tuning": "llama-partition-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--attention",
+        "torch-cudnn",
+        "--fuse-gate",
+        "--pdl",
+        "--norm-threads",
+        "128",
+        "--stage-norm"
+      ]
+    }
+  ]
+}

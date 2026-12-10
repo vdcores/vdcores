@@ -1,5 +1,8 @@
 """Shared independent Llama 3 decode requests, in token space."""
 import hashlib
+import os
+from pathlib import Path
+import tempfile
 
 import torch
 
@@ -23,3 +26,34 @@ def cache_digest(layers):
             data = tensor.detach().contiguous().view(torch.uint8).cpu().numpy()
             digest.update(data)
     return digest.hexdigest()
+
+
+def shared_prefix(directory, snapshot, ids, layers):
+    """Pin exact HF prefix bytes across independent benchmark processes.
+
+    BF16 prefill can select different reductions. Materialization, transport
+    and the digest run outside the step timer.
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    inputs = hashlib.sha256(ids.contiguous().numpy().tobytes()).hexdigest()
+    key = hashlib.sha256(f"v1|{snapshot}|{inputs}".encode()).hexdigest()
+    path = directory / f"{key}.pt"
+    if not path.exists():
+        data = [(k.detach().contiguous().cpu(), v.detach().contiguous().cpu()) for k, v in layers]
+        with tempfile.NamedTemporaryFile(dir=directory) as tmp:
+            torch.save(dict(snapshot=snapshot, inputs=inputs, kv=data), tmp)
+            tmp.flush()
+            try:
+                os.link(tmp.name, path)
+            except FileExistsError:
+                pass
+    record = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+    if record["snapshot"] != snapshot or record["inputs"] != inputs:
+        raise ValueError(f"Wrong checkpoint or request IDs in {path}")
+    shape = (ids.size(0), 8, ids.size(1)-1, 128)
+    data = record["kv"]
+    if len(data) != 32 or any(t.shape != shape or t.dtype != torch.bfloat16
+                              for pair in data for t in pair):
+        raise ValueError(f"Unexpected prefix tensors in {path}")
+    return data

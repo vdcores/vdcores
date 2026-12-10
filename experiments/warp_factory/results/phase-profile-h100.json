@@ -1,0 +1,1656 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "uuid": "e91370ff-8fd9-75d4-3d93-db68fb781828",
+  "torch": "2.14.1+cu130",
+  "checkpoint": "a2856192dd7c25b842431f39c179a6c2c2f627d1",
+  "bandwidth": {
+    "input_bytes": 536870912,
+    "l2_bytes": 52428800,
+    "checksum": 1011960830,
+    "variants": [
+      {
+        "blocks": 528,
+        "ms": [
+          0.19359999895095825,
+          0.19865599274635315,
+          0.19513599574565887,
+          0.1953279972076416,
+          0.19779199361801147,
+          0.19465599954128265,
+          0.1952960044145584,
+          0.19475199282169342,
+          0.19305600225925446
+        ],
+        "tbps": 2.751265392878923
+      },
+      {
+        "blocks": 1056,
+        "ms": [
+          0.17843200266361237,
+          0.1804479956626892,
+          0.18272000551223755,
+          0.18147200345993042,
+          0.18063999712467194,
+          0.18131199479103088,
+          0.18111999332904816,
+          0.1820479929447174,
+          0.18035200238227844
+        ],
+        "tbps": 2.9641725473379656
+      },
+      {
+        "blocks": 2112,
+        "ms": [
+          0.1802240014076233,
+          0.18326400220394135,
+          0.18217599391937256,
+          0.18211199343204498,
+          0.18252800405025482,
+          0.18320000171661377,
+          0.18246400356292725,
+          0.18252800405025482,
+          0.18185600638389587
+        ],
+        "tbps": 2.942338771026948
+      }
+    ],
+    "tbps": 2.9641725473379656
+  },
+  "records": [
+    {
+      "batch": 1,
+      "context": 256,
+      "plan": "ordinary",
+      "attention": "chunk",
+      "dense": [
+        {
+          "name": "qkv",
+          "members": [
+            "q_proj",
+            "k_proj",
+            "v_proj"
+          ],
+          "rows": 6144,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "out",
+          "members": [
+            "o_proj"
+          ],
+          "rows": 4096,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        },
+        {
+          "name": "gateup",
+          "members": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "rows": 28672,
+          "cols": 4096,
+          "warps": 4,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "down",
+          "members": [
+            "down_proj"
+          ],
+          "rows": 4096,
+          "cols": 14336,
+          "warps": 8,
+          "splits": 8,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 1,
+          "stripe": 8
+        },
+        {
+          "name": "lm_head",
+          "members": [
+            "lm_head"
+          ],
+          "rows": 128256,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        }
+      ],
+      "untraced_ms": [
+        5.5754241943359375,
+        5.56217622756958,
+        5.584959983825684,
+        5.572800159454346,
+        5.5871357917785645,
+        5.581664085388184,
+        5.587967872619629,
+        5.59065580368042,
+        5.587423801422119
+      ],
+      "traced_ms": 6.4049601554870605,
+      "tokens": [
+        198
+      ],
+      "pdl_edges": 0,
+      "nodes": 420,
+      "hull_us": 5554.274,
+      "active_union_us": 5532.064,
+      "idle_inside_hull_us": 22.21,
+      "concurrent_us": 10.815,
+      "phase_stats": {
+        "embedding": {
+          "nodes": 1,
+          "active_us": 2.464
+        },
+        "input_norm": {
+          "nodes": 32,
+          "active_us": 258.976
+        },
+        "qkv": {
+          "nodes": 64,
+          "active_us": 614.976,
+          "single_pass_bytes": 1243090304,
+          "tbps": 2.0213639296492873,
+          "empirical_stream_us": 419.3717754779094
+        },
+        "rope_cache": {
+          "nodes": 32,
+          "active_us": 45.116
+        },
+        "attention": {
+          "nodes": 64,
+          "active_us": 224.865,
+          "single_pass_bytes": 33554432,
+          "tbps": 0.149220341093545,
+          "empirical_stream_us": 11.31999958306551
+        },
+        "out": {
+          "nodes": 64,
+          "active_us": 442.017,
+          "single_pass_bytes": 846678528,
+          "tbps": 1.9154886079042208,
+          "empirical_stream_us": 285.6373960957086
+        },
+        "post_attention_norm": {
+          "nodes": 32,
+          "active_us": 260.066
+        },
+        "gateup": {
+          "nodes": 32,
+          "active_us": 2134.528,
+          "single_pass_bytes": 5755498880,
+          "tbps": 2.696380127128808,
+          "empirical_stream_us": 1941.688207445562
+        },
+        "silu": {
+          "nodes": 32,
+          "active_us": 44.8
+        },
+        "down": {
+          "nodes": 64,
+          "active_us": 1192.259,
+          "single_pass_bytes": 2946219520,
+          "tbps": 2.4711237407308313,
+          "empirical_stream_us": 993.943325818165
+        },
+        "final_norm": {
+          "nodes": 1,
+          "active_us": 7.936
+        },
+        "lm_head": {
+          "nodes": 1,
+          "active_us": 272.736,
+          "single_pass_bytes": 822399488,
+          "tbps": 3.0153682975478118,
+          "empirical_stream_us": 277.4465638778594
+        },
+        "argmax": {
+          "nodes": 1,
+          "active_us": 38.496
+        }
+      },
+      "norm_gate_overlap_us": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "batch": 1,
+      "context": 256,
+      "plan": "fused",
+      "attention": "chunk",
+      "dense": [
+        {
+          "name": "qkv",
+          "members": [
+            "q_proj",
+            "k_proj",
+            "v_proj"
+          ],
+          "rows": 6144,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "out",
+          "members": [
+            "o_proj"
+          ],
+          "rows": 4096,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        },
+        {
+          "name": "gateup",
+          "members": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "rows": 28672,
+          "cols": 4096,
+          "warps": 4,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "down",
+          "members": [
+            "down_proj"
+          ],
+          "rows": 4096,
+          "cols": 14336,
+          "warps": 8,
+          "splits": 8,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 1,
+          "stripe": 8
+        },
+        {
+          "name": "lm_head",
+          "members": [
+            "lm_head"
+          ],
+          "rows": 128256,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        }
+      ],
+      "untraced_ms": [
+        5.541632175445557,
+        5.532703876495361,
+        5.518239974975586,
+        5.529056072235107,
+        5.536704063415527,
+        5.550015926361084,
+        5.53331184387207,
+        5.533792018890381,
+        5.536479949951172
+      ],
+      "traced_ms": 6.4205121994018555,
+      "tokens": [
+        198
+      ],
+      "pdl_edges": 0,
+      "nodes": 388,
+      "hull_us": 5512.706,
+      "active_union_us": 5488.424,
+      "idle_inside_hull_us": 24.282,
+      "concurrent_us": 10.942,
+      "phase_stats": {
+        "embedding": {
+          "nodes": 1,
+          "active_us": 2.752
+        },
+        "input_norm": {
+          "nodes": 32,
+          "active_us": 259.009
+        },
+        "qkv": {
+          "nodes": 64,
+          "active_us": 613.631,
+          "single_pass_bytes": 1243090304,
+          "tbps": 2.0257944986482106,
+          "empirical_stream_us": 419.3717754779094
+        },
+        "rope_cache": {
+          "nodes": 32,
+          "active_us": 44.832
+        },
+        "attention": {
+          "nodes": 64,
+          "active_us": 225.154,
+          "single_pass_bytes": 33554432,
+          "tbps": 0.14902880694990983,
+          "empirical_stream_us": 11.31999958306551
+        },
+        "out": {
+          "nodes": 64,
+          "active_us": 439.586,
+          "single_pass_bytes": 846678528,
+          "tbps": 1.9260816495520785,
+          "empirical_stream_us": 285.6373960957086
+        },
+        "post_attention_norm": {
+          "nodes": 32,
+          "active_us": 258.08
+        },
+        "gateup": {
+          "nodes": 32,
+          "active_us": 2143.392,
+          "single_pass_bytes": 5755388672,
+          "tbps": 2.685177826547827,
+          "empirical_stream_us": 1941.651027423738
+        },
+        "down": {
+          "nodes": 64,
+          "active_us": 1189.216,
+          "single_pass_bytes": 2946219520,
+          "tbps": 2.4774469230148264,
+          "empirical_stream_us": 993.943325818165
+        },
+        "final_norm": {
+          "nodes": 1,
+          "active_us": 8.352
+        },
+        "lm_head": {
+          "nodes": 1,
+          "active_us": 272.8,
+          "single_pass_bytes": 822399488,
+          "tbps": 3.0146608797653958,
+          "empirical_stream_us": 277.4465638778594
+        },
+        "argmax": {
+          "nodes": 1,
+          "active_us": 38.144
+        }
+      },
+      "norm_gate_overlap_us": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "batch": 1,
+      "context": 256,
+      "plan": "pdl",
+      "attention": "chunk",
+      "dense": [
+        {
+          "name": "qkv",
+          "members": [
+            "q_proj",
+            "k_proj",
+            "v_proj"
+          ],
+          "rows": 6144,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "out",
+          "members": [
+            "o_proj"
+          ],
+          "rows": 4096,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        },
+        {
+          "name": "gateup",
+          "members": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "rows": 28672,
+          "cols": 4096,
+          "warps": 4,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "down",
+          "members": [
+            "down_proj"
+          ],
+          "rows": 4096,
+          "cols": 14336,
+          "warps": 8,
+          "splits": 8,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 1,
+          "stripe": 8
+        },
+        {
+          "name": "lm_head",
+          "members": [
+            "lm_head"
+          ],
+          "rows": 128256,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        }
+      ],
+      "untraced_ms": [
+        5.5332159996032715,
+        5.517632007598877,
+        5.525856018066406,
+        5.520287990570068,
+        5.522047996520996,
+        5.512383937835693,
+        5.5240960121154785,
+        5.5207037925720215,
+        5.523680210113525
+      ],
+      "traced_ms": 5.895616054534912,
+      "tokens": [
+        198
+      ],
+      "pdl_edges": 32,
+      "nodes": 388,
+      "hull_us": 5481.41,
+      "active_union_us": 5462.043,
+      "idle_inside_hull_us": 19.367,
+      "concurrent_us": 249.177,
+      "phase_stats": {
+        "embedding": {
+          "nodes": 1,
+          "active_us": 2.656
+        },
+        "input_norm": {
+          "nodes": 32,
+          "active_us": 257.693
+        },
+        "qkv": {
+          "nodes": 64,
+          "active_us": 614.11,
+          "single_pass_bytes": 1243090304,
+          "tbps": 2.0242143980720066,
+          "empirical_stream_us": 419.3717754779094
+        },
+        "rope_cache": {
+          "nodes": 32,
+          "active_us": 44.514
+        },
+        "attention": {
+          "nodes": 64,
+          "active_us": 224.576,
+          "single_pass_bytes": 33554432,
+          "tbps": 0.14941236819606726,
+          "empirical_stream_us": 11.31999958306551
+        },
+        "out": {
+          "nodes": 64,
+          "active_us": 441.821,
+          "single_pass_bytes": 846678528,
+          "tbps": 1.9163383542203745,
+          "empirical_stream_us": 285.6373960957086
+        },
+        "post_attention_norm": {
+          "nodes": 32,
+          "active_us": 271.867
+        },
+        "gateup": {
+          "nodes": 32,
+          "active_us": 2345.059,
+          "single_pass_bytes": 5755388672,
+          "tbps": 2.4542617784883025,
+          "empirical_stream_us": 1941.651027423738
+        },
+        "down": {
+          "nodes": 64,
+          "active_us": 1187.997,
+          "single_pass_bytes": 2946219520,
+          "tbps": 2.4799890235413056,
+          "empirical_stream_us": 993.943325818165
+        },
+        "final_norm": {
+          "nodes": 1,
+          "active_us": 7.905
+        },
+        "lm_head": {
+          "nodes": 1,
+          "active_us": 272.96,
+          "single_pass_bytes": 822399488,
+          "tbps": 3.0128937866354044,
+          "empirical_stream_us": 277.4465638778594
+        },
+        "argmax": {
+          "nodes": 1,
+          "active_us": 37.44
+        }
+      },
+      "norm_gate_overlap_us": [
+        7.2,
+        6.624,
+        7.424,
+        7.136,
+        7.904,
+        7.552,
+        7.296,
+        7.488,
+        7.36,
+        7.744,
+        7.584,
+        7.584,
+        7.424,
+        7.424,
+        7.52,
+        7.808,
+        7.072,
+        7.392,
+        7.616,
+        7.648,
+        7.296,
+        6.976,
+        8.256,
+        7.072,
+        7.2,
+        7.2,
+        7.36,
+        8.257,
+        7.456,
+        7.167,
+        8.031,
+        7.265
+      ]
+    },
+    {
+      "batch": 8,
+      "context": 256,
+      "plan": "ordinary",
+      "attention": "chunk",
+      "dense": [
+        {
+          "name": "qkv",
+          "members": [
+            "q_proj",
+            "k_proj",
+            "v_proj"
+          ],
+          "rows": 6144,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "out",
+          "members": [
+            "o_proj"
+          ],
+          "rows": 4096,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        },
+        {
+          "name": "gateup",
+          "members": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "rows": 28672,
+          "cols": 4096,
+          "warps": 4,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "down",
+          "members": [
+            "down_proj"
+          ],
+          "rows": 4096,
+          "cols": 14336,
+          "warps": 4,
+          "splits": 8,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 8
+        },
+        {
+          "name": "lm_head",
+          "members": [
+            "lm_head"
+          ],
+          "rows": 128256,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        }
+      ],
+      "untraced_ms": [
+        5.980991840362549,
+        5.974592208862305,
+        5.977663993835449,
+        5.970911979675293,
+        5.967040061950684,
+        5.9688639640808105,
+        5.963615894317627,
+        5.952447891235352,
+        5.962751865386963
+      ],
+      "traced_ms": 6.3433918952941895,
+      "tokens": [
+        198,
+        319,
+        198,
+        77,
+        367,
+        1769,
+        334,
+        261
+      ],
+      "pdl_edges": 0,
+      "nodes": 420,
+      "hull_us": 5928.61,
+      "active_union_us": 5907.775,
+      "idle_inside_hull_us": 20.835,
+      "concurrent_us": 12.09,
+      "phase_stats": {
+        "embedding": {
+          "nodes": 1,
+          "active_us": 7.808
+        },
+        "input_norm": {
+          "nodes": 32,
+          "active_us": 252.962
+        },
+        "qkv": {
+          "nodes": 64,
+          "active_us": 655.455,
+          "single_pass_bytes": 1243090304,
+          "tbps": 1.896530355249407,
+          "empirical_stream_us": 419.3717754779094
+        },
+        "rope_cache": {
+          "nodes": 32,
+          "active_us": 52.639
+        },
+        "attention": {
+          "nodes": 64,
+          "active_us": 347.967,
+          "single_pass_bytes": 268435456,
+          "tbps": 0.771439406610397,
+          "empirical_stream_us": 90.55999666452408
+        },
+        "out": {
+          "nodes": 64,
+          "active_us": 476.317,
+          "single_pass_bytes": 846678528,
+          "tbps": 1.777552613070707,
+          "empirical_stream_us": 285.6373960957086
+        },
+        "post_attention_norm": {
+          "nodes": 32,
+          "active_us": 252.356
+        },
+        "gateup": {
+          "nodes": 32,
+          "active_us": 2216.225,
+          "single_pass_bytes": 5755498880,
+          "tbps": 2.596983104152331,
+          "empirical_stream_us": 1941.688207445562
+        },
+        "silu": {
+          "nodes": 32,
+          "active_us": 51.582
+        },
+        "down": {
+          "nodes": 64,
+          "active_us": 1278.717,
+          "single_pass_bytes": 2879844224,
+          "tbps": 2.252135714157237,
+          "empirical_stream_us": 971.5508048228508
+        },
+        "final_norm": {
+          "nodes": 1,
+          "active_us": 7.808
+        },
+        "lm_head": {
+          "nodes": 1,
+          "active_us": 279.584,
+          "single_pass_bytes": 822399488,
+          "tbps": 2.9415112738926403,
+          "empirical_stream_us": 277.4465638778594
+        },
+        "argmax": {
+          "nodes": 1,
+          "active_us": 37.536
+        }
+      },
+      "norm_gate_overlap_us": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "batch": 8,
+      "context": 256,
+      "plan": "fused",
+      "attention": "chunk",
+      "dense": [
+        {
+          "name": "qkv",
+          "members": [
+            "q_proj",
+            "k_proj",
+            "v_proj"
+          ],
+          "rows": 6144,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "out",
+          "members": [
+            "o_proj"
+          ],
+          "rows": 4096,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        },
+        {
+          "name": "gateup",
+          "members": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "rows": 28672,
+          "cols": 4096,
+          "warps": 4,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "down",
+          "members": [
+            "down_proj"
+          ],
+          "rows": 4096,
+          "cols": 14336,
+          "warps": 4,
+          "splits": 8,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 8
+        },
+        {
+          "name": "lm_head",
+          "members": [
+            "lm_head"
+          ],
+          "rows": 128256,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        }
+      ],
+      "untraced_ms": [
+        5.891679763793945,
+        5.907264232635498,
+        5.899104118347168,
+        5.892928123474121,
+        5.8857598304748535,
+        5.9134721755981445,
+        5.891776084899902,
+        5.886752128601074,
+        5.889344215393066
+      ],
+      "traced_ms": 6.3056960105896,
+      "tokens": [
+        198,
+        319,
+        198,
+        77,
+        367,
+        1769,
+        334,
+        261
+      ],
+      "pdl_edges": 0,
+      "nodes": 388,
+      "hull_us": 5855.746,
+      "active_union_us": 5834.117,
+      "idle_inside_hull_us": 21.629,
+      "concurrent_us": 10.463,
+      "phase_stats": {
+        "embedding": {
+          "nodes": 1,
+          "active_us": 7.584
+        },
+        "input_norm": {
+          "nodes": 32,
+          "active_us": 250.689
+        },
+        "qkv": {
+          "nodes": 64,
+          "active_us": 651.809,
+          "single_pass_bytes": 1243090304,
+          "tbps": 1.9071389072565736,
+          "empirical_stream_us": 419.3717754779094
+        },
+        "rope_cache": {
+          "nodes": 32,
+          "active_us": 52.639
+        },
+        "attention": {
+          "nodes": 64,
+          "active_us": 346.879,
+          "single_pass_bytes": 268435456,
+          "tbps": 0.7738590574811389,
+          "empirical_stream_us": 90.55999666452408
+        },
+        "out": {
+          "nodes": 64,
+          "active_us": 473.569,
+          "single_pass_bytes": 846678528,
+          "tbps": 1.7878672970570286,
+          "empirical_stream_us": 285.6373960957086
+        },
+        "post_attention_norm": {
+          "nodes": 32,
+          "active_us": 252.098
+        },
+        "gateup": {
+          "nodes": 32,
+          "active_us": 2214.912,
+          "single_pass_bytes": 5755388672,
+          "tbps": 2.5984728386500233,
+          "empirical_stream_us": 1941.651027423738
+        },
+        "down": {
+          "nodes": 64,
+          "active_us": 1266.561,
+          "single_pass_bytes": 2879844224,
+          "tbps": 2.2737509081678655,
+          "empirical_stream_us": 971.5508048228508
+        },
+        "final_norm": {
+          "nodes": 1,
+          "active_us": 7.808
+        },
+        "lm_head": {
+          "nodes": 1,
+          "active_us": 280.16,
+          "single_pass_bytes": 822399488,
+          "tbps": 2.9354636207881213,
+          "empirical_stream_us": 277.4465638778594
+        },
+        "argmax": {
+          "nodes": 1,
+          "active_us": 36.992
+        }
+      },
+      "norm_gate_overlap_us": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "batch": 8,
+      "context": 256,
+      "plan": "pdl",
+      "attention": "chunk",
+      "dense": [
+        {
+          "name": "qkv",
+          "members": [
+            "q_proj",
+            "k_proj",
+            "v_proj"
+          ],
+          "rows": 6144,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "out",
+          "members": [
+            "o_proj"
+          ],
+          "rows": 4096,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 2,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        },
+        {
+          "name": "gateup",
+          "members": [
+            "gate_proj",
+            "up_proj"
+          ],
+          "rows": 28672,
+          "cols": 4096,
+          "warps": 4,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 0
+        },
+        {
+          "name": "down",
+          "members": [
+            "down_proj"
+          ],
+          "rows": 4096,
+          "cols": 14336,
+          "warps": 4,
+          "splits": 8,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 0,
+          "stripe": 8
+        },
+        {
+          "name": "lm_head",
+          "members": [
+            "lm_head"
+          ],
+          "rows": 128256,
+          "cols": 4096,
+          "warps": 8,
+          "splits": 1,
+          "backend": "packed",
+          "stages": 1,
+          "mode": 2,
+          "stripe": 8
+        }
+      ],
+      "untraced_ms": [
+        5.913599967956543,
+        5.891200065612793,
+        5.88588809967041,
+        5.886047840118408,
+        5.888991832733154,
+        5.892767906188965,
+        5.8783040046691895,
+        5.87775993347168,
+        5.887360095977783
+      ],
+      "traced_ms": 6.293888092041016,
+      "tokens": [
+        198,
+        319,
+        198,
+        77,
+        367,
+        1769,
+        334,
+        261
+      ],
+      "pdl_edges": 32,
+      "nodes": 388,
+      "hull_us": 5842.082,
+      "active_union_us": 5823.497,
+      "idle_inside_hull_us": 18.585,
+      "concurrent_us": 242.175,
+      "phase_stats": {
+        "embedding": {
+          "nodes": 1,
+          "active_us": 7.36
+        },
+        "input_norm": {
+          "nodes": 32,
+          "active_us": 251.744
+        },
+        "qkv": {
+          "nodes": 64,
+          "active_us": 655.33,
+          "single_pass_bytes": 1243090304,
+          "tbps": 1.8968921062670716,
+          "empirical_stream_us": 419.3717754779094
+        },
+        "rope_cache": {
+          "nodes": 32,
+          "active_us": 52.036
+        },
+        "attention": {
+          "nodes": 64,
+          "active_us": 346.339,
+          "single_pass_bytes": 268435456,
+          "tbps": 0.7750656322273842,
+          "empirical_stream_us": 90.55999666452408
+        },
+        "out": {
+          "nodes": 64,
+          "active_us": 474.337,
+          "single_pass_bytes": 846678528,
+          "tbps": 1.7849725574855009,
+          "empirical_stream_us": 285.6373960957086
+        },
+        "post_attention_norm": {
+          "nodes": 32,
+          "active_us": 266.494
+        },
+        "gateup": {
+          "nodes": 32,
+          "active_us": 2418.815,
+          "single_pass_bytes": 5755388672,
+          "tbps": 2.379424913439019,
+          "empirical_stream_us": 1941.651027423738
+        },
+        "down": {
+          "nodes": 64,
+          "active_us": 1264.162,
+          "single_pass_bytes": 2879844224,
+          "tbps": 2.2780658048572886,
+          "empirical_stream_us": 971.5508048228508
+        },
+        "final_norm": {
+          "nodes": 1,
+          "active_us": 7.776
+        },
+        "lm_head": {
+          "nodes": 1,
+          "active_us": 281.472,
+          "single_pass_bytes": 822399488,
+          "tbps": 2.921780809458845,
+          "empirical_stream_us": 277.4465638778594
+        },
+        "argmax": {
+          "nodes": 1,
+          "active_us": 37.247
+        }
+      },
+      "norm_gate_overlap_us": [
+        7.487,
+        7.329,
+        7.231,
+        6.975,
+        7.264,
+        7.232,
+        7.456,
+        7.328,
+        7.232,
+        7.648,
+        7.04,
+        6.752,
+        7.264,
+        7.776,
+        7.04,
+        7.52,
+        7.615,
+        7.328,
+        7.231,
+        6.784,
+        7.328,
+        7.328,
+        7.104,
+        7.424,
+        7.2,
+        7.232,
+        7.04,
+        7.392,
+        7.2,
+        7.808,
+        6.912,
+        8.128
+      ]
+    }
+  ],
+  "tuning": {
+    "1": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 8,
+        "stages": 1,
+        "mode": 1,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "2": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "3": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "4": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "5": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "6": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "7": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    },
+    "8": {
+      "6144x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 2,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      },
+      "28672x4096": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 1,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 0
+      },
+      "4096x14336": {
+        "backend": "packed",
+        "warps": 4,
+        "splits": 8,
+        "stages": 1,
+        "mode": 0,
+        "stripe": 8
+      },
+      "128256x4096": {
+        "backend": "packed",
+        "warps": 8,
+        "splits": 1,
+        "stages": 1,
+        "mode": 2,
+        "stripe": 8
+      }
+    }
+  },
+  "raw_trace": {
+    "file": "phase-profile-h100.tsv.gz",
+    "sha256": "a3172d142d68075c3a3e8b7c29bd1ddfd2d30e92d5ba262e254dd49b2ec6789c"
+  }
+}
