@@ -1,8 +1,49 @@
 # WarpFactory on Hopper
 
+## Warp-instruction compiler and full decode results
+
+Both Llama models ran through the warp-instruction compiler while its instruction selection, partitioner and CUDA emitters were being developed. The model frontend emits one flat SSA graph per decode step. The compiler chooses executable groups of instructions, layouts and synchronization. The runtime binds their arguments to the checkpoint, generates CUDA, and captures the selected launches. Each timed result identifies its input program, frozen plan, CUDA libraries and graph edges. [Frontend](../../experiments/warp_factory/inst_ir.py) · [Compiler](../../experiments/warp_factory/inst_compiler.py) · [Runtime](../../experiments/warp_factory/inst_runtime.py) · [Replay workflow](../workflows/warp-inst-validation.md)
+
+### Matched H100 timings
+
+These are median milliseconds for one BF16 decode step at context 256, from embedding through every layer's KV append, final normalization, all 128,256 logits and greedy selection. Each native VDCores / compiled pair used the same physical H100, checkpoint, token IDs and byte-identical prefix. The timed workload starts with 255 tokens already cached. The harness performs packing, compilation, prefill and capture before timing. Each median covers 21 replays after four warmups. [Paired results](../../experiments/warp_factory/results/inst-paired-h100.json) · [Native samples](../../experiments/warp_factory/results/inst-native-h100.json.gz) · [Compiled samples and binary hashes](../../experiments/warp_factory/results/inst-generated-h100.json.gz)
+
+| Batch | 1B native ms | 1B compiled ms | 1B reduction | 8B native ms | 8B compiled ms | 8B reduction |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1.3362 | 0.9149 | 31.53% | 5.7204 | 4.3140 | 24.59% |
+| 2 | 1.3348 | 1.0149 | 23.96% | 5.7878 | 4.4114 | 23.78% |
+| 3 | 1.3327 | 0.9943 | 25.40% | 5.7532 | 4.5046 | 21.70% |
+| 4 | 1.3378 | 1.0303 | 22.98% | 5.7555 | 4.5355 | 21.20% |
+| 5 | 1.3452 | 1.0298 | 23.45% | 5.7988 | 4.5263 | 21.94% |
+| 6 | 1.3364 | 1.0188 | 23.77% | 5.7506 | 4.5247 | 21.32% |
+| 7 | 1.3330 | 1.0161 | 23.78% | 5.7505 | 4.5252 | 21.31% |
+| 8 | 1.3367 | 0.9923 | 25.77% | 5.8450 | 4.5172 | 22.72% |
+
+Llama 3.2 1B used a physical tile equal to the active batch. Llama 3.1 8B used physical tiles of 1, 2, 3, 8, 8, 8, 8 and 8 for active batches 1–8. The default model entry point selects the physical width by matching screened workload geometry and recompiles the warp instructions at that width. The inactive rows in a larger tile execute the graph and are included in its latency. The selected 1B plans contain 131–147 launches and 16 captured PDL edges. The selected 8B plans contain 259–291 launches and 32 captured PDL edges. [Placement trials](../../experiments/warp_factory/results/inst-placement-h100.json.gz) · [All 16 executable frozen plans](../../experiments/warp_factory/results/inst-plans-h100.tar.gz)
+
+All 400 compiled replays passed the token and numerical checks. The native baselines passed all checks on 200/200 1B and 159/200 8B replays. Restricting native medians to their fully qualified timed samples gives 21.29–24.59% lower 8B latency. On a second prompt seed, the frozen plans produced the same greedy IDs as both cached and full-prompt Hugging Face inference on all 96 replays. A separate rebuild compiled all 16 instruction graphs again at the selected tile sizes. Every partition and implementation choice matched the measured plans, and all 160 rebuild replays passed. The rebuild used updated emitter code and a separately allocated H100. [Second prompt](../../experiments/warp_factory/results/inst-seed1699-h100.json.gz) · [Rebuilt runs](../../experiments/warp_factory/results/inst-rebuilt-h100.json.gz)
+
+### What determines a partition
+
+The Llama 1B and 8B IRs contain 1,678 and 3,326 static warp instructions, respectively. Tile and K-loop extents determine their dynamic work. The compiler matches instruction opcodes, operands, tile shapes and observable outputs. It searches over connected instruction sets, including noncontiguous sets. Each search state records covered instructions, live physical layouts and the previous producer's early-release capability. Candidate costs combine measured dense implementations with estimates for unmeasured implementations and boundaries. The optimum is relative to that finite set of executable lowerings and costs. The checkpoint binding and donor labels carry no partition constraints. [Operand graph](../../experiments/warp_factory/inst_graph.py) · [Partition search](../../experiments/warp_factory/inst_partition.py) · [Calibration](../../experiments/warp_factory/inst_costs.py)
+
+For example, the search can join an embedding gather with RMSNorm while preserving both outputs, split attention after online softmax or PV, keep BF16 rounding and residual addition with the MMA or put them in a separate launch, feed the split-K collector into normalization, and emit argmax pairs directly from retiring projection registers. It can also fuse a connected elementwise DAG with multiple exported results or divide it between producer and consumer warps. Deliberately erasing donor metadata, renaming every value and randomly reordering independent instructions moved 1,665 instructions in 1B and 3,311 in 8B. The test compares group membership in the original instruction identities, placement choices and estimated total cost. [Partition regression](../../experiments/warp_factory/inst_partition_check.py) · [Results](../../experiments/warp_factory/results/inst-partition-h100.json.gz)
+
+Dependencies name values and map producer tiles to consumer tiles. A pure execution dependency names a completion token. Same-tile completion can use a CTA-local word and warp synchronization or a bounded producer/consumer queue. A whole-grid completion can become an ordinary ordered CUDA launch. Other implementations use global partials and an atomic last-arriver counter, or permit programmatic dependent launch with independent preloads. The live work queue distributes tiles with a global cursor. A separate acquire/release handoff publishes reduction results. Explicit tokens survive even when a producer exports no numerical value. Device binary checks cover producer arithmetic, local publication and consumption. CUDA graph inspection verifies ordinary and programmatic edges. [IR example](../../experiments/warp_factory/examples/order-token.json) · [Dependency lowering](../../experiments/warp_factory/inst_dependencies.py) · [Captured PDL check](../../experiments/warp_factory/results/inst-dense-pdl-h100.json)
+
+### Recomposition from production kernels
+
+FlashInfer supplies the RMSNorm and attention math, vLLM supplies the SiLU expression, and ATen supplies gather and argmax semantics. A selectable sampler calls the installed ATen reduction body directly. Each implementation declares its inputs, outputs, precision and legal storage at a cut. The pinned source provenance distinguishes original device calls from shape-specialized adaptations. [Donor provenance and component inventory](../../experiments/warp_factory/inst_donors/README.md) · [ATen device reduction](../../experiments/warp_factory/inst_aten.cuh)
+
+A fresh compile of four normalization instructions ran **1.148–1.173×** faster than the original FlashInfer RMSNorm kernel and dispatcher. Adding the gather instruction produced one macro that kept both gathered and normalized rows live and ran **2.062–3.645×** faster than ATen gather followed by FlashInfer RMSNorm. Both ranges cover batches 1 and 8 at widths 2,048 and 4,096. Every BF16 output word matched across 12 changing inputs per shape. The timings measure warmed CUDA graph execution. [Rerunnable comparison](../../experiments/warp_factory/inst_recompose_check.py) · [Measurements, chosen partitions and hashes](../../experiments/warp_factory/results/inst-recompose-h100.json)
+
+The vLLM-style SiLU and BF16 multiply compose at 1.66–1.70× the speed of the two ATen kernels. At 128,256 classes, the sampler using ATen's original lane comparator took 4.67 µs at B1 and 5.99 µs at B8, versus 27.30 and 27.55 µs for the full ATen dispatcher. At width nine the dispatcher was faster. cuDNN also won the isolated B8 attention comparison. These are shape-specific measurements. [Donor timings](../../experiments/warp_factory/results/inst-donors-h100.json) · [ATen argmax timings](../../experiments/warp_factory/results/inst-aten-h100.json)
+
+## Earlier kernel-centric experiment
+
 WarpFactory starts with tile jobs and binds their compute, storage and dependency implementation before launch or on the GPU. This branch tests BF16 Llama 3.1 8B decode at context 256, including the current token, on one 132-SM H100 80GB HBM3. A step starts at embedding lookup and ends after KV publication, logits and greedy token selection. Each active request supplies its own 255-token prefix and current ID. The target is a 15% latency reduction at each batch size from one through eight.
 
-## Matched full-step result
+### Earlier matched full-step result
 
 WarpFactory cleared the 15% latency-reduction target at every batch size. The graph makes 32 programmatic Gate/Up dependencies, selects an attention shape by batch, and delivers every dense weight losslessly in the MMA register order. The comparison below is a fresh, reverse-batch-order run of a frozen policy. Each median covers 21 timed replays after three warmups. A separately rebuilt native workload used the same checkpoint, physical H100, input IDs and byte-identical prefilled KV tensors. The direct-logit comparison spans all 128,256 output classes for every active row.
 

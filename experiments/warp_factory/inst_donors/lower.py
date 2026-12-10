@@ -77,7 +77,11 @@ def emit(macro, model, batch, context):
     S, B = int(context), int(batch)
     if B<1:
         raise ValueError("Batch must be positive")
-    if k.startswith(("norm","attn")) or k=="rope":
+    if k.startswith("norm"):
+        H = int(attrs["width"] if "width" in attrs else model["hidden"])
+        if H <= 0 or H % 8 or B > 8:
+            raise ValueError("Norm requires full BF16 vectors and up to eight requests")
+    if k.startswith("attn") or k=="rope":
         H, D, Q, K = (model[n] for n in ("hidden","head_dim","heads","kv_heads"))
         if H != D*Q or Q%K or D not in (64,128) or B>8 or S<=0:
             raise ValueError("Expected BF16 Llama decode dimensions")
@@ -101,7 +105,7 @@ def emit(macro, model, batch, context):
         body += [f"Norm<{H},{n}> a;", "int b=blockIdx.x;"]
         if k!="norm_apply":
             body.append(f"__shared__ float scratch[{n//32}];")
-        eps=format(float(model["eps"]),".16e")+"f"
+        eps=format(float(model.get("eps",1e-5)),".16e")+"f"
         rounding=next((i.get("attrs",{}) for i in macro["insts"] if i["op"]=="norm_apply"),{})
         if "stage_norm" in attrs and "stage_norm" in rounding and attrs["stage_norm"]!=rounding["stage_norm"]:
             raise ValueError("Conflicting norm_apply rounding requirements")

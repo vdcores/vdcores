@@ -103,14 +103,16 @@ def compiled(ir,strategy="auto"):
     return compile_program(ir,strategy=strategy,profiles=[])
 
 
-def invariance(ir,order,strategy="auto"):
+def invariance(ir,order,strategy="auto",*,calibrated=False):
     tagged=copy.deepcopy(ir)
     for i,node in enumerate(tagged["instructions"]):
         node["provenance"]={"donor":f"arbitrary_{17*i%13}","position":i}
         node["source_kernel"]=f"fake_{i%7}"
-    base=compiled(tagged,strategy)
-    same=compiled(transform(tagged,list(range(len(order)))),strategy)
-    alternate=compiled(transform(tagged,order),strategy)
+    def compile_variant(program):
+        return compile_program(program, strategy=strategy, profiles=None if calibrated else [])
+    base=compile_variant(tagged)
+    same=compile_variant(transform(tagged,list(range(len(order)))))
+    alternate=compile_variant(transform(tagged,order))
     signature=plan_signature(base,range(len(order)))
     for name,new,ids in (("renamed",same,range(len(order))),("permuted",alternate,order)):
         other=plan_signature(new,ids)
@@ -168,7 +170,9 @@ def cpu_checks(configs):
         order=independent_swaps(program)
         results[name]=dict(config_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                            **invariance(program,order))
-        results[name+"/scattered"]=invariance(program,scattered_order(program))
+        shuffled=scattered_order(program)
+        results[name+"/scattered"]=invariance(program,shuffled)
+        results[name+"/scattered_measured"]=invariance(program,shuffled,calibrated=True)
     # The left branch spans indices [0,2,3], enclosing an unrelated donor
     # action whose independent consumer is selected in a different region.
     base=lane_program(3,2056)

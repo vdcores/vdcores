@@ -149,6 +149,7 @@ def benchmark(args):
                 b,
                 args.context,
                 costs=costs,
+                placement_profile=args.placement_profile,
                 strategy=args.strategy,
                 allow_pdl=not args.no_pdl,
                 tile_batches=(
@@ -348,7 +349,7 @@ if __name__ == "__main__":
         help="Attribute one graph replay to macros using CUPTI",
     )
     ap.add_argument(
-        "--strategy", choices=("auto", "cuda", "atomic", "live_queue"), default="auto"
+        "--strategy", choices=("auto", "cuda", "atomic", "live_queue", "pdl", "vdcores"), default="auto"
     )
     ap.add_argument("--no-pdl", action="store_true")
     ap.add_argument(
@@ -362,6 +363,7 @@ if __name__ == "__main__":
         help="Select BF16 rounding before RMS gamma in emitted instructions",
     )
     tile = ap.add_mutually_exclusive_group()
+    tile.add_argument("--placement-profile", type=Path, help="Use measured tile placements for matching workload shapes")
     tile.add_argument(
         "--tile-batch",
         type=int,

@@ -29,6 +29,38 @@ Use `--load-plans "$RUN_DIR/plans"` in a second run to replay the frozen compile
 
 For a non-model program, construct `CompiledProgram(plan, bindings)` from `experiments/warp_factory/inst_runtime.py` with contiguous CUDA tensors keyed by SSA name or external binding name. The runner allocates intermediate values and enforces declared cache aliases. `execute()` launches into the current stream or an enclosing capture. `capture()` creates a graph, and `run()` replays it. The model adapter supplies checkpoint weights, rotary tables, token IDs and per-layer cache bindings to the same runner.
 
-`compile_llama(config, active_batch, tile_batches=[active_batch, 8])` compares the complete estimated device costs of the physical placements. For a measured choice, run `inst_bench.py --tile-batch 8` and an exact-batch run on one physical GPU. Use `inst_select_batch.py --trial RECEIPTS PLAN_DIR` for each alternative and replay its selected directory with `--load-plans`. Extra physical rows have zero initial IDs and prefix caches, execute all decoder instructions, and are excluded from the logical outputs. For exact-width fragment buffers, the compiled plan can initialize padding once outside capture. The optional `--full-reference` adds a second HF comparison across the entire prompt, independent of the one-token paired reference.
+`compile_llama(config, active_batch, tile_batches=[active_batch, 8])` compares the complete estimated device costs of the physical placements. The normal H100 model entry point matches the archived physical-tile measurements by model geometry, context and active batch. It recompiles the chosen tile from the instruction graph. Workloads without matching measurements use their active width. To collect a new placement comparison, run `inst_bench.py --tile-batch 8` and `inst_bench.py --batches "$b" --tile-batch "$b"` for each active batch on one physical GPU. Use `inst_select_batch.py --trial RECEIPTS PLAN_DIR` for each alternative and replay its selected directory with `--load-plans`. To compile again using those measurements, pass its `selection.json` to `--placement-profile`. Explicit `--tile-batch` and `--search-tile-batch` override the default placement. Extra physical rows have zero initial IDs and prefix caches, execute all decoder instructions, and are excluded from the logical outputs. For exact-width fragment buffers, the compiled plan can initialize padding once outside capture. The optional `--full-reference` adds a second HF comparison across the entire prompt, independent of the one-token paired reference.
 
 The archived H100 policy is directly executable. Extract `experiments/warp_factory/results/inst-plans-h100.tar.gz` into a fresh directory and pass it to `--load-plans` with the matching checkpoint. To regenerate the timing table offline, pass `inst-native-h100.json.gz` and `inst-generated-h100.json.gz` to `inst_compare.py`. It also recomputes the native median using timed samples with matching greedy IDs, self-consistent argmax, and passing logits, normalized-state and worst-layer K/V errors.
+
+## Compile and inspect a partition on CPU
+
+Set `SNAPSHOT` to either local Hugging Face checkpoint and `RUN_DIR` to a writable directory. The first command serializes the logical warp instructions and compiles them. The second compiles the saved IR independently of the model frontend. The two plans are byte-identical with the same compiler and calibration files.
+
+```sh
+mkdir -p "$RUN_DIR"
+python experiments/warp_factory/inst_compiler.py --config "$SNAPSHOT/config.json" \
+    --batch 4 --emit-ir "$RUN_DIR/ir.json" --explain --output "$RUN_DIR/plan.json"
+python experiments/warp_factory/inst_compiler.py --program "$RUN_DIR/ir.json" \
+    --explain --output "$RUN_DIR/rebuilt.json"
+cmp "$RUN_DIR/plan.json" "$RUN_DIR/rebuilt.json"
+```
+
+`decisions[].instructions` gives membership in original SSA instruction indices. Each macro names its operand bindings and incoming connections. `transfers` records the producer, consumer, tile mapping, storage and physical handoff for each dependency. `search.candidates` is the set examined, including rejected implementations. Dense calibration files are autodiscovered in `experiments/warp_factory/results`. Pass `--profiles` with no paths to inspect the uncalibrated cost model, or supply specific measurement files.
+
+The standalone example keeps an ordering requirement between instructions with independent numerical outputs. Its producer publishes the named completion `activation_ready`. Changing `same_tile` to `whole_grid` requires a grid boundary. The same instruction file works without a checkpoint.
+
+```sh
+python experiments/warp_factory/inst_compiler.py \
+    --program experiments/warp_factory/examples/order-token.json \
+    --profiles --explain --output "$RUN_DIR/order-plan.json"
+python experiments/warp_factory/inst_partition_check.py --cpu --output "$RUN_DIR/partitions.json"
+```
+
+To reproduce the isolated production comparisons and captured synchronization checks on H100, use the following commands. The recomposition run compiles the input graphs and binds both gathered and normalized outputs through the same runtime used for Llama.
+
+```sh
+na run python experiments/warp_factory/inst_recompose_check.py --output "$RUN_DIR/recompose.json"
+na run python experiments/warp_factory/inst_aten_check.py --output "$RUN_DIR/aten.json"
+na run python experiments/warp_factory/inst_partition_check.py --output "$RUN_DIR/partition-h100.json.gz"
+```

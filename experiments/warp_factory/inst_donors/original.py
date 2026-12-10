@@ -7,7 +7,10 @@ import os
 import subprocess
 from tempfile import TemporaryDirectory
 from pathlib import Path
-from lower import HERE,ROOT,acquire_sources,CCCL_REV
+if __package__:
+    from .lower import ROOT,acquire_sources,CCCL_REV
+else:
+    from lower import ROOT,acquire_sources,CCCL_REV
 from flashinfer_norm import NORM_SHA256
 from flashinfer_decode import FI_REV,fetch
 

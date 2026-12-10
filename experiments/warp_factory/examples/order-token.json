@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "model": {},
+  "batch": 1,
+  "context": 1,
+  "values": {
+    "x": {
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bf16",
+      "role": "input"
+    },
+    "y": {
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bf16",
+      "role": "input"
+    },
+    "z": {
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bf16",
+      "role": "input"
+    },
+    "activation": {
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bf16",
+      "role": "temp"
+    },
+    "product": {
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bf16",
+      "role": "temp"
+    },
+    "sum": {
+      "shape": [
+        1,
+        2048
+      ],
+      "dtype": "bf16",
+      "role": "temp"
+    }
+  },
+  "instructions": [
+    {
+      "op": "silu",
+      "inputs": [
+        "x"
+      ],
+      "outputs": [
+        "activation"
+      ],
+      "attrs": {}
+    },
+    {
+      "op": "mul",
+      "inputs": [
+        "y",
+        "z"
+      ],
+      "outputs": [
+        "product"
+      ],
+      "attrs": {}
+    },
+    {
+      "op": "residual_add",
+      "inputs": [
+        "product",
+        "z"
+      ],
+      "outputs": [
+        "sum"
+      ],
+      "attrs": {}
+    }
+  ],
+  "dependencies": [
+    {
+      "value": "activation_ready",
+      "producer": 0,
+      "consumer": 1,
+      "mapping": "same_tile"
+    }
+  ],
+  "outputs": {
+    "result": "sum"
+  }
+}

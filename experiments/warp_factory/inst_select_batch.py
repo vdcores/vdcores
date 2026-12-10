@@ -41,6 +41,7 @@ def freeze(trials, output):
         selected.append(
             dict(
                 model=key[0],
+                geometry=json.loads(path.read_text())["model"],
                 logical_batch=key[1],
                 context=key[2],
                 gpu_uuid=first["gpu_uuid"],

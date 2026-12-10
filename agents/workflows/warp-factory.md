@@ -1,5 +1,7 @@
 # Reproduce WarpFactory experiments
 
+For the warp-instruction compiler, both Llama checkpoints, and frozen 20% comparisons, use the [warp-instruction workflow](warp-inst-validation.md). The commands below reproduce the earlier kernel-centric experiment.
+
 Use one SM90a H100 with 132 SMs for the original VDCores schedule. Use the same BF16 Llama 3.1 8B Instruct snapshot and CUDA/PyTorch environment for both sides. Run GPU timings sequentially under `na run`. The recorded checkpoint is the unquantized Unsloth mirror at `a2856192dd7c25b842431f39c179a6c2c2f627d1`. Set `MODEL` to the local snapshot directory.
 
 ## Build
