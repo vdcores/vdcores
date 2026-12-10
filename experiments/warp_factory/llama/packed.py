@@ -19,7 +19,11 @@ def load_library(name):
     folder = Path(__file__).resolve().parent
     source = folder / (name + ".cu")
     compiler = subprocess.check_output(["nvcc", "--version"])
-    key = hashlib.sha256(source.read_bytes() + (folder / "packed.cuh").read_bytes() + compiler)
+    header = folder / (name + ".cuh")
+    extra = header.read_bytes() if name != "packed" and header.exists() else b""
+    key = hashlib.sha256(
+        source.read_bytes() + (folder / "packed.cuh").read_bytes() + extra + compiler
+    )
     root = folder.parents[2] / "build" / "warp_factory"
     root.mkdir(parents=True, exist_ok=True)
     so = root / f"{name}-{key.hexdigest()[:24]}.so"
