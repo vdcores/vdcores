@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2023 by FlashInfer team.
+// Numerical instructions adapted from FlashInfer's RMSNormKernel (see README).
+#pragma once
+#include <flashinfer/vec_dtypes.cuh>
+#include <flashinfer/math.cuh>
+#include <cuda_runtime.h>
+using BF = __nv_bfloat16;
+template<int B> __device__ __forceinline__ int b_offset(int b, int feature) {
+    constexpr int width = B == 1 ? 4 : 32;
+    return ((feature/16*width+b*4+feature%8/2)*4+feature%16/8*2+feature%2);
+}
+template<int H, int N> struct Norm {
+    constexpr static int V=8, rounds=(H+N*V-1)/(N*V);
+    using Vec=flashinfer::vec_t<BF,V>;
+    Vec x[rounds];
+    __device__ int column(int r) const { return (r*N+threadIdx.x)*V; }
+    __device__ void load(const BF* row) {
+#pragma unroll
+        for(int r=0;r<rounds;++r) {
+            if(column(r)<H) x[r].load(row+column(r)); else x[r].fill(0.f);
+        }
+    }
+    __device__ void publish(BF* row) {
+#pragma unroll
+        for(int r=0;r<rounds;++r) if(column(r)<H) x[r].store(row+column(r));
+    }
+    __device__ float sumsq() {
+        float sum=0.f;
+#pragma unroll
+        for(int r=0;r<rounds;++r) {
+#pragma unroll
+            for(int j=0;j<V;++j) sum+=float(x[r][j])*float(x[r][j]);
+        }
+#pragma unroll
+        for(int offset=16;offset;offset/=2) sum+=flashinfer::math::shfl_xor_sync(sum,offset);
+        return sum;
+    }
+    __device__ float reduce(float sum,float* scratch,float eps) {
+        int lane=threadIdx.x%32,warp=threadIdx.x/32;
+        if(lane==0) scratch[warp]=sum;
+        __syncthreads();
+        if(warp==0) {
+            sum=lane<N/32?scratch[lane]:0.f;
+#pragma unroll
+            for(int offset=16;offset;offset/=2) sum+=flashinfer::math::shfl_xor_sync(sum,offset);
+            if(lane==0) scratch[0]=sum;
+        }
+        __syncthreads();
+        return flashinfer::math::rsqrt(scratch[0]/float(H)+eps);
+    }
+    template<int B,bool Fragments> __device__ void apply(const BF* gamma,float inv,BF* out,int b) {
+#pragma unroll
+        for(int r=0;r<rounds;++r) if(column(r)<H) {
+            Vec w,y;
+            w.load(gamma+column(r));
+#pragma unroll
+            for(int j=0;j<V;++j) y[j]=float(x[r][j])*inv*float(w[j]);
+            if constexpr (!Fragments) y.store(out+b*H+column(r));
+            else {
+#pragma unroll
+                for(int j=0;j<V;j+=2) {
+                    const auto val=*reinterpret_cast<const __nv_bfloat162*>(&y[j]);
+                    *reinterpret_cast<__nv_bfloat162*>(out+b_offset<B>(b,column(r)+j))=val;
+                    if constexpr (B>1 && B<8) if(b==0)
+                        for(int empty=B;empty<8;++empty)
+                            *reinterpret_cast<unsigned*>(out+b_offset<B>(empty,column(r)+j))=0;
+                }
+            }
+        }
+    }
+};

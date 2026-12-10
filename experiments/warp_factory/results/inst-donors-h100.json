@@ -1,0 +1,2247 @@
+{
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "uuid": "91df6b9c-efb4-d352-dc10-037bbf7d85d4",
+  "torch": "2.14.1+cu130",
+  "torch_git": "5c4886908584029761b579af026dcfb627c84070",
+  "flashinfer_revision": "f0f9df2bc4f0f8115cc128a6ea15891b2cd152bd",
+  "cudnn": 92400,
+  "cuda": "13.0",
+  "seed": 993,
+  "rounds": 11,
+  "replays": 4,
+  "chain": 32,
+  "records": [
+    {
+      "batch": 1,
+      "head_dim": 128,
+      "seq": 256,
+      "model": {
+        "hidden": 4096,
+        "heads": 32,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "eps": 1e-05,
+        "intermediate": 14336
+      },
+      "resource_usage": {
+        "norm": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "norm128": {
+          "registers_per_thread": 48,
+          "static_shared_bytes": 1040,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "nr": {
+          "registers_per_thread": 14,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "na": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gather": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frag": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "rot": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "row": {
+          "registers_per_thread": 63,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow": {
+          "registers_per_thread": 79,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "chunk": {
+          "registers_per_thread": 63,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fchunk": {
+          "registers_per_thread": 80,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "scores": {
+          "registers_per_thread": 53,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fscores": {
+          "registers_per_thread": 70,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "values": {
+          "registers_per_thread": 40,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge_b": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge_b": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow_b": {
+          "registers_per_thread": 79,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gate": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "silu": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "mul": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "vector_dag": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        }
+      },
+      "original_so_sha256": "75725c0c6e39cac8e1d29197791dcacd51bc534c174f68d9619100a9f49def78",
+      "original_tu_sha256": "744277f1926cf43ac276039506efa9c7a3e0d2100dfada7a7d048d1142d4b093",
+      "source_sha256": "8974196868e335d1d60bae77e878d8535dc86a3fabc3108aebdf81286667c524",
+      "so_sha256": "fa88f06d9e9d2f016e0d9633b0bdfb772596c91f98afd0669121e93678ea9c93",
+      "norm_ref_error": 0.0,
+      "norm_ref_unequal_fraction": [
+        0.0,
+        0.0
+      ],
+      "attention_fp64_max_abs": {
+        "orow": 0.0017800436996933122,
+        "ofrow": 0.0017800436996933122,
+        "oy": 0.0017800436996933122,
+        "torch_flash": 0.0017800436996933122,
+        "torch_flash_relative_rms": 0.0020731894015487973,
+        "torch_cudnn": 0.0017800436996933122,
+        "torch_cudnn_relative_rms": 0.0020866360490121405
+      },
+      "output_hashes": {
+        "xg": "8a4ab2f7bec593db2e1d81aa4f30255d52047238ce8eb85dd25b47461fa31142",
+        "yg": "43f1345db6f24e3fa18e368164e8002718ac63fabfbeb88138c3d9d27f390bec",
+        "oy": "18eb9704a61d0f1db64cb41bb6870429d356be2be1bba364ccffe7c63720b90d",
+        "ofrow": "9d8520a09206b00f9318de10288ee291e4b82843de11f23abac0a99ec82fdd24",
+        "k": "897f36da156522d2292bf3b4c687e29d1f8d1c18b8b79bbab96fb7be28e1b9de",
+        "v": "44574abf0fd2640cd6182552179a105a0dbd75f6ed7983266b621221f656b8bb",
+        "fg": "931d77ee6d5ca721ee9b52132c0dfa2eb4f9e2f53806e513b9595e81f9a457db"
+      },
+      "same_bitwise": [
+        "production ATen silu/mul vs inst_gate",
+        "materialized and fused RoPE K/V, all prefix slots",
+        "post-online materialization and in-register PV",
+        "row and MMA-B stores incl zero padding",
+        "joint and split norm",
+        "external and inlined RoPE at same attention cut",
+        "original FlashInfer vs generated norm, standalone and embedded"
+      ],
+      "medians_us": {
+        "inst_norm": 1.5907499473541975,
+        "inst_norm128": 2.1524999756366014,
+        "split_norm": 2.5130000431090593,
+        "inst_gather_norm": 1.7432499444112182,
+        "inst_gate": 1.541999983601272,
+        "pytorch_gate_pair": 2.561999950557947,
+        "inst_silu": 1.5337499789893627,
+        "pytorch_silu": 1.5357499942183495,
+        "inst_attn_row": 8.768999949097633,
+        "inst_attn_split": 4.648250062018633,
+        "inst_full_row": 10.640749707818031,
+        "inst_full_split": 5.723000038415194,
+        "inst_attn_separate_scores_pv": 7.692249957472086,
+        "inst_full_separate_scores_pv": 8.922250010073185,
+        "inst_full_separate_scores_pv_b_layout": 8.95674992352724,
+        "inst_full_split_b_layout": 5.732750054448843,
+        "inst_full_row_b_layout": 10.672000236809254,
+        "materialized_rope_then_split": 5.843250080943108,
+        "materialized_rope_then_row": 10.023250244557858,
+        "materialized_rope_then_scores_pv": 8.891499601304531,
+        "flashinfer_norm": 1.8692499725148082,
+        "aten_index_then_flashinfer_norm": 3.614499932155013,
+        "torch_flash": 8.036999963223934,
+        "torch_cudnn": 5.709750112146139,
+        "inst_pointwise_fork": 1.5584999928250909,
+        "pytorch_pointwise_fork": 3.594999900087714
+      },
+      "samples_us": {
+        "inst_norm": [
+          1.5917499549686909,
+          1.5940000303089619,
+          1.5942499740049243,
+          1.5922499587759376,
+          1.5837500104680657,
+          1.584750018082559,
+          1.5849999617785215,
+          1.5822499990463257,
+          1.5879999846220016,
+          1.5907499473541975,
+          1.5937499701976776
+        ],
+        "inst_norm128": [
+          2.1575000137090683,
+          2.151000080630183,
+          2.15000007301569,
+          2.1562499459832907,
+          2.145749982446432,
+          2.1524999756366014,
+          2.154249930754304,
+          2.1497500129044056,
+          2.1627501118928194,
+          2.1524999756366014,
+          2.1662500221282244
+        ],
+        "split_norm": [
+          2.51624989323318,
+          2.5144999381154776,
+          2.5052500423043966,
+          2.5080000050365925,
+          2.521499991416931,
+          2.5140000507235527,
+          2.50325002707541,
+          2.509000012651086,
+          2.509000012651086,
+          2.518499968573451,
+          2.5130000431090593
+        ],
+        "inst_gather_norm": [
+          1.7947499873116612,
+          1.7430000007152557,
+          1.7332499846816063,
+          1.7407500417903066,
+          1.7414999892935157,
+          1.7480000387877226,
+          1.7342499922960997,
+          1.7432499444112182,
+          1.7485000425949693,
+          1.7455000197514892,
+          1.7462499672546983
+        ],
+        "inst_gate": [
+          1.5465000178664923,
+          1.5392500208690763,
+          1.5432500513270497,
+          1.5422500437125564,
+          1.5352499904111028,
+          1.541999983601272,
+          1.5434999950230122,
+          1.5434999950230122,
+          1.5360000543296337,
+          1.5392500208690763,
+          1.5384999569505453
+        ],
+        "pytorch_gate_pair": [
+          2.5710000190883875,
+          2.565500093623996,
+          2.564749913290143,
+          2.558999927714467,
+          2.558500040322542,
+          2.558999927714467,
+          2.555249957367778,
+          2.556249964982271,
+          2.561999950557947,
+          2.5855000130832195,
+          2.5625000707805157
+        ],
+        "inst_silu": [
+          1.5330000314861536,
+          1.5407500322908163,
+          1.5337499789893627,
+          1.5352499904111028,
+          1.535500050522387,
+          1.5292499447241426,
+          1.533249975182116,
+          1.5337499789893627,
+          1.5322499675676227,
+          1.5547500224784017,
+          1.545500010251999
+        ],
+        "pytorch_silu": [
+          1.5414999797940254,
+          1.5365000581368804,
+          1.5342499827966094,
+          1.5357499942183495,
+          1.5327499713748693,
+          1.526750042103231,
+          1.5372500056400895,
+          1.5312499599531293,
+          1.5345000429078937,
+          1.539750024676323,
+          1.5369999455288053
+        ],
+        "inst_attn_row": [
+          8.773500099778175,
+          8.775999769568443,
+          8.766749873757362,
+          8.771750144660473,
+          8.768250234425068,
+          8.768999949097633,
+          8.761500008404255,
+          8.767000399529934,
+          8.768750354647636,
+          8.771499618887901,
+          8.776499889791012
+        ],
+        "inst_attn_split": [
+          4.65025007724762,
+          4.651249852031469,
+          4.638750106096268,
+          4.641999956220388,
+          4.652750212699175,
+          4.641000181436539,
+          4.645999986678362,
+          4.64650010690093,
+          4.648250062018633,
+          4.648999776691198,
+          4.652750212699175
+        ],
+        "inst_full_row": [
+          10.644500143826008,
+          10.637249797582626,
+          10.6412498280406,
+          10.640249587595463,
+          10.645999573171139,
+          10.640749707818031,
+          10.642750188708305,
+          10.639499872922897,
+          10.639750398695469,
+          10.63650008291006,
+          10.642499662935734
+        ],
+        "inst_full_split": [
+          5.727000068873167,
+          5.723750218749046,
+          5.726249888539314,
+          5.719250068068504,
+          5.715500097721815,
+          5.716000217944384,
+          5.721250083297491,
+          5.724499933421612,
+          5.723999813199043,
+          5.72175020352006,
+          5.723000038415194
+        ],
+        "inst_attn_separate_scores_pv": [
+          7.695749867707491,
+          7.696750108152628,
+          7.686249911785126,
+          7.688499987125397,
+          7.695749867707491,
+          7.6905000023543835,
+          7.6837497763335705,
+          7.68550019711256,
+          7.692249957472086,
+          7.694249972701073,
+          7.698750123381615
+        ],
+        "inst_full_separate_scores_pv": [
+          8.925000205636024,
+          8.927250280976295,
+          8.918999694287777,
+          8.926000446081161,
+          8.922250010073185,
+          8.923499844968319,
+          8.923999965190887,
+          8.922250010073185,
+          8.920500054955482,
+          8.922250010073185,
+          8.919999934732914
+        ],
+        "inst_full_separate_scores_pv_b_layout": [
+          8.960749953985214,
+          8.958750404417515,
+          8.95674992352724,
+          8.955500088632107,
+          8.954750373959541,
+          8.955500088632107,
+          8.955249562859535,
+          8.957499638199806,
+          8.960749953985214,
+          8.953499607741833,
+          8.959749713540077
+        ],
+        "inst_full_split_b_layout": [
+          5.747249815613031,
+          5.736249964684248,
+          5.7277497835457325,
+          5.7334997691214085,
+          5.731250159442425,
+          5.7275001890957355,
+          5.735999904572964,
+          5.732750054448843,
+          5.7322499342262745,
+          5.73199987411499,
+          5.74075011536479
+        ],
+        "inst_full_row_b_layout": [
+          10.678250342607498,
+          10.671749711036682,
+          10.676500387489796,
+          10.67500002682209,
+          10.669000446796417,
+          10.663500055670738,
+          10.675749741494656,
+          10.665499605238438,
+          10.66800020635128,
+          10.67924965173006,
+          10.672000236809254
+        ],
+        "materialized_rope_then_split": [
+          5.843250080943108,
+          5.837750155478716,
+          5.841000005602837,
+          5.846249870955944,
+          5.843500141054392,
+          5.842249840497971,
+          5.842499900609255,
+          5.841500125825405,
+          5.849000066518784,
+          5.847000051289797,
+          5.843500141054392
+        ],
+        "materialized_rope_then_row": [
+          10.025249794125557,
+          10.015999898314476,
+          10.020749643445015,
+          10.03475021570921,
+          10.028249584138393,
+          10.014000348746777,
+          10.023250244557858,
+          10.018750093877316,
+          10.022499598562717,
+          10.028249584138393,
+          10.031250305473804
+        ],
+        "materialized_rope_then_scores_pv": [
+          8.890749886631966,
+          8.898500353097916,
+          8.89424979686737,
+          8.890749886631966,
+          8.895499631762505,
+          8.888250216841698,
+          8.891499601304531,
+          8.890249766409397,
+          8.900250308215618,
+          8.893749676644802,
+          8.889250457286835
+        ],
+        "flashinfer_norm": [
+          1.8749999580904841,
+          1.8665000097826123,
+          1.8665000097826123,
+          1.88074994366616,
+          1.8732500029727817,
+          1.8700000364333391,
+          1.8607500242069364,
+          1.8692499725148082,
+          1.8657499458640814,
+          1.8732500029727817,
+          1.8687499687075615
+        ],
+        "aten_index_then_flashinfer_norm": [
+          3.620249917730689,
+          3.6200000904500484,
+          3.614499932155013,
+          3.607500111684203,
+          3.6120000295341015,
+          3.6037499085068703,
+          3.6082500591874123,
+          3.6170000676065683,
+          3.6100000143051147,
+          3.6170000676065683,
+          3.6177500151097775
+        ],
+        "torch_flash": [
+          8.045000024139881,
+          8.032499812543392,
+          8.036750368773937,
+          8.038749918341637,
+          8.036999963223934,
+          8.042249828577042,
+          8.038000203669071,
+          8.031249977648258,
+          8.035000413656235,
+          8.034249767661095,
+          8.047250099480152
+        ],
+        "torch_cudnn": [
+          5.714499857276678,
+          5.70324994623661,
+          5.70324994623661,
+          5.708999931812286,
+          5.705750081688166,
+          5.709750112146139,
+          5.710250232368708,
+          5.710499826818705,
+          5.706749856472015,
+          5.713500082492828,
+          5.728499963879585
+        ],
+        "inst_pointwise_fork": [
+          1.5617499593645334,
+          1.5589999966323376,
+          1.5595000004395843,
+          1.5529999509453773,
+          1.5544999623671174,
+          1.5577500453218818,
+          1.5544999623671174,
+          1.5592500567436218,
+          1.5512499958276749,
+          1.5584999928250909,
+          1.565749989822507
+        ],
+        "pytorch_pointwise_fork": [
+          3.602999961003661,
+          3.601999953389168,
+          3.5910001024603844,
+          3.594999900087714,
+          3.5945000126957893,
+          3.5955000203102827,
+          3.594249952584505,
+          3.593999892473221,
+          3.593999892473221,
+          3.6012500058859587,
+          3.601500065997243
+        ]
+      },
+      "tile": 16
+    },
+    {
+      "batch": 8,
+      "head_dim": 128,
+      "seq": 256,
+      "model": {
+        "hidden": 4096,
+        "heads": 32,
+        "kv_heads": 8,
+        "head_dim": 128,
+        "eps": 1e-05,
+        "intermediate": 14336
+      },
+      "resource_usage": {
+        "norm": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "norm128": {
+          "registers_per_thread": 48,
+          "static_shared_bytes": 1040,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "nr": {
+          "registers_per_thread": 14,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "na": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gather": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frag": {
+          "registers_per_thread": 30,
+          "static_shared_bytes": 1088,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "rot": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "row": {
+          "registers_per_thread": 63,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow": {
+          "registers_per_thread": 79,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "chunk": {
+          "registers_per_thread": 63,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fchunk": {
+          "registers_per_thread": 80,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "scores": {
+          "registers_per_thread": 53,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fscores": {
+          "registers_per_thread": 70,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "values": {
+          "registers_per_thread": 40,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge_b": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge_b": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow_b": {
+          "registers_per_thread": 79,
+          "static_shared_bytes": 33792,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gate": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "silu": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "mul": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "vector_dag": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        }
+      },
+      "original_so_sha256": "75725c0c6e39cac8e1d29197791dcacd51bc534c174f68d9619100a9f49def78",
+      "original_tu_sha256": "744277f1926cf43ac276039506efa9c7a3e0d2100dfada7a7d048d1142d4b093",
+      "source_sha256": "32ee75750377514203e5d496a8d132618af0c6e3685c2089204a7360d5980e36",
+      "so_sha256": "0438247aba63d7b799c3ce83d29bd309916791fee6b704d5c41659c94cfbabc8",
+      "norm_ref_error": 0.0,
+      "norm_ref_unequal_fraction": [
+        0.0,
+        0.0
+      ],
+      "attention_fp64_max_abs": {
+        "orow": 0.0016127816883789725,
+        "ofrow": 0.0016127816883789725,
+        "oy": 0.0016127816883789725,
+        "torch_flash": 0.0016127816883789725,
+        "torch_flash_relative_rms": 0.0021591619013373747,
+        "torch_cudnn": 0.0016127816883789725,
+        "torch_cudnn_relative_rms": 0.0021909697762431597
+      },
+      "output_hashes": {
+        "xg": "e657fb71c59e12219eddc9a2b778f2a1f9e066a794e945dd8a6584c8b4d12312",
+        "yg": "0629c6f5aa86d763c5625d54d404bea8ff99db15404eb0d8734a9708b2b93374",
+        "oy": "fbda8d1fc68724658abdd35d594cf26861755d9e6584b859bbff3c75c4f9a272",
+        "ofrow": "36f0bb8333b5936328e1b18b68bf350eeaa542bde32adf9846806dd52d5b6848",
+        "k": "e536d54985e16ef9a0fe5133171dbda48ab4d1f3696592a552f16c65034d78dc",
+        "v": "5d91ba1dad213c7c0418ba1255663cb3f19c27f126afe46662962248322842b9",
+        "fg": "7d0c3a4c23091f08ff4728b63c5ad8ff9753ccb7fdef38bdbb27a740f3b4f5ea"
+      },
+      "same_bitwise": [
+        "production ATen silu/mul vs inst_gate",
+        "materialized and fused RoPE K/V, all prefix slots",
+        "post-online materialization and in-register PV",
+        "row and MMA-B stores incl zero padding",
+        "joint and split norm",
+        "external and inlined RoPE at same attention cut",
+        "original FlashInfer vs generated norm, standalone and embedded"
+      ],
+      "medians_us": {
+        "inst_norm": 1.641749986447394,
+        "inst_norm128": 2.2097500041127205,
+        "split_norm": 2.6172499638050795,
+        "inst_gather_norm": 1.786750042811036,
+        "inst_gate": 1.7052500043064356,
+        "pytorch_gate_pair": 2.89725000038743,
+        "inst_silu": 1.7052500043064356,
+        "pytorch_silu": 1.699749962426722,
+        "inst_attn_row": 9.14200022816658,
+        "inst_attn_split": 6.812499836087227,
+        "inst_full_row": 10.92700008302927,
+        "inst_full_split": 7.7657499350607395,
+        "inst_attn_separate_scores_pv": 9.89575032144785,
+        "inst_full_separate_scores_pv": 11.229000054299831,
+        "inst_full_separate_scores_pv_b_layout": 11.253000237047672,
+        "inst_full_split_b_layout": 7.791750133037567,
+        "inst_full_row_b_layout": 11.08499988913536,
+        "materialized_rope_then_split": 8.18675011396408,
+        "materialized_rope_then_row": 10.526999831199646,
+        "materialized_rope_then_scores_pv": 11.426749639213085,
+        "flashinfer_norm": 1.9150000298395753,
+        "aten_index_then_flashinfer_norm": 6.336749996989965,
+        "torch_flash": 8.83025024086237,
+        "torch_cudnn": 5.5069997906684875,
+        "inst_pointwise_fork": 1.764249987900257,
+        "pytorch_pointwise_fork": 4.086249973624945
+      },
+      "samples_us": {
+        "inst_norm": [
+          1.656249980442226,
+          1.6420000465586782,
+          1.6587499994784594,
+          1.6530000139027834,
+          1.6395000275224447,
+          1.641749986447394,
+          1.646250020712614,
+          1.6284999437630177,
+          1.6377499559894204,
+          1.6365000046789646,
+          1.6319999704137444
+        ],
+        "inst_norm128": [
+          2.2279999684542418,
+          2.2887499071657658,
+          2.211499959230423,
+          2.2120000794529915,
+          2.207250101491809,
+          2.2097500041127205,
+          2.228749915957451,
+          2.1987499203532934,
+          2.2009999956935644,
+          2.199250040575862,
+          2.1977499127388
+        ],
+        "split_norm": [
+          2.633499912917614,
+          2.63924989849329,
+          2.6297499425709248,
+          2.6197500992566347,
+          2.6172499638050795,
+          2.615500008687377,
+          2.621249994263053,
+          2.5972500443458557,
+          2.595749916508794,
+          2.6064999401569366,
+          2.602499909698963
+        ],
+        "inst_gather_norm": [
+          1.8277500057592988,
+          1.800999976694584,
+          1.8004999728873372,
+          1.7864999826997519,
+          1.786750042811036,
+          1.7917499644681811,
+          1.787999994121492,
+          1.77800003439188,
+          1.7797499895095825,
+          1.77800003439188,
+          1.77650002297014
+        ],
+        "inst_gate": [
+          1.7157499678432941,
+          1.7052500043064356,
+          1.7182499868795276,
+          1.706999959424138,
+          1.7117500538006425,
+          1.704750000499189,
+          1.7067500157281756,
+          1.6967500559985638,
+          1.694750040769577,
+          1.6985000111162663,
+          1.693999976851046
+        ],
+        "pytorch_gate_pair": [
+          2.9182499274611473,
+          2.9002500232309103,
+          2.9150000773370266,
+          2.8975000604987144,
+          2.8922499623149633,
+          2.89725000038743,
+          2.9009999707341194,
+          2.8852499090135098,
+          2.88824993185699,
+          2.8857500292360783,
+          2.8837500140070915
+        ],
+        "inst_silu": [
+          1.7097500385716558,
+          1.7247500363737345,
+          1.7140000127255917,
+          1.7107500461861491,
+          1.7052500043064356,
+          1.7037499928846955,
+          1.7104999860748649,
+          1.6954999882727861,
+          1.6934999730437994,
+          1.6987499548122287,
+          1.6927500255405903
+        ],
+        "pytorch_silu": [
+          1.7130000051110983,
+          1.7317499732598662,
+          1.7007499700412154,
+          1.7027499852702022,
+          1.699000014923513,
+          1.699749962426722,
+          1.7074999632313848,
+          1.699749962426722,
+          1.689499942585826,
+          1.6944999806582928,
+          1.6942500369623303
+        ],
+        "inst_attn_row": [
+          9.147250093519688,
+          9.14200022816658,
+          9.1559998691082,
+          9.14200022816658,
+          9.13975015282631,
+          9.146999567747116,
+          9.146500378847122,
+          9.098250418901443,
+          9.100750088691711,
+          9.104750119149685,
+          9.109250269830227
+        ],
+        "inst_attn_split": [
+          6.821750197559595,
+          6.913249846547842,
+          6.812499836087227,
+          6.807750090956688,
+          6.814499851316214,
+          6.814499851316214,
+          6.813500076532364,
+          6.80950004607439,
+          6.798250135034323,
+          6.798500195145607,
+          6.7980000749230385
+        ],
+        "inst_full_row": [
+          10.950500145554543,
+          10.950000025331974,
+          10.940250009298325,
+          10.92000026255846,
+          10.92700008302927,
+          10.927249677479267,
+          10.934500023722649,
+          10.885999538004398,
+          10.88349986821413,
+          10.873500257730484,
+          10.871250182390213
+        ],
+        "inst_full_split": [
+          7.7702500857412815,
+          7.805250119417906,
+          7.7725001610815525,
+          7.774000056087971,
+          7.759249769151211,
+          7.7657499350607395,
+          7.774749770760536,
+          7.739500142633915,
+          7.742749992758036,
+          7.75500014424324,
+          7.741500157862902
+        ],
+        "inst_attn_separate_scores_pv": [
+          9.89575032144785,
+          9.896250441670418,
+          9.913749992847443,
+          9.897749871015549,
+          9.89999994635582,
+          9.895499795675278,
+          9.901249781250954,
+          9.871750138700008,
+          9.869500063359737,
+          9.878999553620815,
+          9.88100003451109
+        ],
+        "inst_full_separate_scores_pv": [
+          11.230750009417534,
+          11.289499700069427,
+          11.23099960386753,
+          11.229000054299831,
+          11.230249889194965,
+          11.226999573409557,
+          11.230500414967537,
+          11.197250336408615,
+          11.192750185728073,
+          11.200499720871449,
+          11.192750185728073
+        ],
+        "inst_full_separate_scores_pv_b_layout": [
+          11.254750192165375,
+          11.259499937295914,
+          11.26949954777956,
+          11.255750432610512,
+          11.261999607086182,
+          11.253000237047672,
+          11.251750402152538,
+          11.230500414967537,
+          11.235499754548073,
+          11.230500414967537,
+          11.233500204980373
+        ],
+        "inst_full_split_b_layout": [
+          7.795500103384256,
+          7.778500206768513,
+          7.791750133037567,
+          7.799999788403511,
+          7.797250058501959,
+          7.797250058501959,
+          7.79674993827939,
+          7.773249875754118,
+          7.76475016027689,
+          7.773499935865402,
+          7.771249860525131
+        ],
+        "inst_full_row_b_layout": [
+          11.094500310719013,
+          11.083249934017658,
+          11.091000400483608,
+          11.08550000935793,
+          11.08499988913536,
+          11.110000312328339,
+          11.086000129580498,
+          11.034750379621983,
+          11.031749658286572,
+          11.032749898731709,
+          11.036749929189682
+        ],
+        "materialized_rope_then_split": [
+          8.18675011396408,
+          8.182750083506107,
+          8.220500312745571,
+          8.200500160455704,
+          8.18950030952692,
+          8.19374993443489,
+          8.196749724447727,
+          8.17899964749813,
+          8.175499737262726,
+          8.179250173270702,
+          8.173749782145023
+        ],
+        "materialized_rope_then_row": [
+          10.526999831199646,
+          10.521500371396542,
+          10.545000433921814,
+          10.543500073254108,
+          10.535749606788158,
+          10.534250177443027,
+          10.542750358581543,
+          10.503250174224377,
+          10.504749603569508,
+          10.501500219106674,
+          10.50025038421154
+        ],
+        "materialized_rope_then_scores_pv": [
+          11.428499594330788,
+          11.429499834775925,
+          11.453250423073769,
+          11.428000405430794,
+          11.426749639213085,
+          11.423749849200249,
+          11.418499983847141,
+          11.432000435888767,
+          11.404749937355518,
+          11.404500342905521,
+          11.392500251531601
+        ],
+        "flashinfer_norm": [
+          1.9217500230297446,
+          1.9244999857619405,
+          1.9209999591112137,
+          1.9167499849572778,
+          1.9175000488758087,
+          1.9150000298395753,
+          1.9102500518783927,
+          1.904499949887395,
+          1.9007499795407057,
+          1.9049999536946416,
+          1.901749987155199
+        ],
+        "aten_index_then_flashinfer_norm": [
+          6.341999862343073,
+          6.343500223010778,
+          6.358250044286251,
+          6.342249922454357,
+          6.336749996989965,
+          6.336499936878681,
+          6.339250132441521,
+          6.300500128418207,
+          6.299749948084354,
+          6.309499964118004,
+          6.306000053882599
+        ],
+        "torch_flash": [
+          8.83025024086237,
+          8.82325042039156,
+          8.8512497022748,
+          8.842750452458858,
+          8.845750242471695,
+          8.845250122249126,
+          8.849750272929668,
+          8.799250237643719,
+          8.797249756753445,
+          8.798999711871147,
+          8.793500252068043
+        ],
+        "torch_cudnn": [
+          5.5137500166893005,
+          5.5069997906684875,
+          5.526749882847071,
+          5.51650021225214,
+          5.506750196218491,
+          5.5160000920295715,
+          5.5160000920295715,
+          5.487250164151192,
+          5.487250164151192,
+          5.492750089615583,
+          5.488249938935041
+        ],
+        "inst_pointwise_fork": [
+          1.7655000556260347,
+          1.7647499917075038,
+          1.7737499438226223,
+          1.7694999696686864,
+          1.7682500183582306,
+          1.764249987900257,
+          1.7625000327825546,
+          1.754750031977892,
+          1.7605000175535679,
+          1.7592499498277903,
+          1.7592499498277903
+        ],
+        "pytorch_pointwise_fork": [
+          4.079250153154135,
+          4.090250004082918,
+          4.09475015476346,
+          4.0887501090765,
+          4.087749868631363,
+          4.086249973624945,
+          4.091999959200621,
+          4.079250153154135,
+          4.074750002473593,
+          4.076499957591295,
+          4.080499988049269
+        ]
+      },
+      "tile": 16
+    },
+    {
+      "batch": 1,
+      "head_dim": 64,
+      "seq": 256,
+      "model": {
+        "hidden": 2048,
+        "heads": 32,
+        "kv_heads": 8,
+        "head_dim": 64,
+        "eps": 1e-05,
+        "intermediate": 8192
+      },
+      "resource_usage": {
+        "norm": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "norm128": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 1040,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "nr": {
+          "registers_per_thread": 14,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "na": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gather": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frag": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "rot": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "row": {
+          "registers_per_thread": 55,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow": {
+          "registers_per_thread": 72,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "chunk": {
+          "registers_per_thread": 48,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fchunk": {
+          "registers_per_thread": 76,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge": {
+          "registers_per_thread": 28,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "scores": {
+          "registers_per_thread": 40,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fscores": {
+          "registers_per_thread": 69,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "values": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge_b": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge_b": {
+          "registers_per_thread": 29,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow_b": {
+          "registers_per_thread": 72,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gate": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "silu": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "mul": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "vector_dag": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        }
+      },
+      "original_so_sha256": "75725c0c6e39cac8e1d29197791dcacd51bc534c174f68d9619100a9f49def78",
+      "original_tu_sha256": "744277f1926cf43ac276039506efa9c7a3e0d2100dfada7a7d048d1142d4b093",
+      "source_sha256": "bea092abf413b872686a1ae6783b57ae80698c8f19b0dd1df37d490225f5305e",
+      "so_sha256": "83dc6c4310afbde209aeca14fa58f27a5dc86b02ca3b5bb85cec5179c8d1cc4d",
+      "norm_ref_error": 0.0,
+      "norm_ref_unequal_fraction": [
+        0.0,
+        0.0
+      ],
+      "attention_fp64_max_abs": {
+        "orow": 0.0009652769489636448,
+        "ofrow": 0.0009652769489636448,
+        "oy": 0.0009652769489636448,
+        "torch_flash": 0.0012405513634482501,
+        "torch_flash_relative_rms": 0.0021855020308175197,
+        "torch_cudnn": 0.0012573495257103828,
+        "torch_cudnn_relative_rms": 0.0020835780602754097
+      },
+      "output_hashes": {
+        "xg": "52ac85d0f7d867842e8e12df3214f2836ecad119c359fe3e2ffd6ae8a0234a88",
+        "yg": "fa0f0d6e3ea1261b49181043eba5b6b0f4368701d8771ac8abe4303a9c38e9d0",
+        "oy": "3fee12ed399d99d3c99e7611588b3b7a68f188f9bee12420c449c8955617d5e0",
+        "ofrow": "3fee12ed399d99d3c99e7611588b3b7a68f188f9bee12420c449c8955617d5e0",
+        "k": "d2414001dae3933221d41293359db38429bd62c90292b235b732d7d34a40ccad",
+        "v": "88bfb0b79cbf179c2f55df4d5a0e57d72c05a5bbacb61022d999e103ddec7cbd",
+        "fg": "c0500b9f10a2529711098ba600fe5e02c1fa8eba204d41479d6f1d509f8edf93"
+      },
+      "same_bitwise": [
+        "production ATen silu/mul vs inst_gate",
+        "materialized and fused RoPE K/V, all prefix slots",
+        "post-online materialization and in-register PV",
+        "row and MMA-B stores incl zero padding",
+        "joint and split norm",
+        "external and inlined RoPE at same attention cut",
+        "original FlashInfer vs generated norm, standalone and embedded"
+      ],
+      "medians_us": {
+        "inst_norm": 1.4909999445080757,
+        "inst_norm128": 1.7379999626427889,
+        "split_norm": 2.43675010278821,
+        "inst_gather_norm": 1.629499951377511,
+        "inst_gate": 1.5345000429078937,
+        "pytorch_gate_pair": 2.5462498888373375,
+        "inst_silu": 1.5254999743774533,
+        "pytorch_silu": 1.525250030681491,
+        "inst_attn_row": 6.65250001475215,
+        "inst_attn_split": 3.705749986693263,
+        "inst_full_row": 7.188749965280294,
+        "inst_full_split": 4.186499863862991,
+        "inst_attn_separate_scores_pv": 6.721499841660261,
+        "inst_full_separate_scores_pv": 6.909000221639872,
+        "inst_full_separate_scores_pv_b_layout": 7.009250111877918,
+        "inst_full_split_b_layout": 4.189750179648399,
+        "inst_full_row_b_layout": 7.226999849081039,
+        "materialized_rope_then_split": 4.921500105410814,
+        "materialized_rope_then_row": 7.950000464916229,
+        "materialized_rope_then_scores_pv": 7.911499589681625,
+        "flashinfer_norm": 1.7079999670386314,
+        "aten_index_then_flashinfer_norm": 3.3770001027733088,
+        "torch_flash": 7.845999673008919,
+        "torch_cudnn": 4.443000070750713,
+        "inst_pointwise_fork": 1.5467499615624547,
+        "pytorch_pointwise_fork": 3.584000049158931
+      },
+      "samples_us": {
+        "inst_norm": [
+          1.4977500541135669,
+          1.4817500486969948,
+          1.4860000228509307,
+          1.4937500236555934,
+          1.484000007621944,
+          1.4909999445080757,
+          1.4934999635443091,
+          1.4857499627396464,
+          1.4914999483153224,
+          1.4929999597370625,
+          1.48974999319762
+        ],
+        "inst_norm128": [
+          1.7492499900981784,
+          1.7397500341758132,
+          1.7335000447928905,
+          1.739499974064529,
+          1.7307499656453729,
+          1.7427500570192933,
+          1.7310000257566571,
+          1.7379999626427889,
+          1.7379999626427889,
+          1.7387500265613198,
+          1.7354999436065555
+        ],
+        "split_norm": [
+          2.4442500434815884,
+          2.4372499901801348,
+          2.4452500510960817,
+          2.43675010278821,
+          2.434750087559223,
+          2.435999922454357,
+          2.431500004604459,
+          2.4349999148398638,
+          2.4342499673366547,
+          2.4385000579059124,
+          2.4372499901801348
+        ],
+        "inst_gather_norm": [
+          1.6624999698251486,
+          1.628750003874302,
+          1.6334999818354845,
+          1.6292500076815486,
+          1.629499951377511,
+          1.6395000275224447,
+          1.629499951377511,
+          1.6284999437630177,
+          1.630999962799251,
+          1.626000041142106,
+          1.6265000449493527
+        ],
+        "inst_gate": [
+          1.5345000429078937,
+          1.533249975182116,
+          1.5350000467151403,
+          1.5345000429078937,
+          1.5297499485313892,
+          1.5327499713748693,
+          1.5357499942183495,
+          1.5345000429078937,
+          1.530249952338636,
+          1.5360000543296337,
+          1.5305000124499202
+        ],
+        "pytorch_gate_pair": [
+          2.555249957367778,
+          2.5477500166743994,
+          2.5504999794065952,
+          2.5462498888373375,
+          2.5434999261051416,
+          2.5462498888373375,
+          2.546000061556697,
+          2.5484999641776085,
+          2.5457500014454126,
+          2.54400004632771,
+          2.5464999489486217
+        ],
+        "inst_silu": [
+          1.5247500268742442,
+          1.5262500382959843,
+          1.5310000162571669,
+          1.5254999743774533,
+          1.5262500382959843,
+          1.5277500497177243,
+          1.5249999705702066,
+          1.526750042103231,
+          1.52449996676296,
+          1.525250030681491,
+          1.5249999705702066
+        ],
+        "pytorch_silu": [
+          1.531749963760376,
+          1.5242500230669975,
+          1.534749986603856,
+          1.5214999439194798,
+          1.5234999591484666,
+          1.5247500268742442,
+          1.5254999743774533,
+          1.525250030681491,
+          1.5234999591484666,
+          1.5262500382959843,
+          1.5277500497177243
+        ],
+        "inst_attn_row": [
+          6.6582500003278255,
+          6.647250149399042,
+          6.653250195086002,
+          6.650499999523163,
+          6.65250001475215,
+          6.647250149399042,
+          6.647000089287758,
+          6.645999848842621,
+          6.65250001475215,
+          6.656249985098839,
+          6.655250210314989
+        ],
+        "inst_attn_split": [
+          3.7090000696480274,
+          3.705499926581979,
+          3.7014998961240053,
+          3.7067499943077564,
+          3.7330000195652246,
+          3.700499888509512,
+          3.7074999418109655,
+          3.7047499790787697,
+          3.70775000192225,
+          3.700749948620796,
+          3.705749986693263
+        ],
+        "inst_full_row": [
+          7.190749980509281,
+          7.181250024586916,
+          7.189999800175428,
+          7.189250085502863,
+          7.188749965280294,
+          7.189500145614147,
+          7.187250070273876,
+          7.185500115156174,
+          7.1840002201497555,
+          7.197000086307526,
+          7.184249814599752
+        ],
+        "inst_full_split": [
+          4.193500149995089,
+          4.189999774098396,
+          4.187250044196844,
+          4.181249998509884,
+          4.186499863862991,
+          4.189500119537115,
+          4.18424978852272,
+          4.184000194072723,
+          4.182000178843737,
+          4.195500165224075,
+          4.182999953627586
+        ],
+        "inst_attn_separate_scores_pv": [
+          6.72100018709898,
+          6.712750066071749,
+          6.721499841660261,
+          6.723000202327967,
+          6.730750203132629,
+          6.715499795973301,
+          6.723000202327967,
+          6.7192502319812775,
+          6.71500014141202,
+          6.722250021994114,
+          6.721499841660261
+        ],
+        "inst_full_separate_scores_pv": [
+          6.913499906659126,
+          6.909000221639872,
+          6.910250056535006,
+          6.90774992108345,
+          6.909749936312437,
+          6.919249892234802,
+          6.909499876201153,
+          6.903000175952911,
+          6.903749890625477,
+          6.908250041306019,
+          6.90450007095933
+        ],
+        "inst_full_separate_scores_pv_b_layout": [
+          7.013250142335892,
+          7.002499885857105,
+          7.011000066995621,
+          7.000749930739403,
+          7.022249978035688,
+          7.0084999315440655,
+          7.009250111877918,
+          7.009750232100487,
+          7.010499946773052,
+          7.004749961197376,
+          7.005750201642513
+        ],
+        "inst_full_split_b_layout": [
+          4.193500149995089,
+          4.186249803751707,
+          4.196249879896641,
+          4.1924999095499516,
+          4.191999789327383,
+          4.2072501964867115,
+          4.189750179648399,
+          4.186499863862991,
+          4.188000224530697,
+          4.183500073850155,
+          4.185500089079142
+        ],
+        "inst_full_row_b_layout": [
+          7.230500224977732,
+          7.22924992442131,
+          7.226999849081039,
+          7.226250134408474,
+          7.229750044643879,
+          7.2257500141859055,
+          7.230000104755163,
+          7.223749998956919,
+          7.223749998956919,
+          7.238250225782394,
+          7.220500148832798
+        ],
+        "materialized_rope_then_split": [
+          4.947749897837639,
+          4.918000195175409,
+          4.925500135868788,
+          4.9195000901818275,
+          4.935999866575003,
+          4.9217501655220985,
+          4.921500105410814,
+          4.919750150293112,
+          4.917500074952841,
+          4.9310000613331795,
+          4.918249789625406
+        ],
+        "materialized_rope_then_row": [
+          7.952500134706497,
+          7.947999984025955,
+          7.947750389575958,
+          7.948249578475952,
+          7.949000224471092,
+          7.952249608933926,
+          7.945500314235687,
+          7.950000464916229,
+          7.950250059366226,
+          7.960249669849873,
+          7.954750210046768
+        ],
+        "materialized_rope_then_scores_pv": [
+          7.910249754786491,
+          7.911499589681625,
+          7.922249846160412,
+          7.906749844551086,
+          7.908999919891357,
+          7.913749665021896,
+          7.9110004007816315,
+          7.915499620139599,
+          7.911249995231628,
+          7.913249544799328,
+          7.912750355899334
+        ],
+        "flashinfer_norm": [
+          1.7067500157281756,
+          1.7052500043064356,
+          1.7030000453814864,
+          1.7074999632313848,
+          1.7079999670386314,
+          1.7094999784603715,
+          1.706250011920929,
+          1.7104999860748649,
+          1.7125000013038516,
+          1.7137499526143074,
+          1.713500008918345
+        ],
+        "aten_index_then_flashinfer_norm": [
+          3.381249960511923,
+          3.3747500274330378,
+          3.3787500578910112,
+          3.3747500274330378,
+          3.3714999444782734,
+          3.3825000282377005,
+          3.3742499072104692,
+          3.3752499148249626,
+          3.3770001027733088,
+          3.378499997779727,
+          3.378000110387802
+        ],
+        "torch_flash": [
+          7.853000424802303,
+          7.836000062525272,
+          7.863249629735947,
+          7.838250137865543,
+          7.852249778807163,
+          7.848500274121761,
+          7.842250168323517,
+          7.845999673008919,
+          7.843250408768654,
+          7.85600021481514,
+          7.840500213205814
+        ],
+        "torch_cudnn": [
+          4.445500206202269,
+          4.437999799847603,
+          4.451250191777945,
+          4.443999845534563,
+          4.441749770194292,
+          4.441250115633011,
+          4.442249890416861,
+          4.444499965757132,
+          4.442249890416861,
+          4.448249936103821,
+          4.443000070750713
+        ],
+        "inst_pointwise_fork": [
+          1.5497499844059348,
+          1.5472499653697014,
+          1.5424999874085188,
+          1.5482499729841948,
+          1.5465000178664923,
+          1.5432500513270497,
+          1.541250036098063,
+          1.5467499615624547,
+          1.5450000064447522,
+          1.5554999699816108,
+          1.5467499615624547
+        ],
+        "pytorch_pointwise_fork": [
+          3.584250109270215,
+          3.580499906092882,
+          3.58775001950562,
+          3.587000072002411,
+          3.582000033929944,
+          3.5807499662041664,
+          3.584000049158931,
+          3.582749981433153,
+          3.58474999666214,
+          3.594249952584505,
+          3.5830000415444374
+        ]
+      },
+      "tile": 16
+    },
+    {
+      "batch": 8,
+      "head_dim": 64,
+      "seq": 256,
+      "model": {
+        "hidden": 2048,
+        "heads": 32,
+        "kv_heads": 8,
+        "head_dim": 64,
+        "eps": 1e-05,
+        "intermediate": 8192
+      },
+      "resource_usage": {
+        "norm": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "norm128": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 1040,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "nr": {
+          "registers_per_thread": 14,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "na": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gather": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frag": {
+          "registers_per_thread": 30,
+          "static_shared_bytes": 1056,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "rot": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "row": {
+          "registers_per_thread": 55,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow": {
+          "registers_per_thread": 72,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "chunk": {
+          "registers_per_thread": 48,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fchunk": {
+          "registers_per_thread": 76,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge": {
+          "registers_per_thread": 28,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "scores": {
+          "registers_per_thread": 40,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "fscores": {
+          "registers_per_thread": 69,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "values": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "smerge_b": {
+          "registers_per_thread": 32,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "merge_b": {
+          "registers_per_thread": 29,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "frow_b": {
+          "registers_per_thread": 72,
+          "static_shared_bytes": 17408,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "gate": {
+          "registers_per_thread": 25,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "silu": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "mul": {
+          "registers_per_thread": 22,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        },
+        "vector_dag": {
+          "registers_per_thread": 26,
+          "static_shared_bytes": 0,
+          "local_bytes_per_thread": 0,
+          "stack_bytes_per_thread": 0
+        }
+      },
+      "original_so_sha256": "75725c0c6e39cac8e1d29197791dcacd51bc534c174f68d9619100a9f49def78",
+      "original_tu_sha256": "744277f1926cf43ac276039506efa9c7a3e0d2100dfada7a7d048d1142d4b093",
+      "source_sha256": "223418fb2e08dbaf4c66b68c8ab9ae52f8bc9632c871631f3f4b3858e7547cd8",
+      "so_sha256": "45344a9d77e208c3d1d0b8aa0a33a6c500208b86586fe3b46315f27eedbba528",
+      "norm_ref_error": 0.0,
+      "norm_ref_unequal_fraction": [
+        0.0,
+        0.0
+      ],
+      "attention_fp64_max_abs": {
+        "orow": 0.0012916659837367561,
+        "ofrow": 0.0012916659837367561,
+        "oy": 0.0012916659837367561,
+        "torch_flash": 0.0012916659837367561,
+        "torch_flash_relative_rms": 0.002177595849511004,
+        "torch_cudnn": 0.0012916659837367561,
+        "torch_cudnn_relative_rms": 0.002187705039327665
+      },
+      "output_hashes": {
+        "xg": "a34fb63bb14e6556882ecc11bcd6ea25ca107eb30029965a0a74e1e0d335b4ac",
+        "yg": "f69fe28702859fba82e060661dde16084d9668b67a61cfd74a032b7ff8f226da",
+        "oy": "95a0a2fd27c594eb2f300fd10ccca3fc16b0da90570240633df7ba3d81824222",
+        "ofrow": "4b464e858a2ab8a8d2b0915b6e8fc04e7fe378b8dee4bafe996cd353cadcab6c",
+        "k": "2618cbcba1f672ce115f0fe7102c2591f3f7c0d38248f26e6899b4a2f7573ea6",
+        "v": "3d7d26af17dbb01a343d90150998fd6d41e5a4df1739ad91436faee1f3d2078f",
+        "fg": "c522d85fb5623286c05debd10a1f7ec2da96964c66cf7d89c0e7b495e82fd5dc"
+      },
+      "same_bitwise": [
+        "production ATen silu/mul vs inst_gate",
+        "materialized and fused RoPE K/V, all prefix slots",
+        "post-online materialization and in-register PV",
+        "row and MMA-B stores incl zero padding",
+        "joint and split norm",
+        "external and inlined RoPE at same attention cut",
+        "original FlashInfer vs generated norm, standalone and embedded"
+      ],
+      "medians_us": {
+        "inst_norm": 1.521750004030764,
+        "inst_norm128": 1.755499979481101,
+        "split_norm": 2.491750055924058,
+        "inst_gather_norm": 1.6567499842494726,
+        "inst_gate": 1.6624999698251486,
+        "pytorch_gate_pair": 2.7962499298155308,
+        "inst_silu": 1.6597500070929527,
+        "pytorch_silu": 1.6459999606013298,
+        "inst_attn_row": 6.792999804019928,
+        "inst_attn_split": 5.089249927550554,
+        "inst_full_row": 7.340000011026859,
+        "inst_full_split": 5.5217500776052475,
+        "inst_attn_separate_scores_pv": 8.017499931156635,
+        "inst_full_separate_scores_pv": 8.272250182926655,
+        "inst_full_separate_scores_pv_b_layout": 8.359500207006931,
+        "inst_full_split_b_layout": 5.528000183403492,
+        "inst_full_row_b_layout": 7.387250196188688,
+        "materialized_rope_then_split": 6.416250020265579,
+        "materialized_rope_then_row": 8.151999674737453,
+        "materialized_rope_then_scores_pv": 9.358000010251999,
+        "flashinfer_norm": 1.7602499574422836,
+        "aten_index_then_flashinfer_norm": 5.981499794870615,
+        "torch_flash": 8.760250173509121,
+        "torch_cudnn": 4.301249980926514,
+        "inst_pointwise_fork": 1.693999976851046,
+        "pytorch_pointwise_fork": 3.9380001835525036
+      },
+      "samples_us": {
+        "inst_norm": [
+          1.5247500268742442,
+          1.5119999879971147,
+          1.5190000412985682,
+          1.5140000032261014,
+          1.512250048108399,
+          1.521750004030764,
+          1.5134999994188547,
+          1.5442499425262213,
+          1.598999951966107,
+          1.5247500268742442,
+          1.5232500154525042
+        ],
+        "inst_norm128": [
+          1.7662500031292439,
+          1.755499979481101,
+          1.747500034980476,
+          1.7534999642521143,
+          1.749000046402216,
+          1.7564999870955944,
+          1.7470000311732292,
+          1.8144999630749226,
+          1.752499956637621,
+          1.7632499802857637,
+          1.7632499802857637
+        ],
+        "split_norm": [
+          2.50025000423193,
+          2.488750033080578,
+          2.4904999881982803,
+          2.489499980583787,
+          2.491750055924058,
+          2.493249950930476,
+          2.487249905243516,
+          2.5052500423043966,
+          2.5770000647753477,
+          2.4907500483095646,
+          2.497750101611018
+        ],
+        "inst_gather_norm": [
+          1.696250052191317,
+          1.6570000443607569,
+          1.6547499690204859,
+          1.6530000139027834,
+          1.6545000253245234,
+          1.6547499690204859,
+          1.6532499575987458,
+          1.7682500183582306,
+          1.7652499955147505,
+          1.6604999545961618,
+          1.6567499842494726
+        ],
+        "inst_gate": [
+          1.673749997280538,
+          1.6530000139027834,
+          1.6637500375509262,
+          1.6609999584034085,
+          1.657749991863966,
+          1.6624999698251486,
+          1.6597500070929527,
+          1.6842499608173966,
+          1.6629999736323953,
+          1.6695000231266022,
+          1.6599999507889152
+        ],
+        "pytorch_gate_pair": [
+          2.8039999306201935,
+          2.7962499298155308,
+          2.7977500576525927,
+          2.78700003400445,
+          2.7910000644624233,
+          2.7989998925477266,
+          2.79000005684793,
+          2.7897499967366457,
+          2.8027500957250595,
+          2.7944999746978283,
+          2.807500073686242
+        ],
+        "inst_silu": [
+          1.6629999736323953,
+          1.6537499614059925,
+          1.6597500070929527,
+          1.6565000405535102,
+          1.6609999584034085,
+          1.6575000481680036,
+          1.6497500473633409,
+          1.7170000355690718,
+          1.6789999790489674,
+          1.670749974437058,
+          1.6567499842494726
+        ],
+        "pytorch_silu": [
+          1.6550000291317701,
+          1.644750009290874,
+          1.6459999606013298,
+          1.6410000389441848,
+          1.6454999567940831,
+          1.6459999606013298,
+          1.6454999567940831,
+          1.646250020712614,
+          1.6547499690204859,
+          1.6682499554008245,
+          1.6459999606013298
+        ],
+        "inst_attn_row": [
+          6.794999819248915,
+          6.788500119000673,
+          6.792999804019928,
+          6.789249833673239,
+          6.782250013202429,
+          6.786250043660402,
+          6.798749789595604,
+          6.808499805629253,
+          6.8857502192258835,
+          6.788250058889389,
+          6.7992499098181725
+        ],
+        "inst_attn_split": [
+          5.098499823361635,
+          5.089249927550554,
+          5.0872499123215675,
+          5.086500197649002,
+          5.086999852210283,
+          5.083499941974878,
+          5.088749807327986,
+          5.121999885886908,
+          5.103500094264746,
+          5.0905002281069756,
+          5.107250064611435
+        ],
+        "inst_full_row": [
+          7.341749966144562,
+          7.335999980568886,
+          7.3402500711381435,
+          7.329499814659357,
+          7.340000011026859,
+          7.335000205785036,
+          7.335999980568886,
+          7.362000178545713,
+          7.342999801039696,
+          7.339749950915575,
+          7.3540001176297665
+        ],
+        "inst_full_split": [
+          5.527250003069639,
+          5.5217500776052475,
+          5.519249942153692,
+          5.51650021225214,
+          5.514500197023153,
+          5.519249942153692,
+          5.51749998703599,
+          5.541250109672546,
+          5.5320002138614655,
+          5.53925009444356,
+          5.535250063985586
+        ],
+        "inst_attn_separate_scores_pv": [
+          8.022500202059746,
+          8.017499931156635,
+          8.01124982535839,
+          8.012999780476093,
+          8.013499900698662,
+          8.013250306248665,
+          8.016499690711498,
+          8.027499541640282,
+          8.125250227749348,
+          8.030000142753124,
+          8.029749616980553
+        ],
+        "inst_full_separate_scores_pv": [
+          8.279000408947468,
+          8.272250182926655,
+          8.263500407338142,
+          8.267249912023544,
+          8.267000317573547,
+          8.26324988156557,
+          8.27100034803152,
+          8.290999568998814,
+          8.282500319182873,
+          8.321000263094902,
+          8.274249732494354
+        ],
+        "inst_full_separate_scores_pv_b_layout": [
+          8.37675016373396,
+          8.359500207006931,
+          8.353250101208687,
+          8.356750011444092,
+          8.358749561011791,
+          8.35449993610382,
+          8.350750431418419,
+          8.365750312805176,
+          8.575749583542347,
+          8.3832498639822,
+          8.371000178158283
+        ],
+        "inst_full_split_b_layout": [
+          5.564750172197819,
+          5.520999897271395,
+          5.517750047147274,
+          5.524250213056803,
+          5.528249777853489,
+          5.5217500776052475,
+          5.528000183403492,
+          5.542750004678965,
+          5.597250070422888,
+          5.541250109672546,
+          5.5229999125003815
+        ],
+        "inst_full_row_b_layout": [
+          7.387250196188688,
+          7.379500195384026,
+          7.377250120043755,
+          7.448750082403421,
+          7.375999819487333,
+          7.378750015050173,
+          7.3797497898340225,
+          7.421750109642744,
+          7.603249978274107,
+          7.389000151306391,
+          7.391250226646662
+        ],
+        "materialized_rope_then_split": [
+          6.419000215828419,
+          6.4107500948011875,
+          6.4097498543560505,
+          6.4130001701414585,
+          6.416250020265579,
+          6.41250004991889,
+          6.413250230252743,
+          6.492250133305788,
+          6.52275001630187,
+          6.429249886423349,
+          6.43425015732646
+        ],
+        "materialized_rope_then_row": [
+          8.151999674737453,
+          8.146249689161777,
+          8.148499764502048,
+          8.15299991518259,
+          8.148999884724617,
+          8.152499794960022,
+          8.145499974489212,
+          8.172250352799892,
+          8.401500061154366,
+          8.151249960064888,
+          8.161249570548534
+        ],
+        "materialized_rope_then_scores_pv": [
+          9.359500370919704,
+          9.358249604701996,
+          9.355500340461731,
+          9.347500279545784,
+          9.356750175356865,
+          9.358000010251999,
+          9.35050006955862,
+          9.35749989002943,
+          9.442999958992004,
+          9.360750205814838,
+          9.36525035649538
+        ],
+        "flashinfer_norm": [
+          1.7585000023245811,
+          1.7602499574422836,
+          1.7514999490231276,
+          1.7590000061318278,
+          1.7610000213608146,
+          1.7592499498277903,
+          1.7527500167489052,
+          1.8397499807178974,
+          1.783750019967556,
+          1.7602499574422836,
+          1.762749976478517
+        ],
+        "aten_index_then_flashinfer_norm": [
+          5.9785000048577785,
+          5.996000021696091,
+          5.981499794870615,
+          5.979250185191631,
+          5.979499779641628,
+          5.977250169962645,
+          5.980249959975481,
+          6.043499801307917,
+          6.013249978423119,
+          5.989749915897846,
+          5.984750110656023
+        ],
+        "torch_flash": [
+          8.757499977946281,
+          8.750000037252903,
+          8.760250173509121,
+          8.755500428378582,
+          8.763249963521957,
+          8.750500157475471,
+          8.758249692618847,
+          8.760250173509121,
+          8.792500011622906,
+          8.765500038862228,
+          8.770749904215336
+        ],
+        "torch_cudnn": [
+          4.295750055462122,
+          4.29724995046854,
+          4.301249980926514,
+          4.2940001003444195,
+          4.299249965697527,
+          4.31300001218915,
+          4.294250160455704,
+          4.335249774158001,
+          4.323749803006649,
+          4.325749818235636,
+          4.311750177294016
+        ],
+        "inst_pointwise_fork": [
+          1.6972499433904886,
+          1.6992499586194754,
+          1.6882499912753701,
+          1.6870000399649143,
+          1.693999976851046,
+          1.6882499912753701,
+          1.6975000035017729,
+          1.6975000035017729,
+          1.6877499874681234,
+          1.687500043772161,
+          1.7049999441951513
+        ],
+        "pytorch_pointwise_fork": [
+          3.929249942302704,
+          3.9320001378655434,
+          3.9240000769495964,
+          3.9335000328719616,
+          3.938499838113785,
+          3.9380001835525036,
+          3.9344998076558113,
+          3.9389999583363533,
+          4.16524987667799,
+          3.939500078558922,
+          3.9470000192523003
+        ]
+      },
+      "tile": 16
+    }
+  ]
+}

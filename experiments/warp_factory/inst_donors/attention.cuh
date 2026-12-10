@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2023 by FlashInfer team.
+// The online update and QK dot loops specialize FlashInfer's compute_qk
+// at the unmasked, already-rotated GQA decode variant. See README.
+#pragma once
+#include <flashinfer/attention/decode.cuh>
+#include <flashinfer/attention/variants.cuh>
+#include "norm.cuh"
+
+using Variant=flashinfer::DefaultAttention<false,false,false,false>;
+template<int D,int S> struct Params {
+    float sm_scale=1.f/sqrtf(float(D));
+    int window_left=-1;
+    __host__ __device__ int get_qo_len(int) const {return 1;}
+    __host__ __device__ int get_kv_len(int) const {return S;}
+};
+template<int D> __device__ __forceinline__ BF rotate(const BF* row,const BF* c,const BF* s,int d) {
+    BF v=row[(d+D/2)%D];
+    if(d<D/2) v=__hneg(v);
+    return __hadd(__hmul(row[d],c[d]),__hmul(v,s[d]));
+}
+template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
+    static_assert(D%X==0 && (Q/K)%Y==0);
+    static constexpr int V=D/X, tile=Z*T,C=(S+tile-1)/tile;
+    using Vector=flashinfer::vec_t<float,V>;
+    using State=flashinfer::state_t<V>;
+    union alignas(16) Storage {
+        struct { BF k[tile*D],v[tile*D]; } kv;
+        struct { float o[Z*Y*D],md[Z*Y*2]; } states;
+    };
+    int x=threadIdx.x,y=threadIdx.y,z=threadIdx.z;
+    int tid=(z*Y+y)*X+x,b=blockIdx.z,head=blockIdx.x*Y+y,kv=head/(Q/K);
+    size_t row=size_t(b)*Q+head,base=(size_t(b)*K+kv)*S*D;
+    Params<D,S> params;
+    Variant variant{params,uint32_t(b),nullptr};
+    Vector q;
+    State st;
+    float scores[T];
+    __device__ void rope_q(const BF* joined,const BF* c,const BF* s) {
+        const BF* raw=joined+(size_t(b)*(Q+2*K)+head)*D;
+#pragma unroll
+        for(int j=0;j<V;++j) q[j]=float(rotate<D>(raw,c,s,x*V+j));
+    }
+    __device__ void load_q(const BF* query) {q.cast_load(query+row*D+x*V);}
+    template<bool Append,bool ReadK=true,bool ReadV=true> __device__ void stage(Storage& sm,const BF* keys,const BF* vals,int first) {
+        for(int i=tid;i<tile*(D/8);i+=X*Y*Z) {
+            int pos=first+i/(D/8);
+            if constexpr(Append) if(pos==S-1) continue;
+            size_t off=base/8+size_t(first)*(D/8)+i;
+            if constexpr(ReadK) reinterpret_cast<uint4*>(sm.kv.k)[i]=pos<S?reinterpret_cast<const uint4*>(keys)[off]:make_uint4(0,0,0,0);
+            if constexpr(ReadV) reinterpret_cast<uint4*>(sm.kv.v)[i]=pos<S?reinterpret_cast<const uint4*>(vals)[off]:make_uint4(0,0,0,0);
+        }
+    }
+    __device__ void rope_kv(Storage& sm,const BF* joined,const BF* c,const BF* s,BF* k,BF* v,int first) {
+        if(first<=S-1 && S-1<first+tile) {
+            const BF* raw=joined+(size_t(b)*(Q+2*K)+Q+kv)*D;
+            for(int d=tid;d<D;d+=X*Y*Z) {
+                int slot=(S-1-first)*D+d;
+                BF key=rotate<D>(raw,c,s,d),val=raw[K*D+d];
+                sm.kv.k[slot]=key;
+                sm.kv.v[slot]=val;
+                if((blockIdx.x*Y)%(Q/K)==0) {
+                    size_t off=base+size_t(S-1)*D+d;
+                    k[off]=key;
+                    v[off]=val;
+                }
+            }
+        }
+    }
+    __device__ void qk(Storage& sm) {
+#pragma unroll
+        for(int j=0;j<T;++j) {
+            Vector k;
+            k.cast_load(sm.kv.k+((z*T+j)*X+x)*V);
+            float s=0.f;
+#pragma unroll
+            for(int i=0;i<V;++i) s+=q[i]*k[i];
+#pragma unroll
+            for(int stride=X/2;stride;stride/=2) s+=flashinfer::math::shfl_xor_sync(s,stride);
+            scores[j]=s;
+        }
+    }
+    __device__ void online(int first) {
+        float m_prev=st.m;
+#pragma unroll
+        for(int j=0;j<T;++j) {
+            int pos=first+z*T+j;
+            scores[j]=pos<S?scores[j]*variant.sm_scale_log2:-flashinfer::math::inf;
+            st.m=max(st.m,scores[j]);
+        }
+        float m=max(st.m,-cuda::std::numeric_limits<float>::max());
+        float scale=flashinfer::math::ptx_exp2(m_prev-m);
+        st.d*=scale;
+#pragma unroll
+        for(int j=0;j<T;++j) {
+            scores[j]=flashinfer::math::ptx_exp2(scores[j]-m);
+            st.d+=scores[j];
+        }
+#pragma unroll
+        for(int i=0;i<V;++i) st.o[i]*=scale;
+    }
+    __device__ size_t slice() const {return (row*C+blockIdx.y)*Z+z;}
+    __device__ void export_scores(float* prob,float* md) {
+        auto i=slice();
+        if(x==0) {
+#pragma unroll
+            for(int j=0;j<T;++j) prob[i*T+j]=scores[j];
+            md[2*i]=st.m;
+            md[2*i+1]=st.d;
+        }
+    }
+    __device__ void import_scores(const float* prob) {
+        auto i=slice();
+#pragma unroll
+        for(int j=0;j<T;++j) scores[j]=prob[i*T+j];
+    }
+    __device__ void export_pv(float* partial) {st.o.store(partial+slice()*D+x*V);}
+    __device__ void pv(Storage& sm) {
+        flashinfer::update_local_state<V,X,T>(sm.kv.v+z*T*D,scores,0,st,x);
+    }
+    __device__ void merge_z(Storage& sm) {
+        flashinfer::sync_state<V,X,Y,Z>(variant,st,sm.states.o,sm.states.md,x,y,z);
+    }
+    __device__ void publish(float* partial,float* md) {
+        size_t i=row*C+blockIdx.y;
+        st.o.store(partial+i*D+x*V);
+        if(x==0) {md[2*i]=st.m;md[2*i+1]=st.d;}
+    }
+};
+template<int C,int D,int X> __device__ void merge_global(flashinfer::state_t<D/X>& st,
+                                              const float* partial,const float* md,int row) {
+#pragma unroll
+    for(int part=0;part<C;++part) {
+        int i=row*C+part;
+        flashinfer::vec_t<float,D/X> o;
+        o.load(partial+i*D+threadIdx.x*(D/X));
+        st.merge(o,md[2*i],md[2*i+1]);
+    }
+}
+template<int C,int Z,int D,int X> __device__ void merge_slices(flashinfer::state_t<D/X>& st,
+                                                const float* partial,const float* md,int row) {
+#pragma unroll
+    for(int part=0;part<C;++part) {
+        flashinfer::state_t<D/X> chunk;
+#pragma unroll
+        for(int z=0;z<Z;++z) {
+            size_t i=(size_t(row)*C+part)*Z+z;
+            flashinfer::vec_t<float,D/X> o;
+            o.load(partial+i*D+threadIdx.x*(D/X));
+            chunk.merge(o,md[2*i],md[2*i+1]);
+        }
+        st.merge(chunk.o,chunk.m,chunk.d);
+    }
+}
+template<int B,int Q,int D,int X,bool Fragments> __device__ void normalize(
+        flashinfer::state_t<D/X>& st,BF* out,int row) {
+    st.normalize();
+    if constexpr (!Fragments) st.o.cast_store(out+size_t(row)*D+threadIdx.x*(D/X));
+    else {
+        int b=row/Q,head=row%Q;
+#pragma unroll
+        for(int i=0;i<D/X;i+=2) {
+            int feature=head*D+threadIdx.x*(D/X)+i;
+            *reinterpret_cast<__nv_bfloat162*>(out+b_offset<B>(b,feature))
+                =__floats2bfloat162_rn(st.o[i],st.o[i+1]);
+            if constexpr (B>1 && B<8) if(b==0) {
+                for(int j=B;j<8;++j)
+                    *reinterpret_cast<unsigned*>(out+b_offset<B>(j,feature))=0;
+            }
+        }
+    }
+}

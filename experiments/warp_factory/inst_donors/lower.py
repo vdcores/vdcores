@@ -1,0 +1,247 @@
+"""Lower small decode SSA domains to CUDA. Each emitted TU remains in the build cache."""
+from __future__ import annotations
+
+import ctypes
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "donors"))
+from flashinfer_decode import acquire_sources, HEADERS_SHA256, CCCL_SHA256, CCCL_REV, ROOT
+
+
+if __package__:
+    from .operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
+else:
+    from operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
+KINDS = {"norm", "norm_reduce", "norm_apply", "rope", "attn_chunk", "attn_row", "attn_merge",
+         "attn_scores", "attn_values", "pointwise", "gate", "silu", "mul", "residual_add"}
+
+
+def pointwise_instructions(macro):
+    """SSA register allocation for any ordered DAG of supported vector operations."""
+    regs={}
+    code=[]
+    for index,name in enumerate(macro["inputs"]):
+        regs[name]=f"r{len(regs)}"
+        code.append(f"flashinfer::vec_t<BF,8> {regs[name]};{regs[name]}.load(p{index}+base);")
+    arities={"silu":1,"mul":2,"residual_add":2}
+    for inst in macro["insts"]:
+        op=inst["op"]
+        if op not in arities or len(inst["inputs"])!=arities[op] or len(inst["outputs"])!=1:
+            raise ValueError(f"Unsupported pointwise instruction {inst}")
+        if any(n not in regs for n in inst["inputs"]):
+            raise ValueError(f"Pointwise operand unavailable at {inst['op']}")
+        src=[regs[n] for n in inst["inputs"]]
+        dst=inst["outputs"][0]
+        if dst in regs: raise ValueError(f"Pointwise SSA redefinition {dst}")
+        reg=regs[dst]=f"r{len(regs)}"
+        operands=",".join(f"{r}[i]" for r in src)
+        expr=f"wf_inst::{op}({operands})"
+        code += [f"flashinfer::vec_t<BF,8> {reg};","#pragma unroll",f"for(int i=0;i<8;++i) {reg}[i]={expr};"]
+    for index,name in enumerate(macro["outputs"],len(macro["inputs"])):
+        code.append(f"{regs[name]}.store(p{index}+base);")
+    return code
+
+
+def emit(macro, model, batch, context):
+    k, attrs = macro["kind"], macro["attrs"]
+    ops = tuple(i["op"] for i in macro["insts"])
+    embed = bool(attrs.get("embed", False))
+    fused = bool(attrs.get("fused_rope", False))
+    patterns = {"norm": (("embed.gather",) if embed else ()) + NORM, "norm_reduce": NORM[:3],
+                "norm_apply": NORM[-1:], "rope": ROPE, "attn_chunk": (ROPE if fused else ()) + ATT,
+                "attn_row": (ROPE if fused else ()) + ATT + MERGE, "attn_merge": MERGE,
+                "attn_scores": (ROPE if fused else ()) + ATT[:2], "attn_values": ATT[-1:],
+                "gate": ("silu", "mul"), "silu": ("silu",), "mul": ("mul",),
+                "residual_add": ("residual_add",)}
+    if k!="pointwise" and (k not in patterns or ops != patterns[k]):
+        raise ValueError(f"Unsupported instruction sequence for {k}: {ops}")
+    nin, nout = len(macro["inputs"]), len(macro["outputs"])
+    if k!="pointwise":
+        fi,fo=cut_formals(k,attrs)
+        if (nin,nout)!=(len(fi),len(fo)):
+            raise ValueError(f"Wrong number of macro operands for {k}")
+        check_operands(macro)
+    if attrs.get("out_layout","row") not in ("row","mma-B"):
+        raise ValueError(f"Unknown physical output layout for {k}")
+    H, D, Q, K = (model[n] for n in ("hidden","head_dim","heads","kv_heads"))
+    S, B = int(context), int(batch)
+    if H != D*Q or Q%K or D not in (64,128) or not 1<=B<=8 or S<=0:
+        raise ValueError("Expected BF16 Llama decode dimensions")
+    sig = ["BF*"]*(nin+nout)
+    body = []
+    if attrs.get("acquire"):
+        body.append("cudaGridDependencySynchronize();")
+    if attrs.get("trigger"):
+        body.append("cudaTriggerProgrammaticLaunchCompletion();")
+    if k.startswith("norm"):
+        n=int(attrs.get("threads", min(1024,H//8)))
+        if n not in (32,64,128,256,512,1024):
+            raise ValueError(f"Unsupported norm CTA width {n}")
+        fragments=attrs.get("out_layout","row")=="mma-B"
+        grid,block=f"dim3({B})",f"dim3({n})"
+        body += [f"Norm<{H},{n}> a;", "int b=blockIdx.x;"]
+        if k!="norm_apply":
+            body.append(f"__shared__ float scratch[{n//32}];")
+        eps=format(float(model["eps"]),".16e")+"f"
+        if k=="norm_reduce":
+            sig[-1]="float*"
+        if k=="norm_apply":
+            sig[2]="float*"
+            body+= [f"a.load(p0+b*{H});", "float inv=p2[b];"]
+        if embed:
+            sig[0]="const int64_t*"
+        row=f"p1+p0[b]*{H}" if embed else f"p0+b*{H}"
+        gamma="p2" if embed else "p1"
+        statements={"embed.gather":f"const BF* embedding_row={row};",
+                    "norm_load":f"a.load({'embedding_row' if embed else row});",
+                    "norm_sumsq":"float sum=a.sumsq();",
+                    "norm_reduce":f"float inv=a.reduce(sum,scratch,{eps});",
+                    "norm_apply":f"a.apply<{B},{str(fragments).lower()}>({gamma},inv,p{nin+nout-1},b);"}
+        for op in ops:
+            body.append(statements[op])
+            if embed and op=="norm_load":
+                body.append(f"a.publish(p3+b*{H});")
+        if k=="norm_reduce":
+            body.append("if(threadIdx.x==0) p1[b]=inv;")
+    elif k=="rope":
+        grid,block=f"dim3({Q+K},{B})",f"dim3({D})"
+        body += [f"int b=blockIdx.y,h=blockIdx.x,d=threadIdx.x; const BF* raw=p0+b*{(Q+2*K)*D};",
+                 f"if(h<{Q}) p5[(b*{Q}+h)*{D}+d]=rotate<{D}>(raw+h*{D},p1,p2,d);",
+                 f"else {{int kv=h-{Q};size_t off=((b*{K}+kv)*{S}+{S-1})*{D}+d;",
+                 f"p6[off]=rotate<{D}>(raw+h*{D},p1,p2,d);p7[off]=raw[(h+{K})*{D}+d];}}"]
+    elif k.startswith("attn"):
+        X,Y,Z,T=(int(attrs.get(n,v)) for n,v in zip("xyzt",(16,4,4,16)))
+        if X not in (16,32) or Y<=0 or Q//K%Y or Z<=0 or T<=0 or X*Y*Z>1024:
+            raise ValueError(f"Bad attention geometry {(X,Y,Z,T)}")
+        if max(4*Z*T*D,4*Z*Y*(D+2))>48*1024 or X*Y*Z%32:
+            raise ValueError("Attention needs whole warps and at most 48 KiB of static CTA scratch")
+        C=(S+Z*T-1)//(Z*T)
+        fragments=str(attrs.get("out_layout","row")=="mma-B").lower()
+        if k=="attn_merge":
+            grid,block=f"dim3({B*Q})","dim3(32)"
+            sig[:2]=["float*","float*"]
+            body += [f"flashinfer::state_t<{D//32}> st;",
+                     (f"merge_slices<{C},{Z},{D},32>(st,p0,p1,blockIdx.x);" if attrs.get("state_slices")
+                      else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);"),
+                     f"normalize<{B},{Q},{D},32,{fragments}>(st,p2,blockIdx.x);"]
+        else:
+            split=k!="attn_row"
+            grid,block=f"dim3({Q//Y},{C if split else 1},{B})",f"dim3({X},{Y},{Z})"
+            body += [f"using A=Attention<{Q},{K},{D},{S},{X},{Y},{Z},{T}>;",
+                     "A a; __shared__ A::Storage sm;"]
+            if k=="attn_values":
+                sig[0]=sig[2]="float*"
+                body += [f"a.stage<false,false,true>(sm,nullptr,p1,blockIdx.y*{Z*T});",
+                         "a.import_scores(p0);", "__syncthreads();","a.pv(sm);","a.export_pv(p2);"]
+            else:
+                body += ["a.rope_q(p0,p1,p2);" if fused else "a.load_q(p0);",
+                     "int begin=blockIdx.y;" if split else "int begin=0;",
+                     f"for(int block=begin;block<{'begin+1' if split else C};++block) {{",
+                     f"int first=block*{Z*T};"]
+                read_v=str(k!="attn_scores").lower()
+                if fused:
+                    body += [f"a.stage<true,true,{read_v}>(sm,p3,p4,first);","a.rope_kv(sm,p0,p1,p2,p5,p6,first);"]
+                else:
+                    vals="nullptr" if k=="attn_scores" else "p2"
+                    body += [f"a.stage<false,true,{read_v}>(sm,p1,{vals},first);"]
+                body.append("__syncthreads();")
+                statements={"attn_qk":"a.qk(sm);","attn_online":"a.online(first);","attn_pv":"a.pv(sm);"}
+                body.extend(statements[op] for op in ops if op in statements)
+                body += ["__syncthreads();", "}"]
+                if k=="attn_scores":
+                    sig[-2:]=["float*","float*"]
+                    body.append(f"a.export_scores(p{nin+nout-2},p{nin+nout-1});")
+                else:
+                    body += ["a.merge_z(sm);", "if(threadIdx.z!=0) return;"]
+                    if split:
+                        sig[-2:]=["float*","float*"]
+                        body.append(f"a.publish(p{nin+nout-2},p{nin+nout-1});")
+                    else:
+                        body.append(f"normalize<{B},{Q},{D},{X},{fragments}>(a.st,p{nin+nout-1},a.row);")
+    else:
+        width=int(attrs.get("width",model["hidden"] if k=="residual_add" else model["intermediate"]))
+        n=128
+        per=8
+        grid,block=f"dim3({(B*width+n*per-1)//(n*per)})",f"dim3({n})"
+        if width%per:
+            raise ValueError("Elementwise width must be a multiple of 8")
+        body += [f"int base=(blockIdx.x*blockDim.x+threadIdx.x)*{per};",
+                 f"if(base>={B*width}) return;",*pointwise_instructions(macro)]
+    args=",".join(t+" p"+str(i) for i,t in enumerate(sig))
+    kernel='\n'.join(body)
+    content=f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
+    content+=f'extern "C" int LAUNCH(void** ptr,cudaStream_t stream) {{\n'
+    content+=f'void* args[{len(sig)}]; for(int i=0;i<{len(sig)};++i) args[i]=ptr+i;\n'
+    content+=f'return cudaLaunchKernel((const void*)KERNEL,{grid},{block},args,0,stream);\n}}\n'
+    return content
+
+
+class Library:
+    def __init__(self, macrolist, indices, so, source):
+        self.source=source
+        self.so=so
+        self.lib=ctypes.CDLL(str(so))
+        self.bindings={}
+        self.symbols={}
+        for m,idx in zip(macrolist,indices,strict=True):
+            self.symbols[m["id"]]=f"inst_{idx}"
+            fn=getattr(self.lib,f"launch_{idx}")
+            fn.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
+            fn.restype=ctypes.c_int
+            self.bindings[m["id"]]=(fn,tuple(m["inputs"]+m["outputs"]),m["kind"],m.get("attrs",{}))
+    def run(self,macro,buffers,stream):
+        fn,names,k,attrs=self.bindings[macro["id"]]
+        tensors=[buffers[n] for n in names]
+        if not all(t.is_cuda and t.is_contiguous() and t.device==tensors[0].device for t in tensors):
+            raise ValueError(f"{k} needs contiguous tensors on one CUDA device")
+        ptr=[t.data_ptr() for t in tensors]
+        if k=="rope" and ptr[3:5]!=ptr[6:8] or k in ("attn_scores","attn_chunk","attn_row") and attrs.get("fused_rope") and ptr[3:5]!=ptr[5:7]:
+            raise ValueError("K/V outputs must alias their preceding cache versions")
+        args=(ctypes.c_void_p*len(ptr))(*ptr)
+        rc=fn(args,stream)
+        if rc:
+            raise RuntimeError(f"{macro['id']} launch failed with CUDA error {rc}")
+
+
+def compile_many(macros,model,batch,context):
+    """Build from the declared ordered instruction lists, sharing code across layers."""
+    macros=list(macros)
+    directory=ROOT/"build/warp_factory/inst-donors"
+    directory.mkdir(parents=True,exist_ok=True)
+    blocks={}
+    ids=[]
+    for m in macros:
+        code=emit(m,model,batch,context)
+        ids.append(blocks.setdefault(code,len(blocks)))
+    src='#include "pointwise.cuh"\n#include "norm.cuh"\n#include "attention.cuh"\n'
+    for block,i in blocks.items():
+        src+=block.replace("KERNEL",f"inst_{i}").replace("LAUNCH",f"launch_{i}")
+    flags=["-O3","-std=c++17","-arch=sm_90a","-shared","-Xcompiler=-fPIC"]
+    key=hashlib.sha256(src.encode()+b"".join((HERE/n).read_bytes() for n in ("pointwise.cuh","norm.cuh","attention.cuh"))
+                       +subprocess.check_output(["nvcc","--version"])
+                       +str(flags).encode()+(HEADERS_SHA256+CCCL_SHA256).encode()).hexdigest()[:24]
+    source=directory/(key+".cu")
+    so=source.with_suffix(".so")
+    with source.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if not so.exists():
+            upstream_dir=ROOT/"build/warp_factory/donors"
+            upstream_dir.mkdir(parents=True,exist_ok=True)
+            with (upstream_dir/"build.lock").open("a") as upstream_lock:
+                fcntl.flock(upstream_lock,fcntl.LOCK_EX)
+                upstream=acquire_sources(upstream_dir)
+            cccl=upstream/f"cccl-{CCCL_REV}"
+            source.write_text(src)
+            includes=[HERE,upstream/"include",cccl/"libcudacxx/include",cccl/"cub",cccl/"thrust"]
+            with TemporaryDirectory(dir=directory) as tmp:
+                output=Path(tmp)/so.name
+                subprocess.run(["nvcc",*flags,*[f"-I{p}" for p in includes],str(source),"-o",str(output)],check=True)
+                os.replace(output,so)
+    return Library(macros,ids,so,source)
