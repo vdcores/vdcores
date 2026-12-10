@@ -46,4 +46,19 @@ __device__ __forceinline__ uint4 inline_fragment(View w, int tile, int lane) {
         return __ldcg(w.fallback + low.x * 32 + lane);
     return reconstruct(low, code);
 }
+
+// Twenty-four 16-byte lanes cover the entire 384-byte tile in one LDG. Their
+// fourth registers carry the three missing 8-lane vectors. The last eight
+// compute lanes reuse loads 0..7 and recover two words by warp exchange.
+__device__ __forceinline__ uint4 vector_fragment(View w, int tile, int lane) {
+    int read_lane = lane < 24 ? lane : lane - 24;
+    uint4 z = __ldcg(reinterpret_cast<const uint4 *>(w.low) + tile * 24 + read_lane);
+    unsigned extra_y = __shfl_sync(0xffffffff, z.w, 8 + (lane & 7));
+    unsigned extra_codes = __shfl_sync(0xffffffff, z.w, 16 + (lane & 7));
+    unsigned code = lane < 24 ? z.z : extra_codes;
+    uint2 low = lane < 24 ? make_uint2(z.x, z.y) : make_uint2(z.w, extra_y);
+    if (code == 0xffffffffu)
+        return __ldcg(w.fallback + low.x * 32 + lane);
+    return reconstruct(low, code);
+}
 } // namespace packed

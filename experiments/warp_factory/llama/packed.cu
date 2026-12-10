@@ -43,7 +43,9 @@ __global__ void store_exceptions(const uint4 *input, const int *offsets, uint4 *
 
 template <int mode> __global__ void decode(packed::View w, uint4 *output, int count) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x)
-        if constexpr (mode == 0)
+        if constexpr (mode == 3)
+            output[i] = packed::vector_fragment(w, i / 32, i % 32);
+        else if constexpr (mode == 0)
             output[i] = packed::fragment(w, i / 32, i % 32);
         else
             output[i] = packed::inline_fragment<mode == 2>(w, i / 32, i % 32);
@@ -53,7 +55,9 @@ template <int mode> __global__ void decode(packed::View w, uint4 *output, int co
 template <int mode>
 __device__ __forceinline__ uint4 get_fragment(const uint4 *dense, packed::View w, int tile,
                                               int lane) {
-    if constexpr (mode == 0)
+    if constexpr (mode == 3)
+        return packed::vector_fragment(w, tile, lane);
+    else if constexpr (mode == 0)
         return packed::fragment(w, tile, lane);
     else if constexpr (mode > 0)
         return packed::inline_fragment<mode == 2>(w, tile, lane);
@@ -61,7 +65,7 @@ __device__ __forceinline__ uint4 get_fragment(const uint4 *dense, packed::View w
         return __ldcg(dense + tile * 32 + lane);
 }
 
-template <int mode, int warps, int stages, bool stripe, bool cluster>
+template <int mode, int warps, int stages, bool stripe, bool cluster, bool packed_b>
 __global__ void project(const uint4 *dense, packed::View w, const unsigned *x, BF *output,
                         float *partial, const BF *residual, int rows, int cols, int batch) {
     int tile = blockIdx.x, split = blockIdx.y, splits = gridDim.y;
@@ -70,6 +74,8 @@ __global__ void project(const uint4 *dense, packed::View w, const unsigned *x, B
     float c[4] = {};
     int token = lane / 4;
     const unsigned *input = x + (token < batch ? token : 0) * (cols / 2) + lane % 4;
+    int bwidth = batch == 1 ? 4 : 32;
+    const uint2* packed_input=reinterpret_cast<const uint2*>(x)+(batch==1 ? lane%4:lane);
     for (int k = begin + warp; k < end; k += warps * stages) {
         uint4 a[stages];
         unsigned b0[stages], b1[stages];
@@ -80,8 +86,13 @@ __global__ void project(const uint4 *dense, packed::View w, const unsigned *x, B
                 int physical = stripe ? ((step / 8 * (rows / 16) + tile) * 8 + step % 8)
                                       : tile * cols16 + step;
                 a[j] = get_fragment<mode>(dense, w, physical, lane);
-                b0[j] = input[step * 8];
-                b1[j] = input[step * 8 + 4];
+                if constexpr(packed_b) {
+                    uint2 b=packed_input[step*bwidth];
+                    b0[j]=b.x; b1[j]=b.y;
+                } else {
+                    b0[j] = input[step * 8];
+                    b1[j] = input[step * 8 + 4];
+                }
             }
         }
 #pragma unroll
@@ -154,7 +165,7 @@ __global__ void collect(const float *partial, BF *out, const BF *residual, int c
     out[i] = residual ? __hadd(y, residual[i]) : y;
 }
 
-template <int mode, int warps, int stages, bool stripe>
+template <int mode, int warps, int stages, bool stripe, bool packed_b>
 cudaError_t launch_project(dim3 grid, bool cluster, cudaStream_t stream, const uint4 *dense,
                            packed::View w, const unsigned *x, BF *y, float *partial,
                            const BF *residual, int rows, int cols, int batch) {
@@ -168,10 +179,10 @@ cudaError_t launch_project(dim3 grid, bool cluster, cudaStream_t stream, const u
         config.stream = stream;
         config.attrs = &attribute;
         config.numAttrs = 1;
-        return cudaLaunchKernelEx(&config, project<mode, warps, stages, stripe, true>, dense, w, x,
+        return cudaLaunchKernelEx(&config, project<mode, warps, stages, stripe, true, packed_b>, dense, w, x,
                                   y, partial, residual, rows, cols, batch);
     }
-    project<mode, warps, stages, stripe, false>
+    project<mode, warps, stages, stripe, false, packed_b>
         <<<grid, 32 * warps, 0, stream>>>(dense, w, x, y, partial, residual, rows, cols, batch);
     return cudaGetLastError();
 }
@@ -194,7 +205,9 @@ extern "C" int wf_packed_store(const uint4 *input, const int *offsets, uint4 *fa
 
 extern "C" int wf_packed_decode(packed::View w, uint4 *decoded, int count, int mode,
                                 cudaStream_t s) {
-    if (mode == 2)
+    if (mode == 3)
+        decode<3><<<blocks(count), 256, 0, s>>>(w, decoded, count);
+    else if (mode == 2)
         decode<2><<<blocks(count), 256, 0, s>>>(w, decoded, count);
     else if (mode == 1)
         decode<1><<<blocks(count), 256, 0, s>>>(w, decoded, count);
@@ -206,15 +219,16 @@ extern "C" int wf_packed_decode(packed::View w, uint4 *decoded, int count, int m
 extern "C" int wf_packed_project(const uint4 *dense, packed::View w, const unsigned *x, BF *y,
                                  float *partial, const BF *residual, int rows, int cols, int batch,
                                  int warps, int splits, int stages, int mode, int stripe,
-                                 int cluster, cudaStream_t s) {
-    if ((warps != 4 && warps != 8 && (!dense || (warps != 1 && warps != 2))) || (stages != 1 && stages != 4) || splits < 1 || batch < 1 ||
-        batch > 8 || rows <= 0 || cols <= 0 || (rows % 16) || (cols % 16))
+                                 int cluster, int defer_collect, int b_layout, cudaStream_t s) {
+    if ((defer_collect && (splits <= 1 || cluster)) ||
+        (warps != 4 && warps != 8 && (!dense || (warps != 1 && warps != 2))) ||
+        (stages != 1 && stages != 4) || splits < 1 || batch < 1 || batch > 8 || rows <= 0 ||
+        cols <= 0 || (rows % 16) || (cols % 16))
         return cudaErrorInvalidValue;
     dim3 grid(rows / 16, splits);
     cudaError_t error;
-#define LAUNCH(C, W, S, T)                                                                         \
-    error = launch_project<C, W, S, T>(grid, cluster, s, dense, w, x, y, partial, residual, rows,  \
-                                       cols, batch)
+#define PK_LAUNCH(C,W,S,T,B) error=launch_project<C,W,S,T,B>(grid,cluster,s,dense,w,x,y,partial,residual,rows,cols,batch)
+#define LAUNCH(C,W,S,T) if(b_layout) {PK_LAUNCH(C,W,S,T,true);} else {PK_LAUNCH(C,W,S,T,false);}
 #define RUN(C, W, S)                                                                               \
     if (stripe) {                                                                                  \
         LAUNCH(C, W, S, true);                                                                     \
@@ -233,10 +247,14 @@ extern "C" int wf_packed_project(const uint4 *dense, packed::View w, const unsig
     } else {                                                                                       \
         STAGES(C, 8)                                                                               \
     }
-    if (dense && warps == 1) { STAGES(-1, 1) }
-    else if (dense && warps == 2) { STAGES(-1, 2) }
-    else if (dense) {
+    if (dense && warps == 1) {
+        STAGES(-1, 1)
+    } else if (dense && warps == 2) {
+        STAGES(-1, 2)
+    } else if (dense) {
         WARPS(-1)
+    } else if (mode == 3) {
+        WARPS(3)
     } else if (mode == 2) {
         WARPS(2)
     } else if (mode == 1) {
@@ -248,7 +266,8 @@ extern "C" int wf_packed_project(const uint4 *dense, packed::View w, const unsig
 #undef STAGES
 #undef RUN
 #undef LAUNCH
-    if (error != cudaSuccess || splits == 1 || cluster)
+#undef PK_LAUNCH
+    if (error != cudaSuccess || splits == 1 || cluster || defer_collect)
         return error;
     int count = rows * batch;
     collect<<<(count + 255) / 256, 256, 0, s>>>(partial, y, residual, count, splits);

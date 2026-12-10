@@ -51,7 +51,7 @@ def build_library():
         "encode": [p, p, p, p, i, i, p],
         "store": [p, p, p, p, p, i, i, p],
         "decode": [View, p, i, i, p],
-        "project": [p, View, p, p, p, p, i, i, i, i, i, i, i, i, i, p],
+        "project": [p, View, p, p, p, p, *([i] * 11), p],
     }.items():
         method = getattr(lib, "wf_packed_" + name)
         method.argtypes = signature
@@ -104,8 +104,8 @@ def prepare(lib, lane_weight, mode=0, stripe=0):
     def empty(shape):
         return torch.empty(shape, device=device, dtype=torch.int32)
 
-    if mode not in (0, 1, 2) or stripe not in (0, 8):
-        raise ValueError("Expected delivery mode 0/1/2 and physical pack stripe 0/8")
+    if mode not in (0, 1, 2, 3) or stripe not in (0, 8):
+        raise ValueError("Expected delivery mode 0/1/2/3 and physical pack stripe 0/8")
     low, codes, flags = (
         (empty((groups, 96)), empty(0), empty(groups))
         if mode == 2
@@ -129,6 +129,16 @@ def prepare(lib, lane_weight, mode=0, stripe=0):
             n,
             int(mode == 2),
         )
+    if mode == 3:
+        vectors = empty((groups, 24, 4))
+        bytes_low = low.view(groups, 32, 2)
+        nibbles = codes.view(groups, 32)
+        vectors[:, :, :2] = bytes_low[:, :24]
+        vectors[:, :, 2] = nibbles[:, :24]
+        vectors[:, :8, 3] = bytes_low[:, 24:, 0]
+        vectors[:, 8:16, 3] = bytes_low[:, 24:, 1]
+        vectors[:, 16:24, 3] = nibbles[:, 24:]
+        low, codes = vectors, empty(0)
     return Weight(low, codes, exceptions, fallback, mode, stripe)
 
 
@@ -151,6 +161,8 @@ def project(
     stages=4,
     stripe=0,
     cluster=False,
+    defer_collect=False,
+    b_layout=False,
 ):
     """Use either compressed Weight or the matching dense BF16 MMA fragment tensor."""
     dense = weight if torch.is_tensor(weight) else None
@@ -173,4 +185,6 @@ def project(
         0 if dense is not None else weight.mode,
         stripe if dense is not None else weight.stripe,
         int(cluster),
+        int(defer_collect),
+        int(b_layout),
     )

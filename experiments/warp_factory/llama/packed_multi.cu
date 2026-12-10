@@ -17,7 +17,7 @@ __device__ __forceinline__ void mma(float (&c)[4], uint4 a, uint2 b) {
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
 
-template <int M, int KW, int P, bool Stripe>
+template <int M, int KW, int P, bool Stripe, int BWidth>
 __device__ __forceinline__ void step(packed::View w, const unsigned *x, float (&c)[M][4], int base,
                                      int k, int lane) {
     Encoded a[P][M];
@@ -26,7 +26,10 @@ __device__ __forceinline__ void step(packed::View w, const unsigned *x, float (&
 #pragma unroll
     for (int j = 0; j < P; ++j) {
         int ki = k + j * KW;
-        b[j] = make_uint2(x[ki * 8], x[ki * 8 + 4]);
+        if constexpr (BWidth)
+            b[j] = reinterpret_cast<const uint2 *>(x)[ki * BWidth];
+        else
+            b[j] = make_uint2(x[ki * 8], x[ki * 8 + 4]);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             int frag = base + (Stripe ? (ki / 8 * M + m) * 8 + ki % 8 : ki * M + m);
@@ -47,7 +50,7 @@ __device__ __forceinline__ void step(packed::View w, const unsigned *x, float (&
     }
 }
 
-template <int M, int KW, int P, bool B1, bool Stripe>
+template <int M, int KW, int P, bool B1, bool Stripe, bool BPacked>
 __global__ void multi(packed::View w, const unsigned *input, BF *out, float *partial,
                       const BF *residual, int rows, int cols, int batch) {
     constexpr int groups_per_cta = KW >= 4 ? 1 : 4 / KW;
@@ -55,18 +58,19 @@ __global__ void multi(packed::View w, const unsigned *input, BF *out, float *par
     int rank = threadIdx.x / 32, lane = threadIdx.x % 32;
     int group = blockIdx.x * groups_per_cta + rank / KW, part = blockIdx.y, splits = gridDim.y;
     int cols16 = cols / 16, begin = cols16 * part / splits, end = cols16 * (part + 1) / splits;
-    auto x = input + lane % 4;
-    if constexpr (!B1) {
+    constexpr int bwidth = BPacked ? (B1 ? 4 : 32) : 0;
+    auto x = BPacked ? input + 2 * (lane % (B1 ? 4 : 32)) : input + lane % 4;
+    if constexpr (!B1 && !BPacked) {
         int b = lane / 4;
         x += (b < batch ? b : 0) * (cols / 2);
     }
     float c[M][4] = {};
     int k = begin + rank % KW, base = group * M * cols16;
     for (; k + (P - 1) * KW < end; k += P * KW)
-        step<M, KW, P, Stripe>(w, x, c, base, k, lane);
+        step<M, KW, P, Stripe, bwidth>(w, x, c, base, k, lane);
     if constexpr (P > 1)
         for (; k < end; k += KW)
-            step<M, KW, 1, Stripe>(w, x, c, base, k, lane);
+            step<M, KW, 1, Stripe, bwidth>(w, x, c, base, k, lane);
     if constexpr (KW > 1) {
         __shared__ float4 sums[block_warps][M][32];
         if (rank % KW) {
@@ -118,11 +122,30 @@ __global__ void collect(const float *partial, BF *out, const BF *residual, int c
     BF bf = __float2bfloat16_rn(v);
     out[i] = residual ? __hadd(bf, residual[i]) : bf;
 }
+__global__ void pack_b(const unsigned *input, uint2 *result, int cols, int batch) {
+    int width = batch == 1 ? 4 : 32;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols / 16 * width)
+        return;
+    int k = i / width, lane = i % width;
+    int b = lane / 4 < batch ? lane / 4 : 0;
+    const unsigned *base = input + b * (cols / 2) + k * 8 + lane % 4;
+    result[i] = make_uint2(base[0], base[4]);
+}
+
 } // namespace
+
+extern "C" int wf_pack_b(const unsigned *x, uint2 *y, int cols, int batch, cudaStream_t stream) {
+    if (cols <= 0 || cols % 16 || batch < 1 || batch > 8)
+        return cudaErrorInvalidValue;
+    int count = cols / 16 * (batch == 1 ? 4 : 32);
+    pack_b<<<(count + 255) / 256, 256, 0, stream>>>(x, y, cols, batch);
+    return cudaGetLastError();
+}
 
 extern "C" int wf_packed_multi(packed::View w, const unsigned *x, BF *out, float *partial,
                                const BF *res, int rows, int cols, int batch, int M, int KW,
-                               int splits, int P, int stripe, cudaStream_t s) {
+                               int splits, int P, int stripe, int packed_b, cudaStream_t s) {
     if ((M != 1 && M != 2 && M != 4) || (KW != 1 && KW != 2 && KW != 4 && KW != 8))
         return cudaErrorInvalidValue;
     int groups_per_cta = KW >= 4 ? 1 : 4 / KW;
@@ -130,9 +153,15 @@ extern "C" int wf_packed_multi(packed::View w, const unsigned *x, BF *out, float
         batch > 8 || (P != 1 && P != 2) || (stripe != 1 && stripe != 8) || splits < 1)
         return cudaErrorInvalidValue;
     dim3 grid(rows / (16 * M * groups_per_cta), splits);
-#define RUN(MM, K, P, B, S)                                                                        \
-    multi<MM, K, P, B, S>                                                                          \
+#define CORE(MM, K, P, B, S, BP)                                                                   \
+    multi<MM, K, P, B, S, BP>                                                                      \
         <<<grid, 32 * K * groups_per_cta, 0, s>>>(w, x, out, partial, res, rows, cols, batch)
+#define RUN(MM, K, P, B, S)                                                                        \
+    if (packed_b) {                                                                                \
+        CORE(MM, K, P, B, S, true);                                                                \
+    } else {                                                                                       \
+        CORE(MM, K, P, B, S, false);                                                               \
+    }
 #define STRIPE(MM, K, P, B)                                                                        \
     if (stripe == 8) {                                                                             \
         RUN(MM, K, P, B, true);                                                                    \
@@ -182,6 +211,7 @@ extern "C" int wf_packed_multi(packed::View w, const unsigned *x, BF *out, float
 #undef BATCH
 #undef STRIPE
 #undef RUN
+#undef CORE
     auto error = cudaGetLastError();
     if (error != cudaSuccess || splits == 1)
         return error;

@@ -89,9 +89,12 @@ def run(args):
                     max(args.splits) * rows * batch, device="cuda", dtype=torch.float32
                 )
                 residual = torch.randn_like(out) if role in ("out", "down") else None
-                for kw, splits, preload in itertools.product(args.kw, args.splits, args.preload):
+                packed_x = packed_multi.pack_activation(multi, x)
+                for kw, splits, preload, b_layout in itertools.product(
+                    args.kw, args.splits, args.preload, args.activation
+                ):
                     args_ = (
-                        x,
+                        x if b_layout == "row" else packed_x,
                         out,
                         part,
                         residual,
@@ -103,6 +106,7 @@ def run(args):
                         splits,
                         preload,
                         stripe,
+                        b_layout != "row",
                     )
                     # The dense, single-M control has the identical per-warp K sequence, MMA,
                     # warp-reduction order and BF16 epilogue, including KW=1 and KW=2.
@@ -118,10 +122,12 @@ def run(args):
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g):
                         for w in stored:
+                            if b_layout == "stage":
+                                packed_multi.pack_activation(multi, x, packed_x)
                             packed_multi.project(multi, w, *args_)
                     samples = graph_samples(g, args, len(stored))
                     dense_samples = []
-                    if m == 1 and stripe == 1 and preload == 1:
+                    if m == 1 and stripe == 1 and preload == 1 and b_layout == "row":
                         dense_graph = torch.cuda.CUDAGraph()
                         with torch.cuda.graph(dense_graph):
                             for w in weights:
@@ -149,6 +155,7 @@ def run(args):
                             "splits": splits,
                             "preload": preload,
                             "stripe": stripe,
+                            "activation": b_layout,
                             "copies": len(stored),
                             "encoded_bytes": stored[0].nbytes,
                             "sample_ms": samples,
@@ -177,6 +184,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkpoint", type=Path)
     p.add_argument("output", type=Path)
+    p.add_argument("--activation", choices=["row", "mma", "stage"], nargs="+", default=["row"])
     p.add_argument("--roles", choices=ROLES, nargs="+", default=["gateup", "down"])
     for name, default in (
         ("m", [1, 2, 4]),
