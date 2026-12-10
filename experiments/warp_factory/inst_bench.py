@@ -2,8 +2,6 @@
 
 import argparse
 from collections import Counter
-import ctypes
-import ctypes.util
 import hashlib
 import json
 import os
@@ -19,24 +17,6 @@ from inst_compiler import compile_llama
 from inst_ir import model_shape
 from inst_fixture import errors, prepare, sha
 from inst_runtime import CompiledDecode
-
-
-def graph_edges(graph):
-    # CUDA 13 cudaGraphEdgeData has from_port, to_port, type and five reserved bytes.
-    cudart = ctypes.CDLL(ctypes.util.find_library("cudart"))
-    get_edges = cudart.cudaGraphGetEdges
-    get_edges.argtypes = [ctypes.c_void_p] * 4 + [ctypes.POINTER(ctypes.c_size_t)]
-    count = ctypes.c_size_t()
-    ptr = graph.raw_cuda_graph()
-    rc = get_edges(ptr, None, None, None, ctypes.byref(count))
-    if rc:
-        raise RuntimeError(f"CUDA graph edge query returned {rc}")
-    src, dst = ((ctypes.c_void_p * count.value)() for _ in range(2))
-    edges = ((ctypes.c_ubyte * 8) * count.value)()
-    rc = get_edges(ptr, src, dst, edges, ctypes.byref(count))
-    if rc:
-        raise RuntimeError(f"CUDA graph edge read returned {rc}")
-    return {"total": count.value, "pdl": sum(e[0] == 1 and e[2] == 1 for e in edges)}
 
 
 def instrument(program, tracer):
@@ -103,6 +83,33 @@ def top2(logits):
 
 
 @torch.inference_mode()
+def full_reference(model, ids):
+    out = model(
+        ids.to(model.device),
+        use_cache=True,
+        logits_to_keep=1,
+        output_hidden_states=True,
+    )
+    cache = out.past_key_values
+    return {
+        "logits": out.logits[:, -1].float().cpu(),
+        "normalized": out.hidden_states[-1][:, -1].cpu(),
+        "kv": torch.stack(
+            [torch.stack((l.keys[:, :, -1], l.values[:, :, -1])) for l in cache.layers]
+        ).cpu(),
+    }
+
+
+def round_norm_like_hf(plan):
+    for macro in plan["macros"]:
+        for inst in macro["insts"]:
+            if inst["op"] == "norm_apply":
+                inst["attrs"]["stage_norm"] = True
+                macro["attrs"]["stage_norm"] = True
+    plan["norm_rounding"] = "bf16-before-gamma"
+
+
+@torch.inference_mode()
 def benchmark(args):
     device = torch.cuda.get_device_properties(0)
     model = AutoModelForCausalLM.from_pretrained(
@@ -129,7 +136,8 @@ def benchmark(args):
             plan = json.loads((args.load_plans / name).read_text())
             if (
                 plan["model"] != model_shape(model.config.to_dict())
-                or plan["batch"] != b
+                or plan.get("batch_placement", {}).get("logical_batch", plan["batch"])
+                != b
                 or plan["context"] != args.context
             ):
                 raise ValueError(
@@ -143,7 +151,16 @@ def benchmark(args):
                 costs=costs,
                 strategy=args.strategy,
                 allow_pdl=not args.no_pdl,
+                tile_batches=(
+                    [b, 8]
+                    if args.search_tile_batch
+                    else [args.tile_batch]
+                    if args.tile_batch
+                    else None
+                ),
             )
+        if args.hf_round_norm:
+            round_norm_like_hf(plan)
         if args.plans:
             args.plans.mkdir(parents=True, exist_ok=True)
             (args.plans / f"{args.model.name}-{b}.json").write_text(
@@ -155,7 +172,7 @@ def benchmark(args):
         if tracer:
             instrument(runner, tracer)
         runner.capture(ids[:, -1].to(device="cuda"))
-        edges = graph_edges(runner.graph)
+        edges = runner.captured_edges
         if edges["pdl"] != runner.edge_counts["pdl"]:
             raise ValueError(
                 f"Captured {edges['pdl']} PDL edges, planned {runner.edge_counts['pdl']}"
@@ -179,7 +196,7 @@ def benchmark(args):
                 [
                     torch.stack(
                         [
-                            runner.physical_cache[f"{kind}.{layer}"][:, :, -1]
+                            runner.physical_cache[f"{kind}.{layer}"][:b, :, -1]
                             for kind in ("k", "v")
                         ]
                     )
@@ -237,6 +254,8 @@ def benchmark(args):
             }
         result = dict(
             backend="warp-inst",
+            physical_batch=plan["batch"],
+            batch_placement=plan.get("batch_placement"),
             batch=b,
             context=args.context,
             model=args.model.name,
@@ -244,6 +263,7 @@ def benchmark(args):
             gpu_uuid=str(device.uuid),
             torch=torch.__version__,
             cuda=torch.version.cuda,
+            fixture_seed=args.fixture_seed,
             input_sha256=sha(ids),
             prefix_kv_sha256=ref["prefix_sha"],
             reference_logits_sha256=sha(ref["logits"]),
@@ -265,6 +285,33 @@ def benchmark(args):
             passed=all(s["passed"] for s in samples),
         )
         result["clock_state"] = clocks(device)
+        if args.full_reference:
+            full = full_reference(model, ids)
+            full_tokens = full["logits"].argmax(-1).tolist()
+            full_errors = errors(logits, full["logits"])
+            full_norm_errors = errors(norm, full["normalized"])
+            full_kv_errors = [
+                max(errors(a.permute(1, 0, 2, 3), h.permute(1, 0, 2, 3)))
+                for a, h in zip(current, full["kv"], strict=True)
+            ]
+            result["full_reference"] = {
+                "logits_sha256": sha(full["logits"]),
+                "greedy": full_tokens,
+                "top2": top2(full["logits"]),
+                "cached_matches": [
+                    x == y for x, y in zip(expected, full_tokens, strict=True)
+                ],
+                "candidate_matches": [
+                    x == y for x, y in zip(tokens, full_tokens, strict=True)
+                ],
+                "candidate_logits_relative_mae": full_errors,
+                "candidate_norm_relative_mae": full_norm_errors,
+                "candidate_cache_max_layer_relative_mae": max(full_kv_errors),
+                "passed": tokens == full_tokens
+                and max(full_errors) <= 0.10
+                and max(full_norm_errors) <= 0.05
+                and max(full_kv_errors) <= 0.10,
+            }
         if tracer:
             path = args.trace_dir / f"{args.model.name}-B{b}.tsv"
             result["profile_total_us"] = trace_summaries(runner, tracer, path)
@@ -304,6 +351,27 @@ if __name__ == "__main__":
         "--strategy", choices=("auto", "cuda", "atomic", "live_queue"), default="auto"
     )
     ap.add_argument("--no-pdl", action="store_true")
+    ap.add_argument(
+        "--full-reference",
+        action="store_true",
+        help="Also run HF on the entire prompt for all active rows",
+    )
+    ap.add_argument(
+        "--hf-round-norm",
+        action="store_true",
+        help="Select BF16 rounding before RMS gamma in emitted instructions",
+    )
+    tile = ap.add_mutually_exclusive_group()
+    tile.add_argument(
+        "--tile-batch",
+        type=int,
+        help="Use this physical tile for all requested active batch sizes",
+    )
+    tile.add_argument(
+        "--search-tile-batch",
+        action="store_true",
+        help="Cost exact and physical B8 tiles and select the less costly plan",
+    )
     ap.add_argument("--output", type=Path, required=True)
     args = ap.parse_args()
     if args.warmup < 0 or args.repeats <= 0:

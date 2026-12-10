@@ -1,6 +1,8 @@
 """Bind a compiled warp-instruction program to checkpoint tensors and a CUDA graph."""
 
 from collections import Counter
+import ctypes
+import ctypes.util
 from functools import partial
 import hashlib
 import json
@@ -23,6 +25,26 @@ DTYPES = {
     "i64": torch.int64,
     "i32": torch.int32,
 }
+
+
+def graph_edges(graph):
+    # CUDA 13 cudaGraphEdgeData has from_port, to_port, type and five reserved bytes.
+    cudart = ctypes.CDLL(ctypes.util.find_library("cudart"))
+    get_edges = cudart.cudaGraphGetEdges
+    get_edges.argtypes = [ctypes.c_void_p] * 4 + [ctypes.POINTER(ctypes.c_size_t)]
+    count = ctypes.c_size_t()
+    ptr = graph.raw_cuda_graph()
+    rc = get_edges(ptr, None, None, None, ctypes.byref(count))
+    if rc:
+        raise RuntimeError(f"CUDA graph edge query returned {rc}")
+    if count.value == 0:
+        return {"total": 0, "pdl": 0}
+    src, dst = ((ctypes.c_void_p * count.value)() for _ in range(2))
+    edges = ((ctypes.c_ubyte * 8) * count.value)()
+    rc = get_edges(ptr, src, dst, edges, ctypes.byref(count))
+    if rc:
+        raise RuntimeError(f"CUDA graph edge read returned {rc}")
+    return {"total": count.value, "pdl": sum(e[0] == 1 and e[2] == 1 for e in edges)}
 
 
 def lane_weight(weights, gated):
@@ -48,6 +70,8 @@ def lane_weight(weights, gated):
 
 
 def macro_provider(macro):
+    if macro["kind"] == "lane":
+        return "lane"
     if macro["kind"] == "retire_norm":
         return "retire"
     if macro["kind"] in ("dense", "dense_reduce", "dense_epilogue"):
@@ -57,18 +81,27 @@ def macro_provider(macro):
     return "donor"
 
 
-class CompiledDecode:
-    """Run graph boundaries in the supplied topological order; all values have SSA names."""
+class CompiledProgram:
+    """Bind external tensors by SSA or binding name, then capture the compiled macro order."""
 
     @torch.inference_mode()
-    def __init__(self, plan, model, seeded_kv):
+    def __init__(self, plan, bindings, device=None):
         self.plan = plan
-        self.device = model.model.embed_tokens.weight.device
         self.batch, self.context = plan["batch"], plan["context"]
+        self.model_shape = plan.get("model", {})
+        self.macros = plan["macros"]
+        if device is None:
+            device = next(
+                (t.device for t in bindings.values()),
+                torch.device("cuda", torch.cuda.current_device()),
+            )
+        self.device = torch.device(device)
+        if self.device.type != "cuda":
+            raise ValueError("Compiled programs require CUDA tensor bindings")
+        if self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.buffers = {}
         self.calls = []
-        self.physical_cache = {}
-        self.model_shape = plan["model"]
         self.order = []
         self.edge_counts = Counter()
         self.weights = []
@@ -76,73 +109,78 @@ class CompiledDecode:
         self.plan_sha = hashlib.sha256(
             json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        if self.device.type != "cuda" or model.dtype != torch.bfloat16:
-            raise ValueError("Expected a BF16 CUDA checkpoint")
-        if len(seeded_kv) != self.model_shape["layers"]:
-            raise ValueError("Seed cache does not match compiled layer count")
-        self.macros = plan["macros"]
-        self._bind_values(model, seeded_kv)
-        self._bind_calls()
+        indexes = {m["id"]: i for i, m in enumerate(self.macros)}
+        for transfer in plan.get("transfers", []):
+            before, after = transfer.get("from_macro"), transfer.get("to_macro")
+            if (
+                before is not None
+                and after is not None
+                and indexes[before] > indexes[after]
+            ):
+                raise ValueError(f"Consumer precedes producer of {transfer['operand']}")
+        self._bind_values(bindings)
+        if 1 < self.batch < 8:
+            for macro in self.macros:
+                if not macro["attrs"].get("padding_initialized"):
+                    continue
+                for name in macro["outputs"]:
+                    value = plan["values"][name]
+                    if value.get("layout") == "mma-B":
+                        t = self.buffers[name]
+                        t.view(t.shape[-1] // 16, 8, 4, 2, 2)[:, self.batch :].zero_()
+        with torch.cuda.device(self.device):
+            self._bind_calls()
         self.outputs = {
             role: self.buffers[name] for role, name in plan["outputs"].items()
         }
 
-    def _bind_values(self, model, seeded_kv):
+    def _bind_values(self, bindings):
         values = self.plan["values"]
-        required = {
-            n for macro in self.macros for n in (*macro["inputs"], *macro["outputs"])
-        }
+        required = {n for m in self.macros for n in (*m["inputs"], *m["outputs"])}
         required.update(self.plan["outputs"].values())
-        position = torch.tensor([[self.context - 1]], device=self.device)
-        cos, sin = model.model.rotary_emb(model.model.embed_tokens.weight, position)
-        self.ids = torch.empty(self.batch, dtype=torch.int64, device=self.device)
-        bound = {
-            "cos": cos.flatten().contiguous(),
-            "sin": sin.flatten().contiguous(),
-            "ids": self.ids,
-        }
+        resolving = set()
 
         def resolve(name):
             if name in self.buffers:
                 return self.buffers[name]
+            if name in resolving:
+                raise ValueError(f"Cyclic alias at {name}")
+            resolving.add(name)
             value = values[name]
             shape = tuple(value.get("physical_shape", value["shape"]))
             dtype = DTYPES[value["dtype"]]
-            binding = value.get("binding")
+            external = bindings.get(name, bindings.get(value.get("binding")))
             if "alias_of" in value:
                 tensor = resolve(value["alias_of"])
-            elif value["role"] == "weight":
-                tensor = model.get_parameter(binding)
-            elif value["role"] == "cache":
-                prefix, layer = binding.split(".")
-                layer = int(layer)
-                source = seeded_kv[layer][{"k": 0, "v": 1}[prefix]]
-                if tuple(source.shape) != (
-                    self.batch,
-                    self.model_shape["kv_heads"],
-                    self.context - 1,
-                    self.model_shape["head_dim"],
-                ):
-                    raise ValueError(f"Wrong cache shape for {binding}")
-                tensor = torch.empty(shape, device=self.device, dtype=dtype)
-                tensor[:, :, :-1].copy_(source)
-                self.physical_cache[binding] = tensor
-            elif binding in bound:
-                tensor = bound[binding]
+                if external is not None and tensor.data_ptr() != external.data_ptr():
+                    raise ValueError(
+                        f"Binding conflicts with a required alias at {name}"
+                    )
+            elif external is not None:
+                tensor = external
+            elif value["role"] in ("input", "weight", "cache"):
+                raise ValueError(f"Missing external tensor for {name}")
             else:
-                tensor = torch.empty(shape, dtype=dtype, device=self.device)
-            if tensor.dtype != dtype or tuple(tensor.shape) != shape:
+                tensor = torch.empty(shape, device=self.device, dtype=dtype)
+            if (
+                tensor.device != self.device
+                or tensor.dtype != dtype
+                or tuple(tensor.shape) != shape
+                or not tensor.is_contiguous()
+            ):
                 raise ValueError(
-                    f"Invalid physical binding for {name}: {tuple(tensor.shape)} vs {shape}"
+                    f"Expected contiguous {name} {shape} {dtype} on {self.device}, "
+                    f"got {tuple(tensor.shape)} {tensor.dtype} on {tensor.device}"
                 )
             self.buffers[name] = tensor
+            resolving.remove(name)
             return tensor
 
         for name in required:
             resolve(name)
 
     def _bind_calls(self):
-        grouped = {"dense": [], "donor": [], "misc": [], "retire": []}
+        grouped = {"dense": [], "donor": [], "misc": [], "retire": [], "lane": []}
         for macro in self.macros:
             grouped[macro_provider(macro)].append(macro)
         libraries = {}
@@ -163,6 +201,12 @@ class CompiledDecode:
 
             libraries["retire"] = compile_many(
                 grouped["retire"], self.model_shape, self.batch, self.context
+            )
+        if grouped["lane"]:
+            from inst_lane import compile_many
+
+            libraries["lane"] = compile_many(
+                grouped["lane"], self.model_shape, self.batch, self.context
             )
         specs = {}
         parts = {}
@@ -188,7 +232,9 @@ class CompiledDecode:
         self.dense_lib = (
             inst_dense.compile_many(lists, instruction_lists=lists) if lists else None
         )
-        self.libraries = {**libraries, "dense": self.dense_lib}
+        self.libraries = dict(libraries)
+        if self.dense_lib is not None:
+            self.libraries["dense"] = self.dense_lib
         codec = packed.build_library() if lists else None
         complete = set()
         for macro in self.macros:
@@ -246,12 +292,13 @@ class CompiledDecode:
                     None if split else outputs[0],
                     outputs[0] if split else None,
                     None if split or len(data) == 1 else data[1],
+                    outputs[1] if spec.argmax_pairs else None,
                 )
             )
 
-    def _project(self, spec, weight, x, y, partial_out, residual, stream):
+    def _project(self, spec, weight, x, y, partial_out, residual, pairs, stream):
         self.dense_lib.project(
-            spec, weight, x, y, partial=partial_out, residual=residual
+            spec, weight, x, y, partial=partial_out, residual=residual, pairs=pairs
         )
 
     def _reduce(self, spec, partial_out, y, residual, stream):
@@ -261,27 +308,83 @@ class CompiledDecode:
         self.dense_lib.epilogue(spec, rounded, output, residual=residual)
 
     def execute(self):
-        stream = torch.cuda.current_stream(self.device).cuda_stream
-        for call in self.calls:
-            call(stream)
+        with torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device).cuda_stream
+            for call in self.calls:
+                call(stream)
 
     @torch.inference_mode()
-    def capture(self, ids):
+    def capture(self):
         if self.graph is not None:
             raise RuntimeError("Program already captured")
-        self.ids.copy_(ids)
-        self.execute()
-        torch.cuda.synchronize(self.device)
-        self.graph = torch.cuda.CUDAGraph(keep_graph=True)
-        with torch.cuda.graph(self.graph):
+        with torch.cuda.device(self.device):
             self.execute()
-        self.graph.replay()
+            torch.cuda.synchronize(self.device)
+            self.graph = torch.cuda.CUDAGraph(keep_graph=True)
+            with torch.cuda.graph(self.graph):
+                self.execute()
+            self.captured_edges = graph_edges(self.graph)
+            if self.captured_edges["pdl"] != self.edge_counts["pdl"]:
+                raise RuntimeError(
+                    f"Captured {self.captured_edges['pdl']} PDL edges, expected {self.edge_counts['pdl']}"
+                )
+            self.graph.replay()
 
     @torch.inference_mode()
-    def run(self, ids):
+    def run(self):
         if self.graph is None:
-            self.capture(ids)
+            self.capture()
         else:
-            self.ids.copy_(ids)
             self.graph.replay()
         return self.outputs
+
+
+class CompiledDecode(CompiledProgram):
+    """Hugging Face checkpoint and prefilled K/V adapter for the generic CUDA runner."""
+
+    @torch.inference_mode()
+    def __init__(self, plan, model, seeded_kv):
+        device = model.model.embed_tokens.weight.device
+        if device.type != "cuda" or model.dtype != torch.bfloat16:
+            raise ValueError("Expected a BF16 CUDA checkpoint")
+        if len(seeded_kv) != plan["model"]["layers"]:
+            raise ValueError("Seed cache does not match compiled layer count")
+        b, context = plan["batch"], plan["context"]
+        self.active_batch = plan.get("batch_placement", {}).get("logical_batch", b)
+        self.ids = torch.zeros(b, dtype=torch.long, device=device)
+        position = torch.tensor([[context - 1]], device=device)
+        cos, sin = model.model.rotary_emb(model.model.embed_tokens.weight, position)
+        bindings = {
+            "ids": self.ids,
+            "cos": cos.flatten().contiguous(),
+            "sin": sin.flatten().contiguous(),
+        }
+        self.physical_cache = {}
+        for value in plan["values"].values():
+            name = value.get("binding")
+            if value["role"] == "weight":
+                bindings[name] = model.get_parameter(name)
+            elif value["role"] == "cache":
+                prefix, layer = name.split(".")
+                source = seeded_kv[int(layer)][{"k": 0, "v": 1}[prefix]]
+                cache = torch.empty(
+                    value["shape"], device=device, dtype=DTYPES[value["dtype"]]
+                )
+                if tuple(source.shape) != tuple(
+                    cache[: self.active_batch, :, :-1].shape
+                ):
+                    raise ValueError(f"Wrong prefix shape for {name}")
+                cache[: self.active_batch, :, :-1].copy_(source)
+                cache[self.active_batch :, :, :-1].zero_()
+                bindings[name] = self.physical_cache[name] = cache
+        super().__init__(plan, bindings, device)
+        self.outputs = {k: t[: self.active_batch] for k, t in self.outputs.items()}
+
+    def capture(self, ids=None):
+        if ids is not None:
+            self.ids[: self.active_batch].copy_(ids)
+        super().capture()
+
+    def run(self, ids):
+        self.ids[: self.active_batch].copy_(ids)
+        return super().run()
