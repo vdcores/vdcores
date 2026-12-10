@@ -18,7 +18,7 @@
 | `rope_q, rope_kv` | `q[B,Q,D]` and both cache aliases. Fused attention reads the current token locally while publishing its cache slot. |
 | `attn_online` | FP32 unnormalized exponentials `[B,Q,C,Z,T]` and maximum/denominator `[B,Q,C,Z,2]`. Standalone PV exports FP32 numerators `[B,Q,C,Z,D]`. Set `state_slices=True` for merge. |
 | `attn_pv` | A CTA merges its Z states in shared memory. FP32 numerators `[B,Q,C,D]` and maximum/denominator `[B,Q,C,2]` cross to the merge. |
-| `attn_normalize`, `norm_apply` | Contiguous BF16 output or physical MMA-B operand words as selected by `out_layout`. Batches 2–7 allocate eight physical rows and pad them with zeros. |
+| `attn_normalize`, `norm_apply` | Contiguous BF16 output or physical MMA-B operand words as selected by `out_layout`. Batches 2–7 allocate eight physical rows and pad them with zeros. With `padding_initialized=True` the public runtime clears padded words once before capture. The producer then writes only active rows. `check_padding.py` verifies the full physical buffer, external bindings and an actual MMA reader for every intermediate batch. |
 
 ### Reproduce the production comparison
 

@@ -152,7 +152,7 @@ template<int C,int Z,int D,int X> __device__ void merge_slices(flashinfer::state
         st.merge(chunk.o,chunk.m,chunk.d);
     }
 }
-template<int B,int Q,int D,int X,bool Fragments> __device__ void normalize(
+template<int B,int Q,int D,int X,bool Fragments,bool PaddingInitialized=false> __device__ void normalize(
         flashinfer::state_t<D/X>& st,BF* out,int row) {
     st.normalize();
     if constexpr (!Fragments) st.o.cast_store(out+size_t(row)*D+threadIdx.x*(D/X));
@@ -163,7 +163,7 @@ template<int B,int Q,int D,int X,bool Fragments> __device__ void normalize(
             int feature=head*D+threadIdx.x*(D/X)+i;
             *reinterpret_cast<__nv_bfloat162*>(out+b_offset<B>(b,feature))
                 =__floats2bfloat162_rn(st.o[i],st.o[i+1]);
-            if constexpr (B>1 && B<8) if(b==0) {
+            if constexpr (B>1 && B<8 && !PaddingInitialized) if(b==0) {
                 for(int j=B;j<8;++j)
                     *reinterpret_cast<unsigned*>(out+b_offset<B>(j,feature))=0;
             }

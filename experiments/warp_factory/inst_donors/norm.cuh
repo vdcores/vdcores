@@ -49,7 +49,7 @@ template<int H, int N> struct Norm {
         __syncthreads();
         return flashinfer::math::rsqrt(scratch[0]/float(H)+eps);
     }
-    template<int B,bool Fragments,bool StageNorm=false> __device__ void apply(const BF* gamma,float inv,BF* out,int b) {
+    template<int B,bool Fragments,bool StageNorm=false,bool PaddingInitialized=false> __device__ void apply(const BF* gamma,float inv,BF* out,int b) {
 #pragma unroll
         for(int r=0;r<rounds;++r) if(column(r)<H) {
             Vec w,y;
@@ -69,7 +69,7 @@ template<int H, int N> struct Norm {
                 for(int j=0;j<V;j+=2) {
                     const auto val=*reinterpret_cast<const __nv_bfloat162*>(&y[j]);
                     *reinterpret_cast<__nv_bfloat162*>(out+b_offset<B>(b,column(r)+j))=val;
-                    if constexpr (B>1 && B<8) if(b==0)
+                    if constexpr (B>1 && B<8 && !PaddingInitialized) if(b==0)
                         for(int empty=B;empty<8;++empty)
                             *reinterpret_cast<unsigned*>(out+b_offset<B>(empty,column(r)+j))=0;
                 }

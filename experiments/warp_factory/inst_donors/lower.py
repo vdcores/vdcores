@@ -32,8 +32,8 @@ def pointwise_instructions(macro):
         code.append(f"flashinfer::vec_t<BF,8> {regs[name]};{regs[name]}.load(p{index}+base);")
     arities={"silu":1,"mul":2,"residual_add":2}
     for pos,inst in enumerate(macro["insts"]):
-        if pos in macro["attrs"].get("await_tokens",()):
-            code.append("__syncwarp(__activemask());")
+        for source in macro["attrs"].get("await_sources",{}).get(str(pos),()):
+            code.append(f"wf_inst::await_completion<{source}>(threadIdx.x);")
         op=inst["op"]
         if op not in arities or len(inst["inputs"])!=arities[op] or len(inst["outputs"])!=1:
             raise ValueError(f"Unsupported pointwise instruction {inst}")
@@ -47,7 +47,7 @@ def pointwise_instructions(macro):
         expr=f"wf_inst::{op}({operands})"
         code += [f"flashinfer::vec_t<BF,8> {reg};","#pragma unroll",f"for(int i=0;i<8;++i) {reg}[i]={expr};"]
         if pos in macro["attrs"].get("publish_tokens",()):
-            code += ["#pragma unroll",f'for(int i=0;i<8;++i) asm volatile("" :: "h"(__bfloat16_as_ushort({reg}[i])) : "memory");']
+            code.append(f"wf_inst::publish_completion<{pos}>(&{reg}[0]);")
     for index,name in enumerate(macro["outputs"],len(macro["inputs"])):
         code.append(f"{regs[name]}.store(p{index}+base);")
     return code
@@ -74,12 +74,20 @@ def emit(macro, model, batch, context):
         check_operands(macro)
     if attrs.get("out_layout","row") not in ("row","mma-B"):
         raise ValueError(f"Unknown physical output layout for {k}")
-    H, D, Q, K = (model[n] for n in ("hidden","head_dim","heads","kv_heads"))
     S, B = int(context), int(batch)
-    if H != D*Q or Q%K or D not in (64,128) or not 1<=B<=8 or S<=0:
-        raise ValueError("Expected BF16 Llama decode dimensions")
+    if B<1:
+        raise ValueError("Batch must be positive")
+    if k.startswith(("norm","attn")) or k=="rope":
+        H, D, Q, K = (model[n] for n in ("hidden","head_dim","heads","kv_heads"))
+        if H != D*Q or Q%K or D not in (64,128) or B>8 or S<=0:
+            raise ValueError("Expected BF16 Llama decode dimensions")
+    padding=str(bool(attrs.get("padding_initialized",False))).lower()
     sig = ["BF*"]*(nin+nout)
     body = []
+    if k=="pointwise" and attrs.get("acquire"):
+        width=int(attrs["width"])
+        for idx in attrs["prefetch_args"]:
+            body.append(f'if((blockIdx.x*128+threadIdx.x)*8<{B*width}) asm volatile("prefetch.global.L2 [%0];" :: "l"(p{idx}+(blockIdx.x*128+threadIdx.x)*8) : "memory");')
     if attrs.get("acquire"):
         body.append("cudaGridDependencySynchronize();")
     if attrs.get("trigger"):
@@ -111,7 +119,7 @@ def emit(macro, model, batch, context):
                     "norm_load":f"a.load({'embedding_row' if embed else row});",
                     "norm_sumsq":"float sum=a.sumsq();",
                     "norm_reduce":f"float inv=a.reduce(sum,scratch,{eps});",
-                    "norm_apply":f"a.apply<{B},{str(fragments).lower()},{stage}>({gamma},inv,p{nin+nout-1},b);"}
+                    "norm_apply":f"a.apply<{B},{str(fragments).lower()},{stage},{padding}>({gamma},inv,p{nin+nout-1},b);"}
         for op in ops:
             body.append(statements[op])
             if embed and op=="norm_load":
@@ -138,7 +146,7 @@ def emit(macro, model, batch, context):
             body += [f"flashinfer::state_t<{D//32}> st;",
                      (f"merge_slices<{C},{Z},{D},32>(st,p0,p1,blockIdx.x);" if attrs.get("state_slices")
                       else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);"),
-                     f"normalize<{B},{Q},{D},32,{fragments}>(st,p2,blockIdx.x);"]
+                     f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]
         else:
             split=k!="attn_row"
             grid,block=f"dim3({Q//Y},{C if split else 1},{B})",f"dim3({X},{Y},{Z})"
@@ -172,9 +180,9 @@ def emit(macro, model, batch, context):
                         sig[-2:]=["float*","float*"]
                         body.append(f"a.publish(p{nin+nout-2},p{nin+nout-1});")
                     else:
-                        body.append(f"normalize<{B},{Q},{D},{X},{fragments}>(a.st,p{nin+nout-1},a.row);")
+                        body.append(f"normalize<{B},{Q},{D},{X},{fragments},{padding}>(a.st,p{nin+nout-1},a.row);")
     else:
-        width=int(attrs.get("width",model["hidden"] if k=="residual_add" else model["intermediate"]))
+        width=int(attrs["width"] if "width" in attrs else model["hidden" if k=="residual_add" else "intermediate"])
         n=128
         per=8
         grid,block=f"dim3({(B*width+n*per-1)//(n*per)})",f"dim3({n})"
@@ -187,7 +195,17 @@ def emit(macro, model, batch, context):
     content=f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
     content+=f'extern "C" int LAUNCH(void** ptr,cudaStream_t stream) {{\n'
     content+=f'void* args[{len(sig)}]; for(int i=0;i<{len(sig)};++i) args[i]=ptr+i;\n'
-    content+=f'return cudaLaunchKernel((const void*)KERNEL,{grid},{block},args,0,stream);\n}}\n'
+    if attrs.get("acquire"):
+        content+=f"""cudaLaunchAttribute attr{{}};
+attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
+attr.val.programmaticStreamSerializationAllowed=1;
+cudaLaunchConfig_t cfg{{}};
+cfg.gridDim={grid}; cfg.blockDim={block}; cfg.stream=stream; cfg.attrs=&attr; cfg.numAttrs=1;
+return cudaLaunchKernelExC(&cfg,(const void*)KERNEL,args);
+}}
+"""
+    else:
+        content+=f'return cudaLaunchKernel((const void*)KERNEL,{grid},{block},args,0,stream);\n}}\n'
     return content
 
 
