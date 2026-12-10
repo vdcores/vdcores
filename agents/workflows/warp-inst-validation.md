@@ -5,7 +5,7 @@ Use the same local Hugging Face snapshot, prefix-cache directory, token seed, ac
 Build the identical native dispatch used for the paired fixtures. The file includes both head dimensions and BLOAD variants.
 
 ```sh
-make pyext DAE_COMPUTE_OPS_FILE=experiments/warp_factory/inst-native-ops.txt
+make pyext DAE_COMPUTE_OPS_FILE=experiments/warp_factory/inst-native.ops
 ```
 
 Inside one approved `na run` allocation, set `SNAPSHOT` to a local model snapshot and `RUN_DIR` to a directory for receipts. The first process to materialize each input saves the shared 255-token BF16 K/V prefix. Both backends compare against one HF decode step using those exact bytes. Kernel compilation, checkpoint packing, prefill and graph capture occur outside the decode timer.
