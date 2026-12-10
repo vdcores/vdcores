@@ -1,0 +1,372 @@
+{
+  "1": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 8,
+      "stages": 1,
+      "mode": 1,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "2": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "3": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "4": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "5": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "6": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "7": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "8": {
+    "6144x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    },
+    "28672x4096": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 0
+    },
+    "4096x14336": {
+      "backend": "packed",
+      "warps": 4,
+      "splits": 8,
+      "stages": 1,
+      "mode": 0,
+      "stripe": 8
+    },
+    "128256x4096": {
+      "backend": "packed",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1,
+      "mode": 2,
+      "stripe": 8
+    }
+  },
+  "_recipe": {
+    "checkpoint": "unsloth/Meta-Llama-3.1-8B-Instruct@a2856192dd7c25b842431f39c179a6c2c2f627d1",
+    "context": 256,
+    "dtype": "bfloat16",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "measurements": "../llama/measurements.json#cases.fused-rope",
+    "tuning_evidence": "packed-layout-h100.json",
+    "actions": {
+      "embedding": "torch.index_select",
+      "input_and_post_attention_norm": "VDCores _rms_helper_one_row<4096,128>",
+      "qkv": "grouped projection, BF16 fragment delivery from shape override",
+      "position_and_cache": "BF16 split-half RoPE in the FlashInfer chunk CTA, current K/V published by a single chunk",
+      "attention": "pinned FlashInfer chunked compute_qk/update_local_state/merge",
+      "out_down": "BF16 projection output plus BF16 residual",
+      "gate_up": "paired Gate/Up weight rows, BF16 projection fragments and register SiLU*Up",
+      "dependency": "32 programmatic RMS-to-GateUp graph edges with immutable prefetch before acquire",
+      "head": "packed valid-vocabulary output projection, torch.argmax"
+    },
+    "args": [
+      "--backend",
+      "packed",
+      "--attention",
+      "fused-rope",
+      "--fuse-gate",
+      "--pdl",
+      "--context",
+      "256",
+      "--warmup",
+      "3",
+      "--repeats",
+      "11"
+    ],
+    "command": "na run python experiments/warp_factory/llama/bench.py --model \"$MODEL\" --backend packed --attention fused-rope --fuse-gate --pdl --tuning experiments/warp_factory/results/llama-layout-policy-h100.json --context 256 --warmup 3 --repeats 11 --output \"$RESULT\""
+  }
+}
