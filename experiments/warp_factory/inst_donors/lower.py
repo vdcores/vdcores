@@ -170,7 +170,7 @@ def emit(macro, model, batch, context):
                      f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]
         else:
             split = k != "attn_row" or clustered
-            if clustered and not C in (2,4,8,16):
+            if clustered and not 2 <= C <= 16:
                 raise ValueError("Attention requires two through sixteen CTAs per cluster")
             grid,block=f"dim3({Q//Y},{C if split else 1},{B})",f"dim3({X},{Y},{Z})"
             body += [f"using A=Attention<{Q},{K},{D},{S},{X},{Y},{Z},{T}>;",

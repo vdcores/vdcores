@@ -162,10 +162,19 @@ def internal_ok(edge, ids, choice, graph):
 
 def local_transport(macro, source_op, target_op):
     a = macro["attrs"]
-    if a.get("norm_ranks") and source_op == "norm_apply" and target_op == "load.activation.fragment":
+    if (
+        a.get("norm_ranks")
+        and source_op == "norm_apply"
+        and target_op == "load.activation.fragment"
+    ):
         return "cluster_barrier" if a["norm_ranks"] > 1 else "cta_shared_barrier"
-    if macro["kind"] == "norm" and a.get("norm_cluster", 1) > 1 and (
-        (source_op, target_op) in (("norm_sumsq", "norm_reduce"), ("norm_reduce", "norm_apply"))
+    if (
+        macro["kind"] == "norm"
+        and a.get("norm_cluster", 1) > 1
+        and (
+            (source_op, target_op)
+            in (("norm_sumsq", "norm_reduce"), ("norm_reduce", "norm_apply"))
+        )
     ):
         return "cluster_barrier"
     if (a.get("cluster_merge") and target_op == "attn_merge") or (

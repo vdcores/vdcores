@@ -82,12 +82,18 @@ def select(program, profile, sm):
         ):
             raise ValueError(f"Invalid {key} estimate")
     for rule in schedule.get("fuse_norm", {}).values():
-        if (not isinstance(rule, dict) or set(rule) - {"ranks", "credit_us", "reduction"}
-                or rule.get("ranks") not in (1, 2, 4, 8, 16)
-                or rule.get("reduction", "leader") not in ("leader", "each_warp")
-                or not isinstance(rule.get("credit_us"), (int, float))
-                or not math.isfinite(rule["credit_us"]) or rule["credit_us"] < 0):
-            raise ValueError("Invalid inline RMS reduction, cluster rank count or fusion credit")
+        if (
+            not isinstance(rule, dict)
+            or set(rule) - {"ranks", "credit_us", "reduction"}
+            or rule.get("ranks") not in (1, 2, 4, 8, 16)
+            or rule.get("reduction", "leader") not in ("leader", "each_warp")
+            or not isinstance(rule.get("credit_us"), (int, float))
+            or not math.isfinite(rule["credit_us"])
+            or rule["credit_us"] < 0
+        ):
+            raise ValueError(
+                "Invalid inline RMS reduction, cluster rank count or fusion credit"
+            )
     return schedule
 
 

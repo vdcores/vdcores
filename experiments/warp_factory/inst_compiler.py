@@ -336,7 +336,11 @@ def patterns(graph, match, indices):
                     padding_initialized=1 < b < 8 and ol == "mma-B",
                 )
                 cuts = ["row", "chunk", "scores"]
-                if graph.sm >= 90 and chunks in (2,4,8,16) and graph.schedule.get("cluster_attention"):
+                if (
+                    graph.sm >= 90
+                    and 2 <= chunks <= 16
+                    and graph.schedule.get("cluster_attention")
+                ):
                     cuts.append("cluster")
                 for cut in cuts:
                     key = f"attention/{key0}/{cut}/t{t}/{ol}"
@@ -579,32 +583,71 @@ def add_compound_choices(graph, candidates):
     # Compose normalization directly into the consumer of its rounded row.
     # All uses of that row must be inside the proposed instruction region.
     if graph.program["batch"] == 1 and graph.schedule.get("fuse_norm"):
-        norms = {nc.macros[0]["outputs"][0]:(nids,nc) for choices in n_by_input.values()
-                 for nids,nc in choices if nc.macros[0]["attrs"]["out_layout"]=="row"}
+        norms = {
+            nc.macros[0]["outputs"][0]: (nids, nc)
+            for choices in n_by_input.values()
+            for nids, nc in choices
+            if nc.macros[0]["attrs"]["out_layout"] == "row"
+        }
         fused_choices = []
         for ids, c in candidates:
             m = c.macros[0]
-            if len(c.macros)!=1 or m["kind"]!="dense" or m["inputs"][0] not in norms:
+            if (
+                len(c.macros) != 1
+                or m["kind"] != "dense"
+                or m["inputs"][0] not in norms
+            ):
                 continue
             a = m["attrs"]
             rules = graph.schedule["fuse_norm"]
             rule = rules.get(f"{a['rows']}x{a['cols']}", rules.get("*"))
             row = m["inputs"][0]
-            if (not rule or a["splits"]!=1 or a["residual"] or a["in_layout"]!="row"
-                    or row in graph.exports or set(graph.users[row])-set(ids)):
+            if (
+                not rule
+                or a["splits"] != 1
+                or a["residual"]
+                or a["in_layout"] != "row"
+                or row in graph.exports
+                or set(graph.users[row]) - set(ids)
+            ):
                 continue
-            nids,nc = norms[row]
+            nids, nc = norms[row]
             norm = nc.macros[0]
-            attrs = dict(a,norm_ranks=rule["ranks"],norm_eps=graph.program["model"].get("eps",1e-5),
-                         norm_reduction=rule.get("reduction","leader"),
-                         norm_round=norm["attrs"].get("stage_norm",False))
-            if attrs["rows"] // 16 % attrs["norm_ranks"] or attrs["cols"] > 8192:
+            attrs = dict(
+                a,
+                norm_ranks=rule["ranks"],
+                norm_eps=graph.program["model"].get("eps", 1e-5),
+                norm_reduction=rule.get("reduction", "leader"),
+                norm_round=norm["attrs"].get("stage_norm", False),
+            )
+            if (
+                attrs["rows"] // 16 % attrs["norm_ranks"]
+                or attrs["cols"] > 8192
+                or (attrs["norm_ranks"] > 1 and graph.sm < 90)
+            ):
                 continue
             spec = DenseSpec.from_attrs(attrs)
             insts = instruction_lists(spec)["dense"]
-            joint = macro("dense",insts,[norm["inputs"][0], *m["inputs"][1:], norm["inputs"][1]],m["outputs"],**attrs)
-            fused_choices.append((nids+ids,Choice(len(nids+ids), c.key+f"/norm-ranks{spec.norm_ranks}",
-                     max(.01,c.cost+nc.cost-rule["credit_us"]), [joint],reads=nc.reads,writes=c.writes)))
+            joint = macro(
+                "dense",
+                insts,
+                [norm["inputs"][0], *m["inputs"][1:], norm["inputs"][1]],
+                m["outputs"],
+                **attrs,
+            )
+            fused_choices.append(
+                (
+                    nids + ids,
+                    Choice(
+                        len(nids + ids),
+                        c.key + f"/norm-ranks{spec.norm_ranks}",
+                        max(0.01, c.cost + nc.cost - rule["credit_us"]),
+                        [joint],
+                        reads=nc.reads,
+                        writes=c.writes,
+                    ),
+                )
+            )
         candidates.extend(fused_choices)
     expanded = []
     for ids, c in candidates:

@@ -134,6 +134,12 @@ def full_reference(model, ids):
 
 def round_norm_like_hf(plan):
     for macro in plan["macros"]:
+        if macro["kind"] == "dense" and macro["attrs"].get("norm_ranks"):
+            from llama.inst_dense import DenseSpec, instruction_lists
+
+            macro["attrs"]["norm_round"] = True
+            macro["insts"] = instruction_lists(DenseSpec.from_attrs(macro["attrs"]))["dense"]
+            continue
         for inst in macro["insts"]:
             if inst["op"] == "norm_apply":
                 inst["attrs"]["stage_norm"] = True

@@ -81,7 +81,9 @@ __device__ __forceinline__ uint2 load_b(const BF *activation, int k, int lane) {
 }
 
 __device__ __forceinline__ float4 mma(float4 c, uint4 a, uint2 b) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+    // MMA is a warp collective even when only one output column is live.
+    // Keep it at the uniform issue site across divergent sparse-weight repairs.
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         : "+f"(c.x), "+f"(c.y), "+f"(c.z), "+f"(c.w)
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));

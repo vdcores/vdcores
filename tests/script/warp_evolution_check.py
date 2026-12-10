@@ -4,12 +4,14 @@ import json
 import sys
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 WF = Path(__file__).resolve().parents[2] / "experiments/warp_factory"
 sys.path.insert(0, str(WF))
 
+from inst_bench import round_norm_like_hf
 from inst_compiler import compile_program
-from inst_evolve import evaluate, observation, propose
+from inst_evolve import evaluate, observation, propose, run_stage
 from inst_ir import llama_program
 from inst_partition_check import scattered_order, transform
 from inst_tune import profile
@@ -69,6 +71,24 @@ def check_selection():
     assert [key for key, score in scores.items() if score["qualified"]] == ["faster"]
 
 
+def check_failed_reference():
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        script = folder / "failed_reference.py"
+        script.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "Path(sys.argv[-1]).write_text('[{\"passed\": false}]')\nraise SystemExit(1)\n"
+        )
+        receipt = folder / "observe.json"
+        assert run_stage(script, [], receipt, accept_failed_reference=True) == [
+            {"passed": False}
+        ]
+        script.unlink()
+        assert run_stage(script, [], receipt, accept_failed_reference=True) == [
+            {"passed": False}
+        ]
+
+
 def check_fusion():
     cfg = dict(
         hidden_size=2048,
@@ -105,6 +125,10 @@ def check_fusion():
         t["transport"] == "cta_shared_barrier" and t["mapping"] == "gather"
         for t in plan["transfers"]
     )
+    checked = deepcopy(plan)
+    round_norm_like_hf(checked)
+    inline = [m for m in checked["macros"] if m["attrs"].get("norm_ranks")]
+    assert inline and all(m["attrs"]["norm_round"] for m in inline)
     # Exposing a normalized row prevents the compiler from eliding its publication.
     external = deepcopy(ir)
     for op in external["instructions"]:
@@ -116,4 +140,5 @@ def check_fusion():
 
 if __name__ == "__main__":
     check_selection()
+    check_failed_reference()
     check_fusion()

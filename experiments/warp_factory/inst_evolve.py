@@ -92,6 +92,7 @@ def observation(report, plan, trace):
         idle_us=timeline["idle_us"],
         overlap_us=timeline["concurrent_kernel_us"],
         pdl_edges=len(edges),
+        passed=report.get("passed", True),
         overlap_by_connection=overlap_by_connection,
         overlapping_pdl_edges=sum(e["overlap_us"] > 0 for e in edges),
         macro_count=report["macro_count"],
@@ -205,12 +206,13 @@ def evaluate(report, gain_us):
     return scores
 
 
-def run_stage(script, arguments, path):
+def run_stage(script, arguments, path, *, accept_failed_reference=False):
     if path.exists():  # Only atomically published successful stages are resumable.
         return read_json(path)
     tmp = path.with_name("pending-" + path.name)
+    tmp.unlink(missing_ok=True)
     with path.with_name(path.name + ".log").open("w") as log:
-        subprocess.run(
+        result = subprocess.run(
             [
                 sys.executable,
                 str(HERE / script),
@@ -220,14 +222,24 @@ def run_stage(script, arguments, path):
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
-            check=True,
+            check=False,
+        )
+    if result.returncode and not (
+        accept_failed_reference and result.returncode == 1 and tmp.exists()
+    ):
+        raise RuntimeError(
+            f"{script} exited with code {result.returncode}. See {log.name}"
         )
     report = read_json(tmp)
+    if result.returncode and not (
+        len(report) == 1 and report[0].get("passed") is False
+    ):
+        raise RuntimeError(f"Incomplete reference check. See {log.name}")
     tmp.replace(path)
     return report
 
 
-def bench(args, directory, selected, ir, sm, seed):
+def bench(args, directory, selected, ir, sm, seed, *, accept_failed_reference=False):
     directory.mkdir(parents=True, exist_ok=True)
     schedule = directory / "schedule.json"
     save(schedule, profile(ir, selected, sm))
@@ -257,6 +269,7 @@ def bench(args, directory, selected, ir, sm, seed):
             2,
         ],
         directory / "observe.json",
+        accept_failed_reference=accept_failed_reference,
     )[0]
     plan = read_json(directory / f"{args.model.name}-{args.batch}.json")
     return observation(
@@ -307,6 +320,60 @@ def source_fingerprint():
     )
 
 
+def register(catalog, groups):
+    for group in groups:
+        key = group["id"]
+        if key in catalog and catalog[key] != group:
+            raise ValueError(f"Use a new approach ID for a changed strategy: {key}")
+        if (
+            not group["roles"]
+            or not group["variants"]
+            or not all(
+                isinstance(group[field], str) and group[field]
+                for field in ("id", "signal", "approach", "tradeoff")
+            )
+        ):
+            raise ValueError(f"Incomplete proposal family {key}")
+        catalog[key] = group
+
+
+def call_proposer(args, directory, state, observed, ir):
+    path = directory / "suggestions.json"
+    if not path.exists():
+        program = args.run_dir / "program.json"
+        if not program.exists():
+            save(program, ir)
+        request = directory / "proposer-input.json"
+        save(
+            request,
+            dict(
+                observation=observed,
+                incumbent=state["selected"],
+                history=state["iterations"],
+                catalog=state["catalog"],
+                program=str(program.resolve()),
+                plan=str(
+                    (directory / f"{args.model.name}-{args.batch}.json").resolve()
+                ),
+                trace=str(
+                    (directory / f"{args.model.name}-B{args.batch}.tsv").resolve()
+                ),
+            ),
+        )
+        with (directory / "proposer.log").open("w") as log:
+            result = subprocess.run(
+                [str(args.proposer.resolve()), str(request.resolve())],
+                stdout=subprocess.PIPE,
+                stderr=log,
+                check=True,
+                text=True,
+            )
+        groups = json.loads(result.stdout)
+        register(dict(state["catalog"]), groups)
+        save(path, groups)
+    register(state["catalog"], read_json(path))
+
+
 def evolve(args):
     import torch
 
@@ -342,6 +409,9 @@ def evolve(args):
         width=args.width,
         source=source_fingerprint(),
         initial_sha=digest(initial),
+        proposer_sha=hashlib.sha256(args.proposer.read_bytes()).hexdigest()
+        if args.proposer
+        else None,
     )
     if state and state["config"] != config:
         raise ValueError(
@@ -353,17 +423,16 @@ def evolve(args):
         )
     if str(gpu.uuid) not in state.setdefault("devices", []):
         state["devices"].append(str(gpu.uuid))
-    for group in catalog:
-        key = group["id"]
-        if key in state["catalog"] and state["catalog"][key] != group:
-            raise ValueError(f"Use a new approach ID for a changed strategy: {key}")
-        state["catalog"][key] = group
+    register(state["catalog"], catalog)
     save(path, state)
     for index in range(len(state["iterations"]), args.iterations):
         directory = args.run_dir / f"round-{index + 1:03}"
         seed, order = args.seed + 2 * index, args.order_seed + 2 * index
         selected = state["selected"]
         observed = bench(args, directory, selected, ir, sm, seed)
+        if args.proposer:
+            call_proposer(args, directory, state, observed, ir)
+            save(path, state)
         context = directory / "context.json"
         if context.exists():
             pending = read_json(context)
@@ -423,34 +492,51 @@ def evolve(args):
         )
         save(path, state)
         print(f"Round {index + 1} confirmed {promoted}.", flush=True)
-    directory = args.run_dir / ("qualification-" + digest(state["selected"])[:12])
+    previous = state.get("accepted", initial)
+    if state.get("qualification") and state["selected"] == previous:
+        save(args.run_dir / "profile.json", profile(ir, previous, sm))
+        publish(args.run_dir, state)
+        return
+    comparison = digest([previous, state["selected"]])[:12]
+    directory = args.run_dir / ("qualification-" + comparison)
     directory.mkdir(parents=True, exist_ok=True)
     checks = {}
     for holdout in range(2):
         # Keep held-out prompts and replay orders disjoint from all search rounds.
         seed = args.seed + 1000000 + holdout
         order = args.order_seed + 1000000 + holdout
-        proposals = {"incumbent": initial, "selected": state["selected"]}
+        proposals = {"incumbent": previous, "selected": state["selected"]}
         report = measure(
             args, directory, f"holdout-{holdout}", proposals, seed, order, args.holdout
         )
         checks[str(holdout)] = dict(
             seed=seed,
             order_seed=order,
-            initial_ms=report["cases"]["incumbent"]["median_ms"],
+            control_ms=report["cases"]["incumbent"]["median_ms"],
             gpu_uuid=report["gpu_uuid"],
             **evaluate(report, args.minimum_gain_us)["selected"],
         )
-    final = bench(args, directory, state["selected"], ir, sm, args.seed + 1000000)
-    improved = all(c["qualified"] for c in checks.values())
-    accepted = state["selected"] if improved else initial
+    final = bench(
+        args,
+        directory,
+        state["selected"],
+        ir,
+        sm,
+        args.seed + 1000000,
+        accept_failed_reference=True,
+    )
+    improved = final["passed"] and all(c["qualified"] for c in checks.values())
+    accepted = state["selected"] if improved else previous
     state["qualification"] = dict(
+        control=previous,
+        tested=state["selected"],
         holdouts=checks,
         observed=final,
         confirmed_improvement=improved,
         accepted_sha=digest(accepted),
         directory=directory.name,
     )
+    state["accepted"] = state["selected"] = accepted
     save(path, state)
     save(args.run_dir / "profile.json", profile(ir, accepted, sm))
     publish(args.run_dir, state)
@@ -501,13 +587,13 @@ def publish(directory, state):
     lines.extend(
         [
             "",
-            "| Held-out seed | Initial ms | Selected ms | Paired gain, µs | 95% lower bound, µs |",
+            "| Held-out seed | Control ms | Selected ms | Paired gain, µs | 95% lower bound, µs |",
             "|---:|---:|---:|---:|---:|",
         ]
     )
     for c in state["qualification"]["holdouts"].values():
         lines.append(
-            f"| {c['seed']} | {c['initial_ms']:.5f} | {c.get('median_ms', float('nan')):.5f} | {c.get('gain_us', 0):+.2f} | {c.get('lower95_us', 0):+.2f} |"
+            f"| {c['seed']} | {c.get('control_ms', c.get('initial_ms')):.5f} | {c.get('median_ms', float('nan')):.5f} | {c.get('gain_us', 0):+.2f} | {c.get('lower95_us', 0):+.2f} |"
         )
     lines.append("")
     path = directory / "report.md"
@@ -522,6 +608,11 @@ if __name__ == "__main__":
     p.add_argument("--prefix-cache-dir", type=Path, required=True)
     p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--start-profile", type=Path)
+    p.add_argument(
+        "--proposer",
+        type=Path,
+        help="Executable receiving an observation JSON path and returning a JSON array of proposal families on stdout",
+    )
     p.add_argument(
         "--catalog",
         type=Path,

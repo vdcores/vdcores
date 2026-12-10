@@ -282,7 +282,7 @@ class CompiledProgram:
                 if self.plan["values"][n]["role"] != "weight"
             ]
             # The two preparation permutations depend only on the operands and the compiled warp width.
-            gamma=weights.pop() if spec.norm_ranks else None
+            gamma = weights.pop() if spec.norm_ranks else None
             lane = lane_weight(weights, spec.gated)
             encoded = packed_packet.prepare_from_dense(
                 codec, lane, min(spec.warps, 8), lane_repair=True
@@ -307,7 +307,14 @@ class CompiledProgram:
 
     def _project(self, spec, weight, x, y, partial_out, residual, pairs, gamma, stream):
         self.dense_lib.project(
-            spec, weight, x, y, partial=partial_out, residual=residual, pairs=pairs, gamma=gamma
+            spec,
+            weight,
+            x,
+            y,
+            partial=partial_out,
+            residual=residual,
+            pairs=pairs,
+            gamma=gamma,
         )
 
     def _reduce(self, spec, partial_out, y, residual, stream):
