@@ -1,0 +1,380 @@
+{
+  "1": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t8-split",
+      "gate_stages": 8,
+      "gate_b_fragments": false,
+      "norm_fragments": "none",
+      "fp32_norm": true
+    }
+  },
+  "2": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t8-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "none",
+      "fp32_norm": true
+    }
+  },
+  "3": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t8-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "none",
+      "fp32_norm": true
+    }
+  },
+  "4": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t8-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "none",
+      "fp32_norm": true
+    }
+  },
+  "5": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t16-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "none",
+      "fp32_norm": true
+    }
+  },
+  "6": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t16-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "gate",
+      "fp32_norm": true
+    }
+  },
+  "7": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "gate_by_layer": {},
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t16-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "gate",
+      "fp32_norm": true
+    }
+  },
+  "8": {
+    "6144x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "28672x4096": {
+      "backend": "packet",
+      "warps": 4,
+      "splits": 1,
+      "stages": 1
+    },
+    "4096x14336": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 2,
+      "stages": 1
+    },
+    "128256x4096": {
+      "backend": "packet",
+      "warps": 8,
+      "splits": 1,
+      "stages": 1
+    },
+    "gate_by_layer": {},
+    "graph": {
+      "backend": "packed",
+      "lane_repair": true,
+      "argmax_chunk": 1024,
+      "fuse_gate": true,
+      "pdl": true,
+      "norm_threads": 256,
+      "stage_norm": false,
+      "attention": "fused-rope",
+      "attention_shape": "x16y4z4t16-split",
+      "gate_stages": 8,
+      "gate_b_fragments": true,
+      "norm_fragments": "gate",
+      "fp32_norm": true
+    }
+  }
+}

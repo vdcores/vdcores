@@ -47,10 +47,10 @@ __device__ __forceinline__ void partition_span(PartitionedView v, const unsigned
     }
 }
 
-template <int Warps, int Stages, bool BLayout>
+template <int Warps, int Stages, bool BLayout, bool Last>
 __global__ void partitioned_project(PartitionedView w, const unsigned *input, BF *out,
                                     float *partial, const BF *residual, int rows, int cols,
-                                    int batch) {
+                                    int batch, int *counters) {
     int tile = blockIdx.x, part = blockIdx.y, parts = gridDim.y;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned *x = input + (lane / 4 < batch ? lane / 4 : 0) * (cols / 2) + lane % 4;
@@ -84,6 +84,23 @@ __global__ void partitioned_project(PartitionedView w, const unsigned *input, BF
         else {
             BF y = __float2bfloat16_rn(c[v]);
             out[offset] = residual ? __hadd(y, residual[offset]) : y;
+        }
+    }
+    if constexpr (Last) {
+        // Warp zero published the complete 16-row tile for this K split.
+        // Only the final participant collects. Earlier CTAs release their SM.
+        __syncwarp();
+        int finish = 0;
+        if (lane == 0) {
+            cuda::atomic_ref<int,cuda::thread_scope_device> count(counters[tile]);
+            finish = count.fetch_add(1,cuda::std::memory_order_acq_rel) == parts-1;
+            if (finish) count.store(0,cuda::std::memory_order_relaxed);
+        }
+        finish = __shfl_sync(0xffffffff,finish,0);
+        if (finish) {
+            __syncwarp();
+            for (int i=lane; i<batch*16; i+=32)
+                collect_one(partial,out,residual,rows*batch,parts,(i/16)*rows+tile*16+i%16);
         }
     }
 }

@@ -1,10 +1,13 @@
 // WarpFactory decode actions for the Hopper Llama-3.1-8B checkpoint.
-#include "dae/queue.cuh"
 #include "dae/virtualcore.cuh"
+// The queue uses thread-role macros from virtualcore.cuh.
+#include "dae/queue.cuh"
 #include "packed.cuh"
+#include "packed_packet.cuh"
 #include "rotary.cuh"
 #include "task/rms_norm.cuh"
 #include <cooperative_groups.h>
+#include <cuda/atomic>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cute/arch/mma_sm80.hpp>
@@ -300,7 +303,9 @@ __global__ void gated(const BF *packed, BF *output, int width) {
     output[blockIdx.y * width + r] = gate_value(packed[r], packed[r + width]);
 }
 #include "gate_projection.cuh"
+#include "fixed_gate.cuh"
 #include "partitioned.cuh"
+#include "argmax.cuh"
 #include "persistent.cuh"
 } // namespace
 
@@ -357,6 +362,8 @@ extern "C" int wf_norm(const void *x, const void *w, void *y, int batch, float e
         norm<false><<<batch, 128, 0, s>>>((const BF *)x, (const BF *)w, (BF *)y, eps);
     return cudaGetLastError();
 }
+#include "rope_prefetch.cuh"
+
 extern "C" int wf_rope(const void *qkv, const void *cos, const void *sin, void *q, void *k, void *v,
                        int batch, int seq, cudaStream_t s) {
     rope_cache<<<dim3(QH + 2 * KV, batch), D, 0, s>>>(
@@ -446,12 +453,14 @@ extern "C" int wf_prefetch(void *spec, int blocks, cudaStream_t stream) {
 
 extern "C" int wf_partitioned(void *raw, const void *x, void *y, void *partial, const void *res,
                               int rows, int cols, int batch, int warps, int splits, int stages,
-                              int b_layout, cudaStream_t s) {
+                              int b_layout, int *counters, cudaStream_t s) {
     PartitionedView w = *static_cast<PartitionedView *>(raw);
     dim3 grid(rows / 16, splits);
+#define LAUNCH_PART(W, S, B, LAST)                                                                 \
+    partitioned_project<W, S, B, LAST><<<grid, 32 * W, 0, s>>>(                                    \
+        w, (const unsigned *)x, (BF *)y, (float *)partial, (const BF *)res, rows, cols, batch, counters)
 #define PROJECT_B(W, S, B)                                                                         \
-    partitioned_project<W, S, B><<<grid, 32 * W, 0, s>>>(                                          \
-        w, (const unsigned *)x, (BF *)y, (float *)partial, (const BF *)res, rows, cols, batch)
+    if (counters) { LAUNCH_PART(W, S, B, true); } else { LAUNCH_PART(W, S, B, false); }
 #define RUN(W, S)                                                                                  \
     if (b_layout) {                                                                                \
         PROJECT_B(W, S, true);                                                                     \
@@ -473,8 +482,9 @@ extern "C" int wf_partitioned(void *raw, const void *x, void *y, void *partial, 
 #undef SELECT
 #undef RUN
 #undef PROJECT_B
+#undef LAUNCH_PART
     auto e = cudaGetLastError();
-    if (e != cudaSuccess || splits == 1)
+    if (e != cudaSuccess || splits == 1 || counters)
         return e;
     int count = batch * rows;
     collect<<<(count + 255) / 256, 256, 0, s>>>((const float *)partial, (BF *)y, (const BF *)res,
@@ -539,15 +549,16 @@ extern "C" int wf_collect_norm(const void *partial, const void *residual, const 
     return cudaGetLastError();
 }
 namespace {
-template <bool Trigger, bool Stage>
-__global__ __launch_bounds__(128) void fixed_norm(const BF *x, const BF *w, BF *y, float eps) {
+template <bool Trigger, bool Stage, bool PackedB=false>
+__global__ __launch_bounds__(128) void fixed_norm(const BF *x, const BF *w, BF *y, float eps,int batch) {
     // This launch really is one fixed 128-thread CTA per row. Propagating the
     // bound lets nvcc fully unroll the original helper's 16 dependent BF16 FMAs.
     __builtin_assume(threadIdx.x < 128);
     if constexpr (Trigger)
         cudaTriggerProgrammaticLaunchCompletion();
     __shared__ float sums[4];
-    const BF *row = x + blockIdx.x * H;
+    int token = PackedB && blockIdx.x >= batch ? 0 : blockIdx.x;
+    const BF *row = x + token * H;
     if constexpr (Stage) {
         __shared__ __align__(16) BF local_x[H], local_w[H];
 #pragma unroll
@@ -557,8 +568,20 @@ __global__ __launch_bounds__(128) void fixed_norm(const BF *x, const BF *w, BF *
             reinterpret_cast<uint4 *>(local_w)[i] = reinterpret_cast<const uint4 *>(w)[i];
         }
         __syncthreads();
-        _rms_helper_one_row<H, 128>(local_w, local_x, y + blockIdx.x * H, sums,
-                                    __float2bfloat16_rn(eps));
+        BF* dest=PackedB ? local_x : y + blockIdx.x*H;
+        _rms_helper_one_row<H, 128>(local_w, local_x, dest, sums, __float2bfloat16_rn(eps));
+        if constexpr(PackedB) {
+            __syncthreads();
+            int width=gridDim.x==1 ? 4 : 32;
+            auto words=reinterpret_cast<const unsigned*>(local_x);
+            auto block=reinterpret_cast<uint2*>(y)+blockIdx.x*4;
+#pragma unroll
+            for(int j=0;j<H/(4*128);++j) {
+                int i=threadIdx.x+j*128;
+                int pair=i%4,k=i/4;
+                block[k*width+pair]=make_uint2(words[k*8+pair],words[k*8+pair+4]);
+            }
+        }
     } else {
         _rms_helper_one_row<H, 128>(w, row, y + blockIdx.x * H, sums, __float2bfloat16_rn(eps));
     }
@@ -567,7 +590,13 @@ __global__ __launch_bounds__(128) void fixed_norm(const BF *x, const BF *w, BF *
 extern "C" int wf_fixed_norm(const void *x, const void *w, void *y, int batch, float eps,
                              int trigger, int stage, cudaStream_t s) {
 #define NORM(T, S)                                                                                 \
-    fixed_norm<T, S><<<batch, 128, 0, s>>>((const BF *)x, (const BF *)w, (BF *)y, eps)
+    fixed_norm<T, S><<<batch, 128, 0, s>>>((const BF *)x, (const BF *)w, (BF *)y, eps,batch)
+    if(stage==2) {
+        int stored=batch==1 ? 1 : 8;
+        if(trigger) fixed_norm<true,true,true><<<stored,128,0,s>>>((const BF*)x,(const BF*)w,(BF*)y,eps,batch);
+        else fixed_norm<false,true,true><<<stored,128,0,s>>>((const BF*)x,(const BF*)w,(BF*)y,eps,batch);
+        return cudaGetLastError();
+    }
     if (trigger) {
         if (stage) {
             NORM(true, true);
@@ -582,5 +611,49 @@ extern "C" int wf_fixed_norm(const void *x, const void *w, void *y, int batch, f
         }
     }
 #undef NORM
+    return cudaGetLastError();
+}
+
+extern "C" int wf_fixed_gate(const uint4* packets,packed::View w,const unsigned* x,BF* y,int batch,int warps,
+                             int depth,int pdl,int b_layout,cudaStream_t s) {
+    cudaLaunchAttribute attr{};
+    attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed=1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim=dim3(14336/8); cfg.blockDim=dim3(warps*32); cfg.stream=s;
+    cfg.attrs=pdl ? &attr : nullptr; cfg.numAttrs=pdl ? 1 : 0;
+#define RUN(W,D) return launch_fixed_gate<W,D>(&cfg,packets,w,x,y,batch,b_layout,pdl)
+#define PACK(W,D) return launch_fixed_gate<W,D,true>(&cfg,packets,w,x,y,batch,b_layout,pdl)
+    if(packets) {
+        if(warps==4 && depth==4) {PACK(4,4);}
+        if(warps==4 && depth==8) {PACK(4,8);}
+        if(warps==8 && depth==4) {PACK(8,4);}
+        if(warps==8 && depth==8) {PACK(8,8);}
+        return cudaErrorInvalidValue;
+    }
+#undef PACK
+#define DEPTH(W) switch(depth) { case 1: RUN(W,1); case 2: RUN(W,2); case 4: RUN(W,4); case 8: RUN(W,8); default: return cudaErrorInvalidValue; }
+    switch(warps) { case 2: DEPTH(2); case 4: DEPTH(4); case 8: DEPTH(8); default: return cudaErrorInvalidValue; }
+#undef DEPTH
+#undef RUN
+}
+
+__global__ void argmax_finish(const unsigned long long *partials, int64_t *tokens, int tiles) {
+    __shared__ unsigned long long scratch[8];
+    unsigned long long best = 0;
+    for (int i=threadIdx.x; i<tiles; i+=blockDim.x)
+        best=max(best,partials[blockIdx.x*tiles+i]);
+    best=reduce_max(best,scratch);
+    if (!threadIdx.x) tokens[blockIdx.x]=0xffffffffu-static_cast<unsigned>(best);
+}
+
+extern "C" int wf_argmax(const BF *logits, unsigned long long *partials, int64_t *tokens,
+                          int width, int batch, int chunk, cudaStream_t stream) {
+    if (width<=0 || batch<=0 || chunk<256 || chunk>32768) return cudaErrorInvalidValue;
+    int tiles=(width+chunk-1)/chunk;
+    argmax_tiles<<<dim3(tiles,batch),256,0,stream>>>(logits,partials,width,chunk);
+    auto err=cudaGetLastError();
+    if (err!=cudaSuccess) return err;
+    argmax_finish<<<batch,256,0,stream>>>(partials,tokens,tiles);
     return cudaGetLastError();
 }

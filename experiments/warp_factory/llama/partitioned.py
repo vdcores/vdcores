@@ -60,5 +60,5 @@ def prepare(packed, cols, splits):
 
 def bind(lib):
     p, i = ctypes.c_void_p, ctypes.c_int
-    lib.wf_partitioned.argtypes = [p, p, p, p, p, i, i, i, i, i, i, i, p]
+    lib.wf_partitioned.argtypes = [p, p, p, p, p, i, i, i, i, i, i, i, p, p]
     lib.wf_partitioned.restype = i

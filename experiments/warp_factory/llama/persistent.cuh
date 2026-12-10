@@ -77,9 +77,7 @@ __device__ __forceinline__ void norm_phase(cg::grid_group grid, const BF *weight
 // standard floating radix transform. The low word selects the first tied ID.
 __device__ __forceinline__ unsigned long long ranked(BF value, int idx) {
     unsigned raw = __bfloat16_as_ushort(value);
-    if ((raw & 0x7fff) == 0)
-        raw = 0;
-    unsigned order = raw ^ ((raw & 0x8000) ? 0xffff : 0x8000);
+    unsigned order = bf16_order(raw);
     return (static_cast<unsigned long long>(order) << 32) | (0xffffffffu - idx);
 }
 __device__ __forceinline__ unsigned long long reduce_max(unsigned long long value,

@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--batch", type=int, required=True)
     parser.add_argument("--context", type=int, default=256)
+    parser.add_argument("--fixture-seed", type=int, default=791)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=11)
     parser.add_argument("--output", required=True, type=Path)
@@ -59,7 +60,7 @@ def main():
     args = parser.parse_args()
     if args.warmup < 0 or args.repeats <= 0:
         parser.error("Require nonnegative warmup and positive repeats")
-    ids = token_ids(args.batch, args.context)
+    ids = token_ids(args.batch, args.context, args.fixture_seed)
     state = build(args.model, ids)
     dae = state["dae"]
     program = [[(i.compute_operator_name(), i.args) for i in b.cinsts] for b in dae.builder]

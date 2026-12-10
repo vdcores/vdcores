@@ -50,6 +50,7 @@ def run(args):
         x = torch.randn((max(args.batches), cols), device="cuda", dtype=torch.bfloat16)
         residual = torch.randn((max(args.batches), rows), device="cuda", dtype=torch.bfloat16)
         probe.partial = torch.empty((8 * max(args.batches) * rows,), device="cuda")
+        probe.retirement_counts = torch.zeros(rows//16, device="cuda", dtype=torch.int32)
         for b in args.batches:
             probe.batch = b
             xt = x[:b]
@@ -81,7 +82,13 @@ def run(args):
                 )
                 if error > 0.005:
                     raise ValueError(f"Incorrect {job} B{b}: {error}")
+                if job.last_cta:
+                    match = probe.dense(replace(job,last_cta=False),ws[0],xt,res)
+                    if not torch.equal(actual,match):
+                        raise ValueError(f"Last-arrival collection differs from separate reduction in {job}")
                 times = measure(invoke, count, args.repeats)
+                if job.last_cta and torch.count_nonzero(probe.retirement_counts).item():
+                    raise RuntimeError("A completed replay left live split-K participants")
                 records.append(
                     dict(
                         phase=phase,
@@ -90,6 +97,7 @@ def run(args):
                         splits=job.splits,
                         stages=job.stages,
                         backend=job.backend,
+                        last_cta=job.last_cta,
                         median_ms=statistics.median(times),
                         samples_ms=times,
                         fp32_ref_mae=error,
@@ -111,16 +119,10 @@ def run(args):
                         raise RuntimeError("Partitioning changed BF16 bits")
                 for warps in (4, 8):
                     for stages in (1, 4):
-                        bench(
-                            replace(
-                                action,
-                                backend="partitioned",
-                                warps=warps,
-                                splits=splits,
-                                stages=stages,
-                            ),
-                            ws,
-                        )
+                        job = replace(action,backend="partitioned",warps=warps,splits=splits,stages=stages)
+                        bench(job,ws)
+                        if args.last_cta and splits>1:
+                            bench(replace(job,last_cta=True),ws)
                 del ws
             runs = [r for r in records if r["phase"] == phase and r["batch"] == b]
             win = min(runs[1:], key=lambda r: r["median_ms"])
@@ -148,5 +150,6 @@ if __name__ == "__main__":
     parser.add_argument("--phases", nargs="+", default=["qkv", "out", "gateup", "down", "head"])
     parser.add_argument("--batches", type=int, nargs="+", default=[1, 8])
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--last-cta",action="store_true",help="Compare last-arrival per-tile retirement with the separate reduction")
     parser.add_argument("--output", type=Path, required=True)
     run(parser.parse_args())

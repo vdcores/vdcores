@@ -48,7 +48,9 @@ def run(path):
                 if name == "stock":
                     probe.call("norm", x, w, y, batch, eps, 0)
                 else:
-                    probe.call("fixed_norm", x, w, y, batch, eps, 0, int(name == "staged"))
+                    probe.call(
+                        "fixed_norm", x, w, y, batch, eps, 0, int(name == "staged")
+                    )
 
             action()
             if not torch.equal(y.view(torch.int16), reference.view(torch.int16)):
@@ -56,13 +58,18 @@ def run(path):
             samples = time_graph(action)
             results.append(
                 dict(
-                    batch=batch, kind=name, median_us=statistics.median(samples), samples_us=samples
+                    batch=batch,
+                    kind=name,
+                    median_us=statistics.median(samples),
+                    samples_us=samples,
                 )
             )
         # Reuse the verified B fragment permutation as an independent layout oracle.
         import packed_multi
 
-        expected_b = packed_multi.pack_activation(packed_multi.build_library(), reference)
+        expected_b = packed_multi.pack_activation(
+            packed_multi.build_library(), reference
+        )
         actual_b = torch.empty_like(expected_b)
 
         def write_b():
@@ -91,7 +98,9 @@ def run(path):
             got_hidden = torch.empty_like(x)
 
             def fused():
-                probe.call("collect_norm", parts, x, w, got_hidden, y, batch, splits, eps, 0)
+                probe.call(
+                    "collect_norm", parts, x, w, got_hidden, y, batch, splits, eps, 0
+                )
 
             fused()
             if not torch.equal(
@@ -117,7 +126,83 @@ def run(path):
         )
 
 
+@torch.inference_mode()
+def check_fp32(path):
+    import ctypes
+    import packed
+    import packed_multi
+
+    torch.manual_seed(913)
+    lib = packed.load_library("rms_fp32")
+    pack = packed_multi.build_library()
+    ptr, integer = ctypes.c_void_p, ctypes.c_int
+    lib.wf_rms_fp32.argtypes = [
+        ptr,
+        ptr,
+        ptr,
+        integer,
+        ctypes.c_float,
+        integer,
+        integer,
+        ptr,
+    ]
+    records = []
+    for batch in range(1, 9):
+        x = torch.randn(batch, 4096, device="cuda", dtype=torch.bfloat16)
+        gamma = torch.randn(4096, device="cuda", dtype=torch.bfloat16)
+        for scale in (0.0, 1e-5, 1.0, 500.0):
+            data = (x * scale).contiguous()
+            out = torch.empty_like(data)
+            stream = torch.cuda.current_stream().cuda_stream
+
+            def launch(target, fragment):
+                err = lib.wf_rms_fp32(
+                    data.data_ptr(),
+                    gamma.data_ptr(),
+                    target.data_ptr(),
+                    batch,
+                    1e-5,
+                    int(fragment),
+                    0,
+                    stream,
+                )
+                if err:
+                    raise RuntimeError(
+                        f"FP32 normalization launch failed with CUDA error {err}"
+                    )
+
+            launch(out, False)
+            reference = (
+                data.double()
+                * torch.rsqrt(data.double().square().mean(-1, keepdim=True) + 1e-5)
+                * gamma.double()
+            )
+            rounded = reference.bfloat16()
+            torch.testing.assert_close(
+                out.double(), rounded.double(), rtol=2**-7, atol=1e-12
+            )
+            expected_b = packed_multi.pack_activation(pack, out)
+            actual_b = torch.empty_like(expected_b)
+            launch(actual_b, True)
+            if not torch.equal(actual_b, expected_b):
+                raise ValueError(
+                    "Direct normalized MMA B differs from the separately packed output"
+                )
+            records.append(
+                dict(
+                    batch=batch,
+                    scale=scale,
+                    max_error_fp64=(reference - out.double()).abs().max().item(),
+                    differing_bf16_words=(rounded != out).sum().item(),
+                    fragment_bitwise=True,
+                )
+            )
+    path.write_text(json.dumps(records, indent=2) + "\n")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--output", type=Path, required=True)
-    run(ap.parse_args().output)
+    ap.add_argument("--fp32-only", action="store_true")
+    args = ap.parse_args()
+    (check_fp32 if args.fp32_only else run)(args.output)

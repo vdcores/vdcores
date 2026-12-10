@@ -31,6 +31,135 @@
         "128",
         "--stage-norm"
       ]
+    },
+    {
+      "name": "all-lane-low",
+      "receipt": "all-lane-low-h100.json.gz",
+      "tuning": "all-lane-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--fuse-gate",
+        "--pdl",
+        "--lane-repair",
+        "--argmax-chunk",
+        "1024",
+        "--norm-threads",
+        "128",
+        "--stage-norm",
+        "--attention",
+        "fused-rope",
+        "--attention-shape",
+        "x16y4z4t8-split",
+        "--gate-stages",
+        "8"
+      ]
+    },
+    {
+      "name": "all-lane-mid",
+      "receipt": "all-lane-mid-h100.json.gz",
+      "tuning": "all-lane-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--fuse-gate",
+        "--pdl",
+        "--lane-repair",
+        "--argmax-chunk",
+        "1024",
+        "--norm-threads",
+        "128",
+        "--stage-norm",
+        "--attention",
+        "torch-cudnn",
+        "--gate-stages",
+        "4",
+        "--gate-b-fragments"
+      ]
+    },
+    {
+      "name": "all-lane-high",
+      "receipt": "all-lane-high-h100.json.gz",
+      "tuning": "all-lane-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--fuse-gate",
+        "--pdl",
+        "--lane-repair",
+        "--argmax-chunk",
+        "1024",
+        "--norm-threads",
+        "128",
+        "--stage-norm",
+        "--attention",
+        "torch-cudnn",
+        "--gate-stages",
+        "4",
+        "--gate-b-fragments",
+        "--norm-fragments",
+        "gate"
+      ]
+    },
+    {
+      "name": "all-lane-x16y4z4t16-split",
+      "receipt": "all-lane-x16y4z4t16-split-h100.json.gz",
+      "tuning": "all-lane-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--fuse-gate",
+        "--pdl",
+        "--lane-repair",
+        "--argmax-chunk",
+        "1024",
+        "--norm-threads",
+        "128",
+        "--stage-norm",
+        "--attention",
+        "fused-rope",
+        "--attention-shape",
+        "x16y4z4t16-split",
+        "--gate-stages",
+        "4",
+        "--gate-b-fragments",
+        "--norm-fragments",
+        "gate"
+      ]
+    },
+    {
+      "name": "all-lane-x16y4z4t8-split",
+      "receipt": "all-lane-x16y4z4t8-split-h100.json.gz",
+      "tuning": "all-lane-policy-h100.json",
+      "args": [
+        "--backend",
+        "packed",
+        "--fuse-gate",
+        "--pdl",
+        "--lane-repair",
+        "--argmax-chunk",
+        "1024",
+        "--norm-threads",
+        "128",
+        "--stage-norm",
+        "--attention",
+        "fused-rope",
+        "--attention-shape",
+        "x16y4z4t8-split",
+        "--gate-stages",
+        "4",
+        "--gate-b-fragments",
+        "--norm-fragments",
+        "gate"
+      ]
+    },
+    {
+      "name": "selected-fp32-norm",
+      "receipt": "selected-audit-h100.json.gz",
+      "tuning": "selected-policy-h100.json",
+      "args": [
+        "--from-plan"
+      ]
     }
   ]
 }

@@ -35,3 +35,36 @@ na run python "$W/llama/bench.py" --model "$MODEL" --backend packed --attention 
 ```
 
 Use batches one through eight for a target claim. The default fixture has different token IDs per request; context 256 includes the current token. Each full-model timing includes embedding, all layers, cache writes, valid-vocabulary logits and greedy selection. KV prefill, weight preparation and graph capture precede measurement. Check the exact token and per-row logit error for every replay, including warmups. A baseline can disagree with HF near a BF16 tie. The JSON preserves those outcomes and the baseline's agreement with its own logits. Consult the [research record](../knowledge/warp-factory.md) for the measured configurations and source pins.
+
+## Matched inputs and policy selection
+
+BF16 prefills with identical token IDs can occasionally differ by a rounding bit. Pass the same prefix directory to both executors. The first writer saves the canonical HF key/value tensors. VDCores repacks those keys for its native RoPE layout and hashes the resulting device tensors after undoing that permutation. The comparison checks the prefix hashes, request IDs, checkpoint, GPU UUID and reference tokens, and recomputes median latency from the individual timed samples. The final comparison uses three warmups and 21 timed samples on both sides.
+
+```sh
+W=experiments/warp_factory
+D=build/warp_factory
+P="$D/physical-prefix"
+for b in 1 2 3 4 5 6 7 8; do
+    na run python "$W/vdcores_baseline.py" --batch "$b" --model "$MODEL" --prefix-cache-dir "$P" --warmup 3 --repeats 21 --output "$D/native-$b.json"
+done
+na run python "$W/llama/bench.py" --model "$MODEL" --prefix-cache-dir "$P" --tuning "$W/results/selected-policy-h100.json" --from-plan --warmup 3 --repeats 21 --check-replays --output "$D/audit.json"
+na run python "$W/llama/bench.py" --model "$MODEL" --prefix-cache-dir "$P" --tuning "$W/results/selected-policy-h100.json" --from-plan --batches 8 7 6 5 4 3 2 1 --warmup 3 --repeats 21 --output "$D/holdout.json"
+python "$W/compare.py" --baseline "$D"/native-[1-8].json --candidate "$D/holdout.json" --output "$D/comparison.json"
+```
+
+Append `--fixture-seed 1699` to the audit command and give it a distinct output filename to repeat the second prompt set. The prefix cache keys include a digest of the request IDs. Read `replay_witness` for the per-step logits, normalized state and per-layer KV digests. The native runner writes every sample and exits with status one when it disagrees with the independent HF reference. The comparison exits with status one if any batch misses its quality or latency target. Use the individual samples to distinguish a near-tied token from an incorrect local argmax.
+
+To recompute the archived comparison on a CPU, run the following command.
+
+```sh
+python "$W/compare.py" --baseline "$W/results/native-holdout-h100.json.gz" --candidate "$W/results/selected-holdout-h100.json.gz" --output "$D/comparison.json"
+```
+
+The independent CUDA checks re-decode the original checkpoint’s weight bits and compare both normalization output layouts against numerical and packing references.
+
+```sh
+na run python "$W/llama/verify_packet.py" --model "$MODEL" --output "$D/weights.json"
+na run python "$W/llama/norm_witness.py" --fp32-only --output "$D/norm.json"
+```
+
+The `llama/tournament.py` entry point selects a measured plan per batch from a recipe registry and takes fresh samples. New devices and prefills require matching baseline and candidate receipts. The published timing above uses the frozen per-batch plans in `selected-policy-h100.json`.
