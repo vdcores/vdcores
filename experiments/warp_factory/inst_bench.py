@@ -40,7 +40,7 @@ def instrument(program, tracer):
         role = macro["kind"]
         if role.startswith("dense"):
             role += "/" + macro["attrs"]["role"]
-        program.calls[i] = label(call, f"{i}/{role}".encode())
+        program.calls[i] = label(call, f"{macro['id']}/{role}".encode())
 
 
 def trace_summaries(runner, tracer, path):

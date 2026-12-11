@@ -67,13 +67,16 @@ def paired(model, rounds):
     # The 32-step continuation spans active contexts 225..256. Include direct
     # one-step measurements at exactly 256 for the identical arithmetic workload.
     # A reserved token keeps the conditional graph on the same measured path.
-    s = GenerationSession(model, 256, eos_token_ids=[128002])
+    s = GenerationSession(model, 256, eos_token_ids=[128002], token_link="cuda")
     ids = prompt(256)
-    prefix = model.model(ids[:-1][None].cuda(), use_cache=True).past_key_values
-    fixed = CompiledDecode(compile_llama(model.config.to_dict(), 1, 256, sm=90), model,
-                           [(v.keys, v.values) for v in prefix.layers])
-    fixed.capture(ids[-1:].cuda())
+    # Isolate the decoder from variation between independent BF16 prefills.
+    # The numerical fixtures above compare prefill and decoding with HF.
     s.reset(ids)
+    prefix = [(s.cache[f"k.{i}"][:, :, :-1], s.cache[f"v.{i}"][:, :, :-1])
+              for i in range(model.config.num_hidden_layers)]
+    fixed = CompiledDecode(compile_llama(model.config.to_dict(), 1, 256, sm=90), model,
+                           prefix)
+    fixed.capture(ids[-1:].cuda())
     s.decode(1)
     assert fixed.outputs["tokens"].item() == s.tokens.item()
     torch.testing.assert_close(fixed.outputs["logits"], s.program.outputs["logits"], rtol=0, atol=0)
@@ -132,7 +135,7 @@ def paired(model, rounds):
 
 
 def fixed_continuation(session):
-    # On the 1B checkpoint this is the step where HF's greedy choice differs.
+    # Check the first step past the 512-position merge boundary on identical KV.
     ids = prompt(512)
     session.reset(ids)
     current = session.decode(1, copy=True)
@@ -191,7 +194,7 @@ def check_eos(model):
     session = GenerationSession(model, 256, replay_block=1, eos_token_ids=[eos, ids[0].item()])
     begin, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     session.reset(ids)  # A prompt ending in an EOS ID must still produce a first output.
-    assert session.decode_until_eos(64, timing_events=(begin, end)).tolist() == [eos]
+    assert session.decode_until_eos(timing_events=(begin, end)).tolist() == [eos]
     assert session.next_position == 1 and begin.elapsed_time(end) > 0
     first = session.prefill(ids)
     assert first.item() == eos
@@ -204,6 +207,12 @@ def check_eos(model):
     actual = session.decode_until_eos(7)
     assert actual.numel() == 7 and session.cursor.item() == 38
     torch.testing.assert_close(actual, expected)
+    # An open-ended continuation after a bounded one must replace its limit.
+    session.prefill(prompt(248))
+    first_part = session.decode_until_eos(3)
+    tail = session.decode_until_eos()
+    assert len(first_part) == 3 and len(tail) == 5 and session.next_position == 256
+    assert session.decode_until_eos().numel() == 0
     print("Conditional graph passed prompt EOS, first-output EOS, zero steps and the length limit", flush=True)
     return dict(stop_ids=[eos, 128000], early_steps=1, after_first_eos=0, limit_steps=actual.numel())
 

@@ -154,10 +154,11 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T,int Chunks=(S+Z*T-1)/(Z
         if(x==0) {md[2*i]=st.m;md[2*i+1]=st.d;}
     }
 };
-template<int C,int D,int X> __device__ void merge_global(flashinfer::state_t<D/X>& st,
+template<int C,int D,int X,int Parts=C> __device__ void merge_global(flashinfer::state_t<D/X>& st,
                                               const float* partial,const float* md,int row) {
+    static_assert(Parts <= C);
 #pragma unroll
-    for(int part=0;part<C;++part) {
+    for(int part=0;part<Parts;++part) {
         int i=row*C+part;
         flashinfer::vec_t<float,D/X> o;
         o.load(partial+i*D+threadIdx.x*(D/X));

@@ -2,9 +2,49 @@
 
 ## Stateful Llama generation
 
-A batch-one session compiles the measured context-256 instruction partition once per session, with a fixed KV allocation and a device position. FlashInfer-derived attention reads the live prefix. Short merges reuse neutral states initialized at request start. The greedy reduction writes the output history, advances the input ID and position, and preloads the next rotary row. Transformers prefill writes directly into the session's KV allocation in chunks of up to 2,048 tokens. [Session and compiler](../../experiments/warp_factory/inst_generation.py) · [Attention lowering](../../experiments/warp_factory/inst_donors/lower.py)
+The text app captures once at the first request and keeps the decoder, graph executables and KV allocation alive in `TextGenerator`. The default 131,072-position window takes 4 GiB of BF16 KV for Llama 3.2 1B and 16 GiB for Llama 3.1 8B. Output limits update a device stop position. Omitting the limit uses EOS or the final KV position. An exact-length call uses an eight-step replay block and a single-step tail. The EOS-aware path uses a conditional graph with one cursor readback per request. [Text app](../../app/python/warp_factory/generate.py) · [Session](../../experiments/warp_factory/inst_generation.py)
 
-For an exact output length, one native submission enqueues uploaded graphs containing groups of eight decoder steps plus a tail. For EOS-aware generation, one conditional CUDA graph runs the decoder until the first stop ID or length limit. The host reads the final cursor once. The text app includes the first sampled token in prefill. Its decode timer ends before host readback and divides by subsequent output tokens actually produced. [Replay implementation](../../experiments/warp_factory/inst_replay.cuh) · [CUDA conditional graph nodes](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-graph-nodes)
+The long-window schedule places four query heads sharing a KV head in the same CTA. Eight groups and sixteen KV splits give 128 CTAs. A CTA accumulates 64-position tiles at a stride of 1,024 positions until it reaches the device cursor. The merge reads four partials through context 256, eight through 512 and sixteen thereafter. Inactive slots start at the softmax identity on every reset. This lets the same graph cover short and long prompts. [Attention lowering](../../experiments/warp_factory/inst_donors/lower.py)
+
+Transformers prefill writes directly into the KV allocation in chunks of up to 2,048 tokens. The greedy reduction records the output ID, advances the device cursor and preloads the next rotary row. The app counts the first sampled token as part of prefill. It divides decode GPU time by subsequent output tokens actually produced and ends the timer before host readback. [Replay implementation](../../experiments/warp_factory/inst_replay.cuh) · [CUDA conditional graph nodes](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-graph-nodes)
+
+### Connecting one token to the next
+
+WarpFactory moves the replay boundary past the embedding gather. Prefill seeds that gather once. Each replay starts at layer-zero QKV and prepares the next input before the stop decision. The final iteration can prepare one unused embedding. The sampled ID stays on the GPU. The sampler and the next embedding can overlap only on work independent of that ID.
+
+| H100 schedule | Exact length, µs/token vs sequential | EOS checking, µs/token vs sequential | Median sampler/gather overlap, µs |
+|---|---:|---:|---:|
+| 1B PDL | −1.61 | −0.33 | 5.12 |
+| 1B PDL with QKV prefetch | −2.07 | −1.58 | 5.02 |
+| 1B last-arrival gather | −2.58 | −2.08 | Fused |
+| 8B PDL | +0.27 | +1.59 | 5.41 |
+| 8B PDL with QKV prefetch | −1.63 | −2.15 | 5.22 |
+
+Each delta is the median of paired differences for 32 decode steps after 224 prompt tokens. Negative values mean faster generation. The 1B benchmark used 41 shuffled rounds and 8B used 21. Nine separate CUPTI replays measured kernel overlap, including time spent waiting. Every arm matched the baseline token sequence and final logits bit for bit. [Raw samples](../../experiments/warp_factory/results/inst-generation-lengths-h100.json.gz) · [Benchmark](../../tests/script/warp_generation_links.py)
+
+On 1B, `auto` reuses the sampler's device-scope atomic counter. The CTA that acquires the final logit partial broadcasts the winning ID in shared memory and gathers the next embedding after a CTA barrier. This removes one kernel per replay. On 8B, embedding and RMSNorm share a macro. `auto` launches it with PDL, prefetches 512 KiB of immutable first-layer QKV weights into L2, then waits for the ID before accessing its embedding. The graph has 33 programmatic edges. [Sampling and gather](../../experiments/warp_factory/inst_misc.py) · [Recurrent schedule binding](../../experiments/warp_factory/inst_runtime.py)
+
+### Length scaling on the same graph
+
+The default connections used the same graph handles across all requests for each H100 model. Each cell reports median GPU milliseconds per decode token across five runs after one warmup. The test used a reserved stop ID to reach each requested output length. A 32-token prompt with output limits of 64, 65 and 66 gave 0.8287, 0.8286 and 0.8287 ms/token for 1B and 4.3156, 4.3158 and 4.3160 for 8B. [Length sweep](../../tests/script/warp_generation_lengths.py) · [Raw samples](../../experiments/warp_factory/results/inst-generation-lengths-h100.json.gz)
+
+| Prompt tokens | Output tokens including prefill | 1B ms/token | 8B ms/token |
+|---:|---:|---:|---:|
+| 32 | 8 | 0.837 | 4.327 |
+| 32 | 256 | 0.829 | 4.317 |
+| 32 | 1,024 | 0.840 | 4.357 |
+| 32 | 33 | 0.829 | 4.320 |
+| 1,024 | 33 | 0.862 | 4.431 |
+| 4,096 | 33 | 0.960 | 4.702 |
+| 8,192 | 33 | 1.071 | 5.048 |
+| 16,384 | 33 | 1.262 | 5.721 |
+| 32,768 | 33 | 1.666 | 6.998 |
+| 65,536 | 33 | 2.455 | 9.569 |
+| 131,040 | 33 | 4.051 | 14.742 |
+
+Both sessions reached the last KV position and then reproduced the original short-prompt continuation across three separate calls. The largest 8B prefill triggered a PyTorch allocator retry on the 80 GB H100 and completed. On the six short fixtures HF greedy agreement was 22/23 for 1B and 23/23 for 8B. At the 512-token prompt HF assigned tokens 27 and 319 identical BF16 logits of 7.46875 and chose 27. The advancing decoder produced 7.46875 and 7.5 respectively and chose 319.
+
+### Earlier fixed-capacity measurements
 
 H100 80 GB, BF16, batch one. Values are median GPU milliseconds per decode token across 81 shuffled rounds for 1B and 41 for 8B. The one-step inputs have context 256. A 32-step continuation spans contexts 225–256 and the static control replays context 256 each time.
 

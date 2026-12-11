@@ -62,9 +62,9 @@ __device__ void merge_pairs(const Pair* table,int64_t* out,Pair* scratch) {
 }
 
 template<int Width>
-__device__ void embedding(const int64_t* ids,const BF* weight,BF* dst) {
-    const uint4* row=reinterpret_cast<const uint4*>(weight+ids[blockIdx.x]*Width);
-    uint4* output=reinterpret_cast<uint4*>(dst+blockIdx.x*Width);
+__device__ void embedding(const int64_t* ids,const BF* weight,BF* dst,int b=blockIdx.x) {
+    const uint4* row=reinterpret_cast<const uint4*>(weight+ids[b]*Width);
+    uint4* output=reinterpret_cast<uint4*>(dst+b*Width);
     for(int k=threadIdx.x;k<Width/8;k+=blockDim.x) output[k]=row[k];
 }
 } // namespace warp_inst

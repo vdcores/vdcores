@@ -223,7 +223,13 @@ def emit(macro, model, batch, context):
             sig[:2]=["float*","float*"]
             merge = (f"merge_slices<{C},{Z},{D},32>(st,p0,p1,blockIdx.x);" if attrs.get("state_slices")
                      else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);")
-            if dynamic and not attrs.get("neutral_partials"):
+            if attrs.get("prefix_merge"):
+                # A single graph selects an unrolled merge using the live KV
+                # length. Unused slots are neutral until their first write.
+                merge = (f"if (*cursor < {4*Z*T}) merge_global<{C},{D},32,4>(st,p0,p1,blockIdx.x);\n"
+                         f"else if (*cursor < {8*Z*T}) merge_global<{C},{D},32,8>(st,p0,p1,blockIdx.x);\n"
+                         f"else {merge}")
+            elif dynamic and not attrs.get("neutral_partials"):
                 merge = f"merge_prefix<{C},{D},32>(st,p0,p1,blockIdx.x,min({C},*cursor/{Z*T}+1));"
             body += [f"flashinfer::state_t<{D//32}> st;", merge,
                      f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]

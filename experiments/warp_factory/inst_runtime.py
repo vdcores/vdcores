@@ -132,6 +132,26 @@ class CompiledProgram:
                         t.view(t.shape[-1] // 16, 8, 4, 2, 2)[:, self.batch :].zero_()
         with torch.cuda.device(self.device):
             self._bind_calls(observe_packet_order)
+        self._seed = None
+        cycle = plan.get("generation", {}).get("cycle")
+        if cycle:
+            # Cut the recurrent schedule after the gather. The prompt seeds
+            # it once, and each iteration prepares the following input.
+            if (self.order[0], self.order[-1]) != (cycle["seed"], cycle["source"]):
+                raise ValueError("Token dependency must connect the last and first macros")
+            self._seed = self.calls.pop(0)
+            self.order.pop(0)
+            seed = self.macros[0]
+            # The gather's outgoing dependencies now cross a replay boundary.
+            self.macros = [dict(m, incoming=[edge for edge in m["incoming"] if edge["source"] != cycle["seed"]])
+                           for m in self.macros[1:]]
+            self.edge_counts = Counter(edge["transport"] for m in self.macros for edge in m["incoming"])
+            if cycle["transport"] == "pdl":
+                self.calls.append(self._seed)
+                self.order.append(cycle["seed"])
+                edge = dict(source=cycle["source"], transport="pdl", operand=cycle["operand"])
+                self.macros.append(dict(seed, incoming=[edge]))
+                self.edge_counts["pdl"] += 1
         self.outputs = {
             role: self.buffers[name] for role, name in plan["outputs"].items()
         }
@@ -343,6 +363,11 @@ class CompiledProgram:
     def _epilogue(self, spec, rounded, output, residual, stream):
         self.dense_lib.epilogue(spec, rounded, output, residual=residual)
 
+    def seed_cycle(self):
+        if self._seed is not None:
+            with torch.cuda.device(self.device):
+                self._seed(torch.cuda.current_stream(self.device).cuda_stream)
+
     def execute(self):
         with torch.cuda.device(self.device):
             stream = torch.cuda.current_stream(self.device).cuda_stream
@@ -354,6 +379,7 @@ class CompiledProgram:
         if self.graph is not None:
             raise RuntimeError("Program already captured")
         with torch.cuda.device(self.device):
+            self.seed_cycle()
             self.execute()
             torch.cuda.synchronize(self.device)
             self.graph = torch.cuda.CUDAGraph(keep_graph=True)

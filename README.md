@@ -51,13 +51,25 @@ Notes:
 
 ## WarpFactory text generation
 
-Run batch-one greedy inference on Hopper with a BF16 Llama 3.2 1B or Llama 3.1 8B checkpoint. The demo accepts a prompt argument or reads it from stdin. `-N` sets the maximum number of output tokens, including the first token and any EOS. Add `--ignore-eos` for an exact output length. The prompt and requested continuation must fit the checkpoint's context window and GPU memory. [Build and validation workflow](agents/workflows/warp-inst-validation.md)
+Run batch-one greedy inference on Hopper with a BF16 Llama 3.2 1B or Llama 3.1 8B checkpoint. The demo accepts a prompt argument or reads it from stdin. By default it generates until EOS or the end of the context window. Set an optional output limit with `-N` and add `--ignore-eos` for an exact output length. The count includes the first token and any EOS. [Build and validation workflow](agents/workflows/warp-inst-validation.md)
 
 ```sh
-python app/python/warp_factory/generate.py --model "$SNAPSHOT" --chat --timings -N 64 \
+python app/python/warp_factory/generate.py --model "$SNAPSHOT" --chat --timings \
     "What is the capital of France?"
 python app/python/warp_factory/generate.py --model "$SNAPSHOT" --timings --ignore-eos -N 256 - < prompt.txt
 ```
+
+To reuse the captured decoder for different prompts and output lengths, keep one generator in the Python process. It loads the model and captures on the first nonempty generation request. The default 131,072-position KV cache takes 4 GiB for 1B or 16 GiB for 8B. To reserve a smaller cache, pass `--max-context 16384` on the command line or `max_context=16384` to the constructor.
+
+```python
+from app.python.warp_factory.generate import TextGenerator
+
+generator = TextGenerator("unsloth/Llama-3.2-1B-Instruct")
+print(generator.generate("What is the capital of France?", chat=True))
+print(generator.generate("Describe the Eiffel Tower.", chat=True, max_new_tokens=97))
+```
+
+The default `--token-link auto` selects how sampling prepares the next input. On 1B the last sampling block gathers the next embedding. On 8B a programmatic dependent launch (PDL) can prefetch the next layer-zero QKV weights during sampling. Use `--token-link cuda` for ordinary sequential replay. [H100 connection and length measurements](agents/knowledge/warp-factory.md)
 
 The decode timer starts after the full prompt has produced its first output token. The demo reports setup and prefill separately. The per-token number divides decode GPU time by the actual number of subsequent output tokens, including a decoded EOS. A request with zero decode steps has no per-token sample. Text goes to stdout and timing goes to stderr.
 

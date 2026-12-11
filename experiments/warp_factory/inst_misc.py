@@ -10,27 +10,46 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 KINDS = {"embed", "argmax", "argmax_tiles", "argmax_merge"}
 TILES = ("argmax.load_pair", "argmax.warp_max", "argmax.cta_max")
 
 
+class KernelSignature(NamedTuple):
+    kind: str
+    ops: tuple
+    width: int
+    chunk: int
+    transport: str
+    gather_width: int
+    trigger: bool
+    acquire: bool
+    loads: tuple
+    pair_body: str
+    advance: tuple
+
+
 def signature(m):
     attrs = m["attrs"]
-    return (
+    return KernelSignature(
         m["kind"],
         tuple(i["op"] for i in m["insts"]),
         attrs["width"],
         attrs.get("chunk", 1024),
         attrs.get("internal_transport", "cuda"),
+        attrs.get("gather_width", 0),
+        attrs.get("feedback_trigger", False),
+        attrs.get("acquire", False),
+        tuple((load["bytes"], load["chunk"]) for load in m.get("early_loads", [])),
         attrs.get("pair_body", "packed"),
         tuple(attrs.get("advance_decode", ())),
     )
 
 
 def emit(key, batch, index):
-    kind, ops, width, chunk, transport, pair_body, advance = key
+    kind, ops, width, chunk, transport, gather, trigger, acquire, loads, pair_body, advance = key
     shards = math.ceil(width / chunk)
     name = f"macro_{index}"
     extra = ",int* position,int64_t* history,const uint4* rotary,uint4* row_data" if advance else ""
@@ -46,10 +65,43 @@ def emit(key, batch, index):
                 for(int j=threadIdx.x;j<vectors;j+=32) row_data[j]=rotary[(pos+1)*vectors+j];
             if(threadIdx.x==0) {{ history[pos]=*out; *position=pos+1; }}
         }}"""
+    if gather:
+        extra += ",const BF* table,BF* next_input"
+        state += ",table,next_input"
+        # Only the CTA that acquired the last partial runs this continuation.
+        publish += f"""
+        __shared__ int64_t winner;
+        if(threadIdx.x==0) winner=*out;
+        __syncthreads();
+        embedding<{gather}>(&winner,table,next_input,0);"""
     prefix = f'extern "C" int {name}(void* a,void* b,void* c,void* scratch,void* counts,void* ticket{extra},cudaStream_t stream)'
     if kind == "embed":
         if ops != ("embed.gather",) or width % 8:
             raise ValueError("Expected a complete vector embedding gather")
+        if acquire:
+            prefetch = ""
+            if loads:
+                (size, stride), = loads
+                prefetch = f"""
+    for(int i=threadIdx.x*{stride};i<{size};i+=blockDim.x*{stride}) {{
+        unsigned bytes=min({stride},{size}-i);
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(packets+i),"r"(bytes):"memory");
+    }}"""
+            return f"""
+__global__ void k_{index}(const int64_t* ids,const BF* w,BF* dst,const char* packets) {{
+    {prefetch}
+    cudaGridDependencySynchronize();
+    embedding<{width}>(ids,w,dst);
+}}
+{prefix} {{
+    cudaLaunchAttribute attr{{}};
+    attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed=1;
+    cudaLaunchConfig_t cfg{{}};
+    cfg.gridDim=dim3({batch}); cfg.blockDim=dim3(128); cfg.stream=stream;
+    cfg.attrs=&attr; cfg.numAttrs=1;
+    return cudaLaunchKernelEx(&cfg,k_{index},(int64_t*)a,(BF*)b,(BF*)c,(char*)scratch);
+}}"""
         return f"""
 __global__ void k_{index}(const int64_t* ids,const BF* w,BF* dst) {{
     embedding<{width}>(ids,w,dst);
@@ -113,6 +165,7 @@ __global__ void k_{index}(const Pair* pairs,int64_t* out{extra}) {{
     launch = min(batch * shards, 132) if queue else batch * shards
     return f"""
 __global__ void k_{index}(const BF* input,Pair* partials,int64_t* out,unsigned* counts,unsigned* ticket{extra}) {{
+    {"cudaTriggerProgrammaticLaunchCompletion();" if trigger else ""}
     __shared__ unsigned shared[8],last;
     __shared__ Pair scratch[8];
     {"__shared__ unsigned tile;" if queue else ""}
@@ -180,10 +233,10 @@ class Library:
         keys = list(dict.fromkeys(signature(m) for m in macros))
         src = "\n".join(emit(k, batch, i) for i, k in enumerate(keys))
         kwargs = {}
-        if any(k[-1] for k in keys):
+        if any(k.advance for k in keys):
             src += '\n#include "inst_replay.cuh"\n'
             kwargs["extra"] = (HERE / "inst_replay.cuh").read_bytes()
-        if any(k[-2] == "aten" for k in keys):
+        if any(k.pair_body == "aten" for k in keys):
             include = Path(torch.__file__).resolve().parent / "include"
             header = include / "ATen/native/SharedReduceOps.h"
             src = '#include "inst_aten.cuh"\n' + src
@@ -199,7 +252,8 @@ class Library:
         self.scratch = {}
         for i, key in enumerate(keys):
             fn = getattr(self.lib, f"macro_{i}")
-            fn.argtypes = [ctypes.c_void_p] * (11 if key[-1] else 7)
+            state_args = (4 if key.advance else 0) + (2 if key.gather_width else 0)
+            fn.argtypes = [ctypes.c_void_p] * (7 + state_args)
             self.functions[key] = fn
         for m in macros:
             if m["kind"] == "argmax":
@@ -216,10 +270,17 @@ class Library:
         ptrs = [buffers[n].data_ptr() for n in m["inputs"] + m["outputs"]]
         ptrs += [0] * (3 - len(ptrs))
         aux = [t.data_ptr() for t in self.scratch.get(m["id"], ())]
+        for load in m.get("early_loads", []):
+            packets = buffers["weight_packets", load["consumer"]]
+            if packets.nbytes < load["bytes"]:
+                raise ValueError("Prefetch exceeds the packed weight buffer")
+            aux.append(packets.data_ptr())
         step = []
         if m["attrs"].get("advance_decode"):
             names = ("decode.position", "decode.history", "decode.rotary_table", "decode.rotary_row")
             step = [buffers[n].data_ptr() for n in names]
+            if m["attrs"].get("gather_width"):
+                step += [buffers[m["state_inputs"][-1]].data_ptr(), buffers[m["state_outputs"][-1]].data_ptr()]
         rc = self.functions[signature(m)](*ptrs, *aux, *([0] * (3 - len(aux))), *step, stream)
         if rc:
             raise RuntimeError(f"CUDA error {rc} launching {m['kind']}")
