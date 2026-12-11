@@ -1,5 +1,10 @@
 """Split CUTLASS producer/consumer pipeline operations over a shared operand ring."""
 
+if __package__:
+    from .inst_progress import PROGRESS_POLICIES
+else:
+    from inst_progress import PROGRESS_POLICIES
+
 PRODUCER = (
     "packet.producer.begin",
     "packet.slot.acquire",
@@ -197,11 +202,17 @@ def lower(s, i):
             f"if({owner} && lane<{t}) {{auto src={source('first')}; cute::SM90_BULK_COPY_G2S::PREFETCH::copy(src,{w * 96 * 16});}}"
         )
     if op == "packet.init":
+        grants = s.packet_order is not None and s.packet_order != "progress_hint"
+        requests = s.packet_order in PROGRESS_POLICIES
+        extra = ("__shared__ uint64_t grants[2];" if grants else "") + (
+            "__shared__ uint64_t requests[2];" if requests else "")
+        init = ("cute::initialize_barrier(grants[s],1);" if grants else "") + (
+            f"cute::initialize_barrier(requests[s],{w});" if requests else "")
         return (
             f"__shared__ __align__(128) uint4 ring_slots[{t}][{slots}][{w * 96}]; "
-            f"__shared__ uint64_t ready_bar[{t}][{slots}], empty_bar[{t}][{slots}]; "
+            f"__shared__ uint64_t ready_bar[{t}][{slots}], empty_bar[{t}][{slots}]; {extra}"
             f"if(threadIdx.x<{t * slots}){{int r=threadIdx.x/{slots}, s=threadIdx.x%{slots}; "
-            f"cute::initialize_barrier(ready_bar[r][s],1); cute::initialize_barrier(empty_bar[r][s],{w});}} "
+            f"cute::initialize_barrier(ready_bar[r][s],1); cute::initialize_barrier(empty_bar[r][s],{w}); {init}}} "
             'asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); __syncthreads();'
         )
     if op in ("packet.prefill.expect", "packet.prefill.copy"):
@@ -218,8 +229,10 @@ def lower(s, i):
             f"cute::SM90_BULK_COPY_G2S::copy(src,&ready_bar[lane][{q}],ring_slots[lane][{q}],{w * 1536});}}"
         )
     if op == "packet.producer.begin":
+        observe = ("\n#ifdef WF_OBSERVE_CHOICES\nunsigned hits[4]={};\n#endif\n"
+                   if s.packet_order in PROGRESS_POLICIES else "")
         return (
-            f"if({owner}) {{ if(lane<{t}) for(int q=first+{s.a_prefill};q<end;++q) {{int step=q-first, "
+            f"if({owner}) {{{observe} if(lane<{t}) for(int q=first+{s.a_prefill};q<end;++q) {{int step=q-first, "
             f"slot=step%{slots}, phase=(step/{slots})%2;"
         )
     if op == "packet.slot.acquire":
@@ -229,14 +242,39 @@ def lower(s, i):
             f"cute::set_barrier_transaction_bytes(ready_bar[lane][slot],{w * 96 * 16});"
         )
     if op == "packet.copy.async":
-        return (
-            f"auto src={source('q')}; "
-            f"cute::SM90_BULK_COPY_G2S::copy(src,&ready_bar[lane][slot],ring_slots[lane][slot],{w * 96 * 16});"
-        )
+        issue = (f"auto src={source('q')}; "
+                 f"cute::SM90_BULK_COPY_G2S::copy(src,&ready_bar[lane][slot],ring_slots[lane][slot],{w * 96 * 16});")
+        if not s.packet_order:
+            return issue
+        admission = i["admission"]
+        choice = "true" if admission["favor_consumer"] else "false"
+        decide = ("cute::wait_barrier(ready_bar[lane][prev],prev_phase);"
+                  if s.packet_order in ("full_then_issue", "progress_on_full") else "")
+        if s.packet_order in PROGRESS_POLICIES:
+            # One elected loader samples both conditions without suspending.
+            full = "true" if s.packet_order == "progress_on_full" else "wf_test_phase(ready_bar[lane][prev],prev_phase)"
+            decide += ("bool requested=wf_test_phase(requests[prev],prev_phase); "
+                      f"bool full={full};\n"
+                      "#ifdef WF_OBSERVE_CHOICES\nWF_OBSERVE_CHOICES(requested,full);\n#endif\n")
+            choice = f"requested && full && {choice}"
+        if s.packet_order == "progress_hint":
+            return (f"if(step>0) {{int prev=(step-1)%2, prev_phase=((step-1)/2)%2; "
+                    + decide + f"if({choice}) cute::wait_barrier(empty_bar[lane][prev],prev_phase); }} " + issue)
+        return (f"if(step==0) {{{issue}}} else {{int prev=(step-1)%2, prev_phase=((step-1)/2)%2; "
+                + decide + f"bool consumer_first={choice}; if(consumer_first) {{"
+                "cute::arrive_barrier(grants[prev]); cute::wait_barrier(empty_bar[lane][prev],prev_phase); }"
+                + issue + " if(!consumer_first) cute::arrive_barrier(grants[prev]); }")
     if op == "packet.producer.end":
-        return "} return; }"
+        observe = ("\n#ifdef WF_OBSERVE_CHOICES\nif(!lane) wf_record(hits);\n#endif\n"
+                   if s.packet_order in PROGRESS_POLICIES else "")
+        return "}" + observe + " return; }"
     if op == "packet.wait.ready":
-        return f"int slot=(iter-first)%{slots}; cute::wait_barrier(ready_bar[group][slot],((iter-first)/{slots})%2);"
+        request = ("__syncwarp(); if(!lane) cute::arrive_barrier(requests[slot]);"
+                   if s.packet_order in PROGRESS_POLICIES else "")
+        wait = ("cute::wait_barrier(grants[slot],((iter-first)/2)%2);"
+                if s.packet_order and s.packet_order != "progress_hint" else "")
+        grant = f"if(iter+1<end) {{{request} {wait}}}" if s.packet_order else ""
+        return f"int slot=(iter-first)%{slots}; {grant} cute::wait_barrier(ready_bar[group][slot],((iter-first)/{slots})%2);"
     if op == "packet.read.shared":
         return (
             f"const auto* addr=ring_slots[group][slot]+warp*96+lane; "

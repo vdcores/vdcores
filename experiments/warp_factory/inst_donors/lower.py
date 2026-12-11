@@ -18,7 +18,10 @@ from flashinfer_decode import acquire_sources, HEADERS_SHA256, CCCL_SHA256, CCCL
 if __package__:
     from .operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
 else:
+    sys.path.insert(0, str(HERE.parent))
     from operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
+from llama.inst_warp_order import WarpOrder, attention_site, wrap
+
 KINDS = {"norm", "norm_reduce", "norm_apply", "rope", "attn_chunk", "attn_row", "attn_merge",
          "attn_scores", "attn_values", "pointwise", "gate", "silu", "mul", "residual_add"}
 
@@ -53,9 +56,31 @@ def pointwise_instructions(macro):
     return code
 
 
+def ordered_attention(inst, code, positions, vector_width, ticket, count):
+    if "order_wait" not in inst:
+        return code
+    # Online d depends on every exponentiation. QK and PV have independent
+    # vector results, so publish each before the nonblocking arrival.
+    inputs = {"attn_qk": "a.q[0]", "attn_online": "a.scores[0]", "attn_pv": "a.scores[0]"}
+    if inst["op"] == "attn_online":
+        checkpoint = "order_scratch[a.tid]=a.st.d;"
+    else:
+        name, length = ("scores", positions) if inst["op"] == "attn_qk" else ("st.o", vector_width)
+        checkpoint = f"\n#pragma unroll\nfor(int j=0;j<{length};++j) order_scratch[a.tid]=a.{name}[j];"
+    return wrap(inst, code, "a.tid", ticket, count, input_reg=inputs[inst["op"]], checkpoint=checkpoint)
+
+
 def emit(macro, model, batch, context):
     k, attrs = macro["kind"], macro["attrs"]
     ops = tuple(i["op"] for i in macro["insts"])
+    order = WarpOrder.parse(attrs.get("warp_order"))
+    site = attention_site(macro, order) if order else None
+    if order and site is None:
+        raise ValueError("No matching attention warp phase in this macro")
+    for pos, inst in enumerate(macro["insts"]):
+        expected = site[1] if site and site[0] == pos else None
+        if any(inst.get(key) != expected for key in ("order_wait", "order_arrive")):
+            raise ValueError("Invalid attention warp order endpoints")
     embed = bool(attrs.get("embed", False))
     fused = bool(attrs.get("fused_rope", False))
     patterns = {"norm": (("embed.gather",) if embed else ()) + NORM, "norm_reduce": NORM[:3],
@@ -157,7 +182,7 @@ def emit(macro, model, batch, context):
         X,Y,Z,T=(int(attrs.get(n,v)) for n,v in zip("xyzt",(16,4,4,16)))
         if X not in (16,32) or Y<=0 or Q//K%Y or Z<=0 or T<=0 or X*Y*Z>1024:
             raise ValueError(f"Bad attention geometry {(X,Y,Z,T)}")
-        if max(4*Z*T*D,4*Z*Y*(D+2))>48*1024 or X*Y*Z%32:
+        if max(4*Z*T*D,4*Z*Y*(D+2)) + (4*X*Y*Z if order else 0)>48*1024 or X*Y*Z%32:
             raise ValueError("Attention needs whole warps and at most 48 KiB of static CTA scratch")
         C=(S+Z*T-1)//(Z*T)
         fragments=str(attrs.get("out_layout","row")=="mma-B").lower()
@@ -175,10 +200,12 @@ def emit(macro, model, batch, context):
             grid,block=f"dim3({Q//Y},{C if split else 1},{B})",f"dim3({X},{Y},{Z})"
             body += [f"using A=Attention<{Q},{K},{D},{S},{X},{Y},{Z},{T}>;",
                      "A a; __shared__ A::Storage sm;"]
+            if order:
+                body.append(f"__shared__ volatile float order_scratch[{X*Y*Z}];")
             if k=="attn_values":
                 sig[0]=sig[2]="float*"
                 body += [f"a.stage<false,false,true>(sm,nullptr,p1,blockIdx.y*{Z*T});",
-                         "a.import_scores(p0);", "__syncthreads();","a.pv(sm);","a.export_pv(p2);"]
+                         "a.import_scores(p0);", "__syncthreads();", ordered_attention(macro["insts"][-1], "a.pv(sm);", T, D//X, "0", "1"), "a.export_pv(p2);"]
             else:
                 read_v = str(k != "attn_scores").lower()
                 if early_cache:
@@ -201,7 +228,10 @@ def emit(macro, model, batch, context):
                     body += [f"a.stage<false,true,{read_v}>(sm,p1,{vals},first);"]
                 body.append("__syncthreads();")
                 statements={"attn_qk":"a.qk(sm);","attn_online":"a.online(first);","attn_pv":"a.pv(sm);"}
-                body.extend(statements[op] for op in ops if op in statements)
+                for inst in macro["insts"]:
+                    if inst["op"] in statements:
+                        body.append(ordered_attention(inst, statements[inst["op"]], T, D//X,
+                                                      "block-begin", "1" if split else str(C)))
                 body += ["__syncthreads();", "}"]
                 if k=="attn_scores":
                     sig[-2:]=["float*","float*"]

@@ -114,6 +114,18 @@ def main():
             specs.extend(
                 [base, replace(base, atom=atom, a_stages=stages, a_prefill=stages)]
             )
+    from inst_warp_order import WarpOrder
+    for groups, window, atom, phase in (
+        (2, 0, "mma", "operand"),
+        (4, 2, "mma", "issue"),
+        (2, 1, "wgmma_rs", "issue"),
+        (2, 2, "wgmma_rs", "retire"),
+    ):
+        ref = replace(base, warps=4, atom=atom, depth=8)
+        specs.extend([ref, replace(ref, warp_order=WarpOrder(phase, groups, groups-1, window))])
+    for splits, policy in ((1, "progress"), (2, "progress_hint"), (3, "progress_on_full")):
+        ref = replace(base, batch=3, splits=splits)
+        specs.extend([ref, replace(ref, a_stages=2, packet_order=policy)])
     specs.extend([base, replace(base, preload_warps=1, preload_issuer=1)])
     specs.extend([base, replace(base, atom="wgmma_rs", splits=2, cluster_reduce=True)])
     specs.extend([base, replace(base, depth=12, prefetch="decoded_all")])
@@ -151,11 +163,17 @@ def main():
             )
         for spec in (base, group):
             y = torch.full_like(ref, float("nan"))
-            lib.project(spec, weights, x, y)
+            if spec.global_partials:
+                partial = torch.empty((spec.splits, *ref.shape), device="cuda", dtype=torch.float32)
+                lib.project(spec, weights, x, partial=partial)
+                lib.reduce(spec, partial, y)
+            else:
+                lib.project(spec, weights, x, y)
             torch.testing.assert_close(y, ref, atol=0, rtol=0)
         print(
             f"B{base.batch} {group.b_producer} {group.atom} groups={group.k_groups} "
-            f"issue={group.issue_group} slots={group.a_stages} prefill={group.a_prefill} split={group.splits} exact",
+            f"issue={group.issue_group} slots={group.a_stages} prefill={group.a_prefill} "
+            f"split={group.splits} order={group.packet_order or group.warp_order} exact",
             flush=True,
         )
 

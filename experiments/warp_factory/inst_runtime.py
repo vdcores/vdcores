@@ -87,7 +87,7 @@ class CompiledProgram:
     """Bind external tensors by SSA or binding name, then capture the compiled macro order."""
 
     @torch.inference_mode()
-    def __init__(self, plan, bindings, device=None):
+    def __init__(self, plan, bindings, device=None, *, observe_packet_order=False):
         self.plan = plan
         self.batch, self.context = plan["batch"], plan["context"]
         self.model_shape = plan.get("model", {})
@@ -131,7 +131,7 @@ class CompiledProgram:
                         t = self.buffers[name]
                         t.view(t.shape[-1] // 16, 8, 4, 2, 2)[:, self.batch :].zero_()
         with torch.cuda.device(self.device):
-            self._bind_calls()
+            self._bind_calls(observe_packet_order)
         self.outputs = {
             role: self.buffers[name] for role, name in plan["outputs"].items()
         }
@@ -181,7 +181,7 @@ class CompiledProgram:
         for name in required:
             resolve(name)
 
-    def _bind_calls(self):
+    def _bind_calls(self, observe_packet_order):
         grouped = {"dense": [], "donor": [], "misc": [], "retire": [], "lane": [], "ready":[]}
         for macro in self.macros:
             grouped[macro_provider(macro)].append(macro)
@@ -235,8 +235,14 @@ class CompiledProgram:
         for macro in grouped["retire"]:
             spec = parts[macro["inputs"][0]]
             lists[spec]["dense_reduce"] = macro["attrs"]["dense_reduce_insts"]
+        if observe_packet_order:
+            probed = [m for m in grouped["dense"] if m["kind"] == "dense"
+                      and specs[m["id"]].packet_order in inst_dense.progress.PROGRESS_POLICIES]
+            if len(probed) != 1:
+                raise ValueError("A readiness observation requires exactly one progress-admitted macro")
         self.dense_lib = (
-            inst_dense.compile_many(lists, instruction_lists=lists) if lists else None
+            inst_dense.compile_many(lists, instruction_lists=lists, observe_packet_order=observe_packet_order)
+            if lists else None
         )
         self.libraries = dict(libraries)
         self.dense_resources = {}
@@ -365,7 +371,7 @@ class CompiledDecode(CompiledProgram):
     """Hugging Face checkpoint and prefilled K/V adapter for the generic CUDA runner."""
 
     @torch.inference_mode()
-    def __init__(self, plan, model, seeded_kv):
+    def __init__(self, plan, model, seeded_kv, *, observe_packet_order=False):
         device = model.model.embed_tokens.weight.device
         if device.type != "cuda" or model.dtype != torch.bfloat16:
             raise ValueError("Expected a BF16 CUDA checkpoint")
@@ -399,7 +405,7 @@ class CompiledDecode(CompiledProgram):
                 cache[: self.active_batch, :, :-1].copy_(source)
                 cache[self.active_batch :, :, :-1].zero_()
                 bindings[name] = self.physical_cache[name] = cache
-        super().__init__(plan, bindings, device)
+        super().__init__(plan, bindings, device, observe_packet_order=observe_packet_order)
         self.outputs = {k: t[: self.active_batch] for k, t in self.outputs.items()}
 
     def capture(self, ids=None):

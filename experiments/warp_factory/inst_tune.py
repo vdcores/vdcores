@@ -95,7 +95,7 @@ def measure(args, proposals, ir, sm, model, prefix, ref, ids):
                 print(f"{name}: rejected by compiler ({exc})", flush=True)
                 continue
         try:
-            runner = CompiledDecode(plan, model, prefix)
+            runner = CompiledDecode(plan, model, prefix, observe_packet_order=args.observe_packet_order)
         except ValueError as exc:
             cases[name] = dict(schedule=schedule, passed=False, rejected=str(exc))
             continue
@@ -133,6 +133,8 @@ def measure(args, proposals, ir, sm, model, prefix, ref, ids):
             end.record()
             end.synchronize()
             ms = start.elapsed_time(end)
+            if args.observe_packet_order and r >= args.warmup:
+                case.setdefault("packet_readiness", []).append(runner.dense_lib.packet_choices())
             result = check(runner, ref, args.batch, case.get("witness"))
             case.setdefault("witness", result["witness"])
             case["passed"] &= result["passed"]
@@ -249,6 +251,8 @@ if __name__ == "__main__":
     p.add_argument("--prefix-cache-dir", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--emit-profile", type=Path)
+    p.add_argument("--observe-packet-order", action="store_true",
+                   help="Collect per-CTA packet readiness on each replay of a progress schedule")
     p.add_argument("--rounds", type=int, default=11)
     p.add_argument("--warmup", type=int, default=4)
     p.add_argument("--fixture-seed", type=int, default=791)

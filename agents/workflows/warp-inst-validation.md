@@ -177,3 +177,27 @@ na run python "$wf/inst_evolve.py" --model "$SNAPSHOT" \
     --proposer "$wf/examples/observed_rows.py" --iterations 4 --width 7 \
     --seed 3203 --order-seed 1253 --screen 21 --confirm 41 --holdout 81 --warmup 7
 ```
+
+## Profile progress-aware warp admission
+
+The approach catalog covers fixed warp cohorts, bounded leads, and PAWS-style ready-role selection. Build the matched schedules from the existing 1B checkpoint with batch 1 and context 256. The checker uses nvcc and cuobjdump on the host. It compares each arm's instructions, operands, placements and connections after removing the newly introduced order metadata. It also checks the enclosed SASS opcodes. For a historical replay, supply the archived control with `--base-profile`. The results bundle contains this profile under `base_profile`. [Catalog](../../experiments/warp_factory/inst-warp-order-approaches.json) · [H100 evidence](../../experiments/warp_factory/results/inst-warp-order-h100.json.gz)
+
+```sh
+wf=experiments/warp_factory
+out=.agentlog/warp-order-replay
+python "$wf/inst_order_check.py" --config "$SNAPSHOT/config.json" --output-dir "$out"
+python tests/script/warp_order_check.py
+na run python "$wf/llama/check_order_handoff.py"
+na run python "$wf/inst_tune.py" --model "$SNAPSHOT" --prefix-cache-dir "$out/prefix" \
+    --proposals "$out/packet-probe.json" --observe-packet-order --fixture-seed 2003203 \
+    --rounds 9 --warmup 3 --output "$out/readiness.json.gz"
+python "$wf/inst_order_check.py" --config "$SNAPSHOT/config.json" --output-dir "$out" \
+    --probe "$out/readiness.json.gz"
+for seed in 2003203 2003204; do
+    na run python "$wf/inst_tune.py" --model "$SNAPSHOT" --prefix-cache-dir "$out/prefix" \
+        --proposals "$out/next-round.json" --fixture-seed "$seed" --order-seed "$((seed+501))" \
+        --rounds 61 --warmup 8 --output "$out/next-$seed.json.gz"
+done
+```
+
+The trace records whether every consumer warp has reached admission and whether its bulk transfer is complete. The elected loader accumulates four counts locally and writes once per CTA. The host checks that the counts cover every contested packet. Use the separate, uninstrumented randomized timing runs for selection. `next-round-decision.json` records the observations and why the compiler proposed those arms. `incumbent` in the packet sweep is the free-running two-slot ring with the same four compute warps and one loader. `selected` is the existing full-decoder profile. `progress-profile.json` can be passed directly to `inst_bench.py --schedule-profile`. To expose all four families to the general optimizer, add `--catalog experiments/warp_factory/inst-warp-order-approaches.json` to `inst_evolve.py`.

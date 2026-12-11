@@ -773,6 +773,22 @@ def compile_program(
     place_dense(macros,graph.schedule)
     bind_endpoints(macros, values, programmatic)
     place_loads(macros,graph.schedule)
+    if graph.schedule.get("attention_order") is not None:
+        from llama.inst_warp_order import WarpOrder, attention_site, mark
+        order = WarpOrder.parse(graph.schedule["attention_order"])
+        placed = False
+        for m in macros:
+            if m["kind"] not in ("attn_chunk", "attn_row", "attn_scores", "attn_values"):
+                continue
+            site = attention_site(m, order)
+            if site:
+                pos, desc = site
+                m["insts"] = [dict(i) for i in m["insts"]]
+                mark(m["insts"], pos, pos, desc)
+                m["attrs"]["warp_order"] = graph.schedule["attention_order"]
+                placed = True
+        if not placed:
+            raise ValueError("The chosen partition has no direct attention phase for this warp order")
     from inst_dependencies import realization
 
     transfers = realization(graph, chosen, macros)

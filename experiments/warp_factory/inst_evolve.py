@@ -36,6 +36,15 @@ def movement_profile(plan, resources):
     """Describe the compiled load placements alongside measured role timings."""
     placements = {}
     for macro in plan["macros"]:
+        if "insts" not in macro:  # Older timing summaries omit physical placement.
+            continue
+        boundaries = [
+            dict(action=i["op"], event=key, **i[key])
+            for i in macro["insts"] for key in ("order_wait", "order_arrive") if key in i
+        ]
+        if macro["kind"].startswith("attn") and boundaries:
+            record = dict(role=macro["kind"], warp_order=boundaries)
+            placements.setdefault(digest(record), dict(record, macro_ids=[]))["macro_ids"].append(macro["id"])
         if macro["kind"] != "dense":
             continue
         a = macro["attrs"]
@@ -50,6 +59,10 @@ def movement_profile(plan, resources):
         record = dict(role=a["role"], atom=a.get("atom", "mma"), k_partitions=a["splits"],
                       tiles_per_cta=4 if a.get("atom") == "wgmma_rs" else a.get("tiles_per_cta", 1),
                       actions=moves, resources=resources.get(str(macro["id"]), {}))
+        if boundaries:
+            record["warp_order"] = boundaries
+        if a.get("packet_order"):
+            record["packet_admission"] = next(i["admission"] for i in ops if "admission" in i)
         if record["atom"] == "wgmma_rs":
             record.update(packet_stripes=a["warps"], compute_groups=a.get("compute_groups", a["warps"]))
         if a.get("a_prefill"):

@@ -13,9 +13,12 @@ from pathlib import Path
 
 if __package__:
     from . import inst_bulk_ring as bulk_ring, inst_warpgroup as warpgroup
+    from . import inst_warp_order as ordering, inst_progress as progress
 else:
     import inst_bulk_ring as bulk_ring
     import inst_warpgroup as warpgroup
+    import inst_warp_order as ordering
+    import inst_progress as progress
 
 HERE = Path(__file__).resolve().parent
 
@@ -65,6 +68,8 @@ class DenseSpec:
     preload_warps: int = 0
     preload_issuer: int = 0
     b_producer: str = "cooperative"
+    warp_order: ordering.WarpOrder | None = field(default=None, kw_only=True, repr=False)
+    packet_order: str | None = field(default=None, kw_only=True, repr=False)
     compute_groups: int | None = field(default=None, kw_only=True)
     a_prefill_at: str = field(default="entry", kw_only=True)
     issue_group: int = 4
@@ -117,6 +122,7 @@ class DenseSpec:
             not self.preload_warps or not 0 <= self.preload_issuer < self.warps
         ):
             raise ValueError("TMA issuer must belong to the compute CTA")
+        order_scratch = (4 if self.atom == "wgmma_rs" else 1) * self.k_groups * 128 if self.warp_order else 0
         if self.preload_warps:
             used = (
                 self.preload_warps * 1536
@@ -126,7 +132,7 @@ class DenseSpec:
             )
             if (
                 not 0 < self.preload_warps <= self.warps
-                or used + 256 > 49152
+                or used + order_scratch + 256 > 49152
                 or self.atom != "mma"
                 or self.a_stages
                 or self.worker_ctas
@@ -138,6 +144,12 @@ class DenseSpec:
                 raise ValueError(
                     "Cooperative TMA preload requires a first-packet slice that fits local shared memory"
                 )
+        if self.packet_order is not None and (
+            self.packet_order not in progress.ADMISSION_POLICIES
+            or self.a_stages != 2 or self.a_prefill or self.atom != "mma"
+            or self.work_packets // self.splits < 2
+        ):
+            raise ValueError("Packet admission requires a two-slot MMA ring with at least two loop packets")
         if self.a_stages:
             tiles = 4 if self.atom == "wgmma_rs" else 1
             shared_bytes = (
@@ -151,7 +163,7 @@ class DenseSpec:
                 )
             if (
                 self.a_stages not in (1, 2)
-                or shared_bytes + 256 > 49152
+                or shared_bytes + order_scratch + 256 > 49152
                 or self.depth != 4
                 or self.k_groups * tiles >= 32
                 or self.tiles_per_cta != 1
@@ -409,6 +421,8 @@ class DenseSpec:
             a_stages=a.get("a_stages", 0),
             atom=a.get("atom", "mma"),
             b_producer=a.get("b_producer", "cooperative"),
+            packet_order=a.get("packet_order"),
+            warp_order=ordering.WarpOrder.parse(a.get("warp_order")),
             compute_groups=a.get("compute_groups"),
             a_prefill_at=a.get("a_prefill_at", "entry"),
             issue_group=a.get("issue_group", 4),
@@ -770,6 +784,10 @@ def instruction_lists(spec_or_attrs):
                 )
             else:
                 op["execution"] = dict(first_warp=0, warp_count=warps, collective_threads=32)
+    if s.packet_order:
+        progress.annotate(s, lists["dense"])
+    if s.warp_order:
+        ordering.place_dense(s, lists["dense"])
     return lists
 
 
@@ -1075,7 +1093,25 @@ def emit(s, lists=None):
     ).hexdigest()[:16]
 
     def body(kind):
-        code = [_emit_inst(s, i) for i in lists[kind]]
+        stride = s.depth // 4
+        code = []
+        if kind == "dense" and s.warp_order:
+            threads = (4*s.k_groups if s.atom == "wgmma_rs" else s.warps*s.tiles_per_cta)*32
+            code.append(f"__shared__ volatile unsigned order_scratch[{threads}];")
+        for inst in lists[kind]:
+            args = {}
+            if "order_wait" in inst and s.warp_order.phase == "operand":
+                packet = inst["inputs"][0]
+                result = inst["outputs"][0]
+                args = dict(input_reg=f"{packet}.codes.x", checkpoint="".join(
+                    f"order_scratch[threadIdx.x]={result}.{field};" for field in "xyzw"))
+            elif "order_wait" in inst:
+                # Bind admission to an actual A register. Hopper can defer
+                # blocking independent ALU instructions after BAR.SYNC.
+                fragment = inst["inputs"][1]
+                args = dict(input_reg=f"{fragment}.x")
+            code.append(ordering.wrap(inst, _emit_inst(s, inst), "threadIdx.x",
+                                      f"(iter-first)/{stride}", f"(end-first+{stride-1})/{stride}", **args))
         if kind == "dense" and s.norm_delivery == "warp_registers":
             code.insert(0, f"RegisterRow<{s.warps},{4*s.packets}> row;")
         return "\n".join(code)
@@ -1256,6 +1292,19 @@ class Library:
                 collect.argtypes = [ctypes.c_void_p] * 4
                 self.collectors[s] = collect
 
+    def packet_choices(self):
+        spec, = [s for s in self.keys if s.packet_order in progress.PROGRESS_POLICIES]
+        count = spec.rows // 16 * spec.splits
+        raw = (ctypes.c_uint * (4 * count))()
+        read = self._so.wf_read_choices
+        read.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+        if read(raw) != 0:
+            raise RuntimeError("Reading packet admission histogram failed")
+        bins = [sum(raw[j::4]) for j in range(4)]
+        if sum(bins) != (spec.work_packets - spec.splits) * spec.rows // 16:
+            raise ValueError("Packet readiness samples do not cover every contested tile")
+        return dict(zip(("neither", "full_only", "consumers_only", "both"), bins))
+
     def resources(self, spec):
         probe = getattr(self._so, "resources_" + self.keys[spec])
         probe.argtypes = [ctypes.POINTER(ctypes.c_int)] * 4
@@ -1423,7 +1472,7 @@ class Library:
             self.epilogue(spec, rounded, y, residual)
 
 
-def compile_many(specs, instruction_lists=None):
+def compile_many(specs, instruction_lists=None, *, observe_packet_order=False):
     """Build supplied SSA instructions once, before capture. Equal specs share one function."""
     programs = {
         s: emit(s, None if instruction_lists is None else instruction_lists[s])
@@ -1470,6 +1519,33 @@ def compile_many(specs, instruction_lists=None):
         flags.append(f"-I{cutlass_include}")
         source = '#include "inst_warpgroup.cuh"\n' + source
         header_names += ("inst_warpgroup.cuh",)
+    if any(s.packet_order in progress.PROGRESS_POLICIES for s in programs):
+        source = """
+#include <cuda_runtime.h>
+#include <stdint.h>
+__device__ __forceinline__ bool wf_test_phase(const uint64_t &bar, unsigned phase) {
+    unsigned result, addr = __cvta_generic_to_shared(&bar);
+    asm volatile("{.reg .pred p; mbarrier.test_wait.parity.shared::cta.b64 p,[%1],%2;"
+                 "selp.u32 %0,1,0,p;}" : "=r"(result) : "r"(addr), "r"(phase) : "memory");
+    return result != 0;
+}
+""" + source
+    if observe_packet_order:
+        observed = [s for s in programs if s.packet_order in progress.PROGRESS_POLICIES]
+        if len(observed) != 1:
+            raise ValueError("Observe one progress-admitted projection geometry at a time")
+        spec, = observed
+        blocks = spec.rows // 16 * spec.splits
+        source = f"#include <cuda_runtime.h>\n__device__ unsigned wf_choices[{blocks}][4];\n" + """
+__device__ void wf_record(const unsigned (&hits)[4]) {
+    unsigned block = blockIdx.y * gridDim.x + blockIdx.x;
+    for (unsigned j = 0; j < 4; ++j) wf_choices[block][j] = hits[j];
+}
+extern "C" int wf_read_choices(unsigned *out) {
+    return cudaMemcpyFromSymbol(out, wf_choices, sizeof(wf_choices));
+}
+#define WF_OBSERVE_CHOICES(requested,full) (++hits[2*int(requested)+int(full)])
+""" + source
     header_bytes = {name: (HERE / name).read_bytes() for name in header_names}
     inputs = {
         name: hashlib.sha256(content).hexdigest()

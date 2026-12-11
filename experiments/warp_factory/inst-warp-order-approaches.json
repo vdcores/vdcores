@@ -1,0 +1,65 @@
+[
+  {
+    "id": "attention-warp-order",
+    "category": "When and where assigned warps execute",
+    "roles": ["attn_chunk", "attn_row", "attn_scores", "attn_values"],
+    "signal": "Warps processing independent KV positions contend for the same attention phase.",
+    "approach": "Partition compute warps into contiguous cohorts and order admission to QK, online softmax or PV using CTA named barriers.",
+    "tradeoff": "Starting one cohort earlier may overlap its next phase with the following cohort. Waiting can underutilize the SFU or delay the merge.",
+    "variants": {
+      "free": {"attention_order": null},
+      "qk": {"attention_order": {"phase":"qk","groups":2}},
+      "softmax": {"attention_order": {"phase":"softmax","groups":2}},
+      "pv": {"attention_order": {"phase":"pv","groups":2}},
+      "softmax-reverse": {"attention_order": {"phase":"softmax","groups":2,"first":1}},
+      "pv-four": {"attention_order": {"phase":"pv","groups":4}}
+    }
+  },
+  {
+    "id": "gate-warp-order",
+    "category": "When and where assigned warps execute",
+    "roles": ["dense/gateup"],
+    "signal": "Packed BF16 weight reconstruction and Tensor Core issue share the CTA front end.",
+    "approach": "Stagger the first operand decode or MMA issue among warp cohorts, or bound their lead over successive K-loop iterations.",
+    "tradeoff": "A startup handoff pays once. A cyclic handoff constrains skew for longer at the cost of additional barrier arrivals.",
+    "variants": {
+      "free": {"dense":{"$gateup":{"warp_order":null}}},
+      "operand": {"dense":{"$gateup":{"warp_order":{"phase":"operand","groups":2}}}},
+      "issue": {"dense":{"$gateup":{"warp_order":{"phase":"issue","groups":2}}}},
+      "issue-one-ahead": {"dense":{"$gateup":{"warp_order":{"phase":"issue","groups":2,"window":1}}}},
+      "issue-two-ahead": {"dense":{"$gateup":{"warp_order":{"phase":"issue","groups":2,"window":2}}}}
+    }
+  },
+  {
+    "id": "head-warpgroup-order",
+    "category": "When and where assigned warps execute",
+    "roles": ["dense/head"],
+    "signal": "Multiple WGMMA collectives share issue bandwidth after activation staging.",
+    "approach": "Keep the four-stripe packed head, two compute warpgroups and a B loader fixed. Release the next group at WGMMA commit or after its wait.",
+    "tradeoff": "Commit permits overlapping in-flight work. Holding the turn through completion gives stronger isolation at a potentially higher cost.",
+    "variants": {
+      "free": {"projection":{"$head":{"warps":4,"stages":8,"splits":1,"order":"packet_first","weight_layout":"k-major"}},"dense":{"$head":{"atom":"wgmma_rs","compute_groups":2,"b_producer":"loader_warp","warp_order":null}}},
+      "commit": {"projection":{"$head":{"warps":4,"stages":8,"splits":1,"order":"packet_first","weight_layout":"k-major"}},"dense":{"$head":{"atom":"wgmma_rs","compute_groups":2,"b_producer":"loader_warp","warp_order":{"phase":"issue"}}}},
+      "retire": {"projection":{"$head":{"warps":4,"stages":8,"splits":1,"order":"packet_first","weight_layout":"k-major"}},"dense":{"$head":{"atom":"wgmma_rs","compute_groups":2,"b_producer":"loader_warp","warp_order":{"phase":"retire"}}}},
+      "commit-one-ahead": {"projection":{"$head":{"warps":4,"stages":8,"splits":1,"order":"packet_first","weight_layout":"k-major"}},"dense":{"$head":{"atom":"wgmma_rs","compute_groups":2,"b_producer":"loader_warp","warp_order":{"phase":"issue","window":1}}}}
+    }
+  },
+  {
+    "id": "head-packet-progress",
+    "source": "https://engineering.purdue.edu/tgrogers/publication/shen-micro-2026/shen-micro-2026.pdf",
+    "category": "When and where assigned warps execute",
+    "roles": ["dense/head"],
+    "signal": "Two ring slots allow a loader with a reusable slot to compete with consumers at a full-slot wait. Probe both readiness bits and check stage delay disparity.",
+    "approach": "Order the CUTLASS bulk-copy warp and the packed MMA consumer warps by task ID and remaining SM90 issue delay at packet admission. Compare with free and fixed grants on identical work.",
+    "tradeoff": "The one-way hint leaves consumers free. Strict grants serialize the selected boundary. Sampling after transfer completion gives priority more opportunities and delays the next prefetch. PDL can overlap an independent incoming grid. Use the matched full-then-issue arm to isolate the priority effect.",
+    "variants": {
+      "free": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":null}}},
+      "producer-first": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":"producer_first"}}},
+      "consumer-first": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":"consumer_first"}}},
+      "progress-hint": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":"progress_hint"}}},
+      "progress-on-full": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":"progress_on_full"}}},
+      "full-then-issue": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":"full_then_issue"}}},
+      "progress": {"projection":{"$head":{"warps":4,"stages":4,"splits":1,"order":"preload","weight_layout":"k-major"}},"dense":{"$head":{"atom":"mma","a_stages":2,"packet_order":"progress"}}}
+    }
+  }
+]
