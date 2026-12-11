@@ -65,7 +65,7 @@ def specialize(s, seq, make):
             make("warpgroup.wait", [f"committed{last}", *fragments], [f"acc{last}"]),
         ]
     result = prefix + loop + seq[end:]
-    compute = 4 * s.warps
+    compute = 4 * s.k_groups
     total = compute + s.loader_warps + int(bool(s.a_stages))
     for inst in result:
         op = inst["op"]
@@ -116,7 +116,8 @@ def lower(s, i):
     w = s.warps
     placement = i.get("execution", {})
     loader = placement.get("first_warp", 0) > 0
-    readers = w * 128
+    place = f"StripePlacement<{w},{s.k_groups}>"
+    readers = s.k_groups * 128
     dedicated = f"threadIdx.x >= {readers}"
     if op == "load.weight.prefetch":
         # The first actual register load is hoisted across the acquire below.
@@ -124,7 +125,7 @@ def lower(s, i):
     if op == "weight.prime.register":
         return (
             f"packed_packet::Quartet prime{{}}; if(threadIdx.x < {readers}) "
-            f"prime=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,first,warp,lane);"
+            f"prime=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,{place}::packet(first),{place}::rank(first,warp),lane);"
         )
     if op == "activation.stage.shared":
         count = s.cols // 8 + 7 if s.batch == 1 else s.cols
@@ -157,12 +158,12 @@ def lower(s, i):
         return f"float4 accum=initial;\n#pragma unroll{unroll}\nfor(int iter=first;iter<end;iter+={s.depth // 4}) {{"
     if op == "load.weight.packet":
         p = i["attrs"]["packet"]
-        expr = f"load_packet<{w},{s.tile_group},{s.packets}>(weight,tile,iter+{p},warp,lane)"
+        expr = f"load_packet<{w},{s.tile_group},{s.packets}>(weight,tile,{place}::packet(iter+{p}),{place}::rank(iter+{p},warp),lane)"
         return f"auto {v[0]}=" + (f"iter==first?prime:{expr};" if not p else expr + ";")
     if op == "gmma.descriptor.b":
         step = i["attrs"]["step"]
         return (
-            f"auto {v[0]}=b_descriptor<{s.batch}>(staged_b,(iter*4+{step})*{w}+warp);"
+            f"auto {v[0]}=b_descriptor<{s.batch}>(staged_b,{place}::k_tile(iter+{step // 4},warp,{step % 4}));"
         )
     if op == "warpgroup.fence":
         return (
@@ -179,6 +180,11 @@ def lower(s, i):
         )
     if op == "loop.k.end":
         return "} auto loop_sum=accum;"
+    if s.k_groups == 1:
+        if op in ("partial.publish", "cta.sync"):
+            return ""
+        if op == "partial.reduce.warps":
+            return f"auto reduced={a[0]};"
     if op == "cta.sync":
         retire = "" if s.cluster_reduce else " if(warp) return;"
         return f'asm volatile("bar.sync 1, {readers};" ::: "memory");' + retire

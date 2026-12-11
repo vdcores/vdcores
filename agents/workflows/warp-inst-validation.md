@@ -17,6 +17,29 @@ na run python "$W/inst_evolve.py" --base-catalog "$W/inst-warpgroup-approaches.j
 
 The same run directory resumes a matching compiler and fixture. To search the ordinary connection and partition catalog together with these families, pass `--catalog "$W/inst-warpgroup-approaches.json"` with the default base catalog. Each round records the CUPTI intervals, PDL overlap, instruction ownership, compiled register and shared-memory usage, and per-replay numerical checks. The two held-out comparisons determine acceptance. To replay a measured screen directly, pass `--proposals "$W/results/inst-warpgroup-h100.json.gz" --study prefill` to `inst_tune.py` with the checkpoint, prefix cache, output, fixture seed, and timing parameters from that study.
 
+### Comparing the same preload across a partition
+
+The matched RMS→Gate/Up studies use a fixed checkpoint, packing, compute atom and CTA geometry within each early/late pair. They disable upstream successor hints. Use either 2003203 or 2003204 for `SEED`. The three studies time a consumer L2 hint, a bounded shared-memory copy, and a WGMMA shared-memory ring.
+
+```sh
+W=experiments/warp_factory
+SEED=2003204
+for family in hint bounded ring; do
+    case "$family" in
+        hint) offset=563 ;;
+        bounded) offset=331 ;;
+        ring) offset=157 ;;
+    esac
+    na run python "$W/inst_tune.py" --model "$SNAPSHOT" \
+        --prefix-cache-dir .agentlog/warp-factory-inst/prefix \
+        --proposals "$W/results/inst-preload-cut-h100.json.gz" --study "$family-$SEED" \
+        --fixture-seed "$SEED" --order-seed "$((SEED+offset))" --warmup 8 --rounds 81 \
+        --output "build/warp_factory/$family-$SEED.json.gz"
+done
+```
+
+Compare `entry` and `input_ready` within a cut to measure the end-to-end effect of advancing the preload. In the fused macro, `after_acquire` issues after Out publishes its result and before the CTA normalizes the row. Comparing it with `input_ready` isolates that local interval. In the split schedule, Gate/Up performs its own transfer on either side of the wait for the RMS grid. The bounded copy keeps barrier initialization and byte expectation at entry in all arms. The ring moves its initialization with its prologue. Check the archive's emitted instructions, graph edges, binary disassembly markers and CUPTI intervals alongside the replay times.
+
 ## Native comparison
 
 Build the identical native dispatch used for the paired fixtures. The file includes both head dimensions and BLOAD variants.

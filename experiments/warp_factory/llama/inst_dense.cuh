@@ -16,6 +16,18 @@ template <int Tiles, int Packets>
 __device__ __forceinline__ int packet_address(int tile, int packet) {
     return (tile / Tiles * Packets + packet) * Tiles + tile % Tiles;
 }
+// Each stored stripe contains four successive MMA fragments. Fewer compute
+// groups visit a packet in several waves while retaining its offline layout.
+template <int Stripes, int Groups>
+struct StripePlacement {
+    static_assert(Groups > 0 && Stripes % Groups == 0);
+    static constexpr int waves = Stripes / Groups;
+    __device__ static int packet(int wave) { return wave / waves; }
+    __device__ static int rank(int wave, int group) { return wave % waves * Groups + group; }
+    __device__ static int k_tile(int wave, int group, int fragment) {
+        return (packet(wave) * 4 + fragment) * Stripes + rank(wave, group);
+    }
+};
 template <int Warps, int Tiles, int Packets>
 __device__ __forceinline__ packed_packet::Quartet load_packet(const uint4 *weights, int tile,
                                                               int packet, int warp, int lane) {

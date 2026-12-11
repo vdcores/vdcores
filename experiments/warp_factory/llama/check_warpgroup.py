@@ -45,6 +45,33 @@ def check_placement():
         < ops.index("pdl.acquire")
         < ops.index("packet.wait.ready")
     )
+
+    def instructions(body):
+        return [{k: v for k, v in inst.items() if k != "execution"} for inst in body]
+
+    single = replace(spec, compute_groups=1)
+    one = inst_dense.instruction_lists(single)["dense"]
+    assert instructions(one) == instructions(seq)
+    assert one[ops.index("wgmma.m64n8k16.rs")]["execution"]["warp_count"] == 4
+    assert one[ops.index("packet.copy.async")]["execution"]["first_warp"] == 4
+    assert single.work_packets == 2 * spec.work_packets
+
+    for ranks in (0, 1):
+        for point in ("entry", "after_acquire", "input_ready"):
+            mma = inst_dense.DenseSpec(256, 1024, 1, acquire=True)
+            for base, move in (
+                (single, "packet.prefill.copy"),
+                (replace(mma, preload_warps=1), "preload.issue"),
+                (mma, "load.weight.prefetch"),
+            ):
+                placed = replace(base, norm_ranks=ranks, a_prefill_at=point)
+                plan = inst_dense.instruction_lists(placed)
+                inst_dense.emit(placed, plan)
+                names = [i["op"] for i in plan["dense"]]
+                copy = names.index(move)
+                assert (copy < names.index("pdl.acquire")) == (point == "entry")
+                if ranks:
+                    assert (copy < names.index("norm_load")) == (point != "input_ready")
     for mutation in ("split collective", "release before read"):
         broken = deepcopy(program)
         body = broken["dense"]
@@ -90,6 +117,16 @@ def main():
     specs.extend([base, replace(base, preload_warps=1, preload_issuer=1)])
     specs.extend([base, replace(base, atom="wgmma_rs", splits=2, cluster_reduce=True)])
     specs.extend([base, replace(base, depth=12, prefetch="decoded_all")])
+    for groups in (1, 2):
+        for knobs in (
+            dict(depth=8, batch=3, b_producer="loader_pair", weight_layout="tile8"),
+            dict(depth=4, a_stages=2, a_prefill=2, weight_layout="k-major"),
+            dict(depth=4, splits=2, cluster_reduce=True),
+        ):
+            ref_spec = replace(base, warps=4, batch=knobs.get("batch", 1),
+                               depth=knobs["depth"], weight_layout=knobs.get("weight_layout", "row"))
+            candidate = replace(ref_spec, atom="wgmma_rs", compute_groups=groups, **knobs)
+            specs.extend([ref_spec, candidate])
     lib = inst_dense.compile_many(specs)
     print(lib.path, flush=True)
     codec = packed.build_library()
@@ -97,10 +134,15 @@ def main():
     # Mix exponent ranges so each schedule consumes both packed values and
     # verbatim repairs. Every row is an integer multiple of one power of two.
     matrix[: matrix.shape[0] // 2].mul_(2**-10)
-    weights = packed_packet.prepare_from_dense(
+    original = packed_packet.prepare_from_dense(
         codec, lane_weight([matrix], False), 2, lane_repair=True
     )
+    layouts = {}
     for base, group in zip(specs[::2], specs[1::2]):
+        key = (base.warps, base.weight_layout)
+        if key not in layouts:
+            layouts[key] = inst_dense.prepare_weight(original, base)
+        weights = layouts[key]
         x = torch.randint(-4, 5, (base.batch, base.cols), device="cuda").bfloat16()
         ref = (x.float() @ matrix.float().T).bfloat16()
         if base.input_fragments:
@@ -112,7 +154,8 @@ def main():
             lib.project(spec, weights, x, y)
             torch.testing.assert_close(y, ref, atol=0, rtol=0)
         print(
-            f"B{base.batch} {group.b_producer} {group.atom} group={group.issue_group} slots={group.a_stages} prefill={group.a_prefill} split={group.splits} exact",
+            f"B{base.batch} {group.b_producer} {group.atom} groups={group.k_groups} "
+            f"issue={group.issue_group} slots={group.a_stages} prefill={group.a_prefill} split={group.splits} exact",
             flush=True,
         )
 

@@ -65,6 +65,8 @@ class DenseSpec:
     preload_warps: int = 0
     preload_issuer: int = 0
     b_producer: str = "cooperative"
+    compute_groups: int | None = field(default=None, kw_only=True)
+    a_prefill_at: str = field(default="entry", kw_only=True)
     issue_group: int = 4
     successor_bytes: int = 0
     successor_chunk: int = 16384
@@ -85,6 +87,17 @@ class DenseSpec:
             )
         if self.warps not in (2, 4, 8, 16, 32) or self.depth not in (4, 8, 12, 16):
             raise ValueError("Invalid warp count or packet lookahead")
+        if self.compute_groups is not None and (
+            self.atom != "wgmma_rs" or type(self.compute_groups) is not int
+            or self.compute_groups not in (1, 2, 4, 8) or self.warps % self.compute_groups
+        ):
+            raise ValueError("WGMMA compute groups must evenly divide the packed K stripes")
+        if self.a_prefill_at not in ("entry", "after_acquire", "input_ready"):
+            raise ValueError("Unknown weight preload issue point")
+        if self.a_prefill_at != "entry" and not (self.a_prefill or self.preload_warps):
+            if (self.atom != "mma" or self.a_stages or self.packet_delivery != "register"
+                    or self.prefetch not in ("l2", "l2_full", "bulk_cta", "bulk_warp")):
+                raise ValueError("This weight delivery cannot move across activation readiness")
         if self.splits < 1:
             raise ValueError("Need at least one K partition")
         if self.release_at not in (
@@ -95,7 +108,7 @@ class DenseSpec:
         ):
             raise ValueError("Unknown outgoing PDL release point")
         if self.a_prefill and not 0 < self.a_prefill <= min(
-            self.a_stages, self.packets // self.splits
+            self.a_stages, self.work_packets // self.splits
         ):
             raise ValueError(
                 "The TMA prologue must fit available full packets and empty ring slots"
@@ -128,8 +141,8 @@ class DenseSpec:
         if self.a_stages:
             tiles = 4 if self.atom == "wgmma_rs" else 1
             shared_bytes = (
-                tiles * self.a_stages * (self.warps * 1536 + 16)
-                + tiles * self.warps * 32 * 16
+                tiles * self.a_stages * (self.k_groups * 1536 + 16)
+                + tiles * self.k_groups * 32 * 16
                 + (self.cols * 2 + 128 if self.norm_ranks else 0)
             )
             if tiles == 4:
@@ -140,7 +153,7 @@ class DenseSpec:
                 self.a_stages not in (1, 2)
                 or shared_bytes + 256 > 49152
                 or self.depth != 4
-                or self.warps * tiles >= 32
+                or self.k_groups * tiles >= 32
                 or self.tiles_per_cta != 1
                 or self.worker_ctas
                 or self.norm_ranks > 1
@@ -159,10 +172,10 @@ class DenseSpec:
         if self.atom == "wgmma_rs":
             if (
                 self.rows % 64
-                or self.warps * 4 + self.loader_warps > 32
+                or self.k_groups * 4 + self.loader_warps > 32
                 or self.issue_group not in (1, 2, 4, 8)
                 or self.depth % self.issue_group
-                or self.packets % (self.splits * (self.depth // 4))
+                or self.work_packets % (self.splits * (self.depth // 4))
                 or (self.cluster_reduce and self.loader_warps)
                 or self.norm_ranks > 1
                 or self.worker_ctas
@@ -270,7 +283,7 @@ class DenseSpec:
             raise ValueError(
                 "Packed Gate output requires complete 16-feature activation fragments"
             )
-        if not 1 <= self.batch <= 8 or not 1 <= self.splits <= self.packets:
+        if not 1 <= self.batch <= 8 or not 1 <= self.splits <= self.work_packets:
             raise ValueError("Invalid active batch or K partition count")
         if self.tile_stripes not in (1, 2, 4, 8, 16, 32):
             raise ValueError("Output tile stripes must be a power of two up to 32")
@@ -306,6 +319,19 @@ class DenseSpec:
             raise ValueError("Output tile group does not divide the matrix")
         if self.order not in ("preload", "packet_first", "stream"):
             raise ValueError("Unknown instruction order")
+
+    @property
+    def k_groups(self):
+        return self.warps if self.compute_groups is None else self.compute_groups
+
+    @property
+    def work_packets(self):
+        return self.packets * (self.warps // self.k_groups)
+
+    @property
+    def norm_warps(self):
+        available = min(self.warps, 4 * self.k_groups) if self.atom == "wgmma_rs" else self.warps
+        return min(available, (self.cols + 255) // 256)
 
     @property
     def loader_warps(self):
@@ -383,6 +409,8 @@ class DenseSpec:
             a_stages=a.get("a_stages", 0),
             atom=a.get("atom", "mma"),
             b_producer=a.get("b_producer", "cooperative"),
+            compute_groups=a.get("compute_groups"),
+            a_prefill_at=a.get("a_prefill_at", "entry"),
             issue_group=a.get("issue_group", 4),
             tile_stripes=a.get("tile_stripes", 1),
         )
@@ -656,6 +684,8 @@ def instruction_lists(spec_or_attrs):
         lists["dense"] = bulk_ring.preload(s, lists["dense"], instruction)
     if s.a_stages:
         lists["dense"] = bulk_ring.specialize(s, lists["dense"], instruction)
+    elif not s.preload_warps and s.a_prefill_at != "entry":
+        lists["dense"] = bulk_ring.place_hint(s, lists["dense"], instruction)
     if s.successor_bytes:
         seq = lists["dense"]
         start = int(seq[0]["op"] == "pdl.trigger")
@@ -690,7 +720,7 @@ def instruction_lists(spec_or_attrs):
             trigger["op"] = "pdl.trigger.first"
         if s.atom == "wgmma_rs" and s.release_at != "input_ready":
             trigger["execution"] = dict(
-                first_warp=0, warp_count=4 * s.warps, collective_threads=32
+                first_warp=0, warp_count=4 * s.k_groups, collective_threads=32
             )
         trigger["inputs"] = inputs
         seq.insert(index, trigger)
@@ -704,7 +734,7 @@ def instruction_lists(spec_or_attrs):
                 warps = (
                     s.warps
                     if s.norm_delivery == "warp_registers"
-                    else min(s.warps, (s.cols + 255) // 256)
+                    else s.norm_warps
                 )
                 op["execution"] = dict(
                     first_warp=0, warp_count=warps, collective_threads=32
@@ -714,7 +744,7 @@ def instruction_lists(spec_or_attrs):
                 and s.a_stages
                 and op["op"] in ("pdl.acquire", "norm_reduce", "cta.broadcast")
             ):
-                total = (4 if s.atom == "wgmma_rs" else 1) * s.warps + 1
+                total = (4 if s.atom == "wgmma_rs" else 1) * s.k_groups + 1
                 op["execution"] = dict(
                     first_warp=0, warp_count=total, collective_threads=32
                 )
@@ -813,7 +843,7 @@ def _emit_inst(s, i):
         if emitted is not None:
             return emitted
     a, v, attrs = i["inputs"], i["outputs"], i["attrs"]
-    r, b, w, d = s.rows, s.batch, s.warps, s.depth
+    r, b, w, d = s.rows, s.batch, s.k_groups, s.depth
     layout = str(s.output_fragments).lower()
     guarded = s.packets % s.splits != 0 or s.packets // s.splits % (d // 4) != 0
     if s.norm_delivery == "warp_registers":
@@ -836,7 +866,7 @@ def _emit_inst(s, i):
                 return f"auto {v[0]}=(iter+{j//4}<end)?row.fragment(iter*4+{j},lane):uint2{{}};"
             return f"auto {v[0]}=row.fragment(iter*4+{j},lane);"
     if s.norm_ranks and kind.startswith("norm_"):
-        n = min(s.warps * 32, 32 * ((s.cols + 255) // 256))
+        n = 32 * s.norm_warps
         if kind == "norm_load":
             rank = (
                 "cooperative_groups::this_cluster().block_rank()"
@@ -1088,10 +1118,10 @@ int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
 {body("dense")}
 }}"""
     if s.atom == "wgmma_rs":
-        kernel = f"""__global__ __launch_bounds__({128*s.warps + 32*(s.loader_warps + bool(s.a_stages))}) void {cluster_dims}dense_{key}({args}) {{
+        kernel = f"""__global__ __launch_bounds__({128*s.k_groups + 32*(s.loader_warps + bool(s.a_stages))}) void {cluster_dims}dense_{key}({args}) {{
 int group=threadIdx.x/32%4, warp=threadIdx.x/128, lane=threadIdx.x%32;
 int tile={tile_rank("blockIdx.x")}*4+group, split=blockIdx.y;
-int first={s.packets}*split/{s.splits}, end={s.packets}*(split+1)/{s.splits};
+int first={s.work_packets}*split/{s.splits}, end={s.work_packets}*(split+1)/{s.splits};
 {body("dense")}
 }}"""
     if s.worker_ctas and s.worker_ctas < s.rows // (16 * s.tiles_per_cta):
@@ -1140,7 +1170,7 @@ return cudaLaunchKernelEx(&cfg,{kernel_name},{arguments});"""
     dense_blocks = groups
     if s.worker_ctas:
         dense_blocks = min(dense_blocks, s.worker_ctas)
-    threads = (cta_tiles*s.warps + s.loader_warps + int(bool(s.a_stages)) + int(s.packet_delivery=="loader_warp"))*32
+    threads = (cta_tiles*s.k_groups + s.loader_warps + int(bool(s.a_stages)) + int(s.packet_delivery=="loader_warp"))*32
     dense_launch = launch("dense_" + key, args6, "grid", threads, s.acquire)
     probe = ""
     if s.norm_ranks > 1:

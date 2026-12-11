@@ -10,9 +10,34 @@ PRODUCER = (
 CONSUMER = ("packet.wait.ready", "packet.read.shared", "packet.release")
 
 
+def preload_anchor(seq, point):
+    if point == "entry":
+        return None
+    names = {"pdl.acquire"}
+    if point == "input_ready":
+        names.update(("cta.broadcast", "norm.apply.register"))
+    return next((op for op in reversed(seq) if op["op"] in names), None)
+
+
+def place_hint(s, seq, make):
+    """Move a consumer's L2 hint, preserving execution order in the SSA."""
+    result = [i for i in seq if i["op"] != "load.weight.prefetch"]
+    for i in result:
+        if i["op"] == "pdl.acquire":
+            i["inputs"].remove("prefetched")
+    anchor = preload_anchor(result, s.a_prefill_at)
+    start = result.index(anchor) + 1 if anchor else int(result[0]["op"] == "pdl.trigger")
+    hint = make("load.weight.prefetch", ["weight", *(anchor["outputs"] if anchor else [])],
+                ["prefetched"])
+    consumer = next(i for i in result[start:] if i["op"] in ("norm_load", "loop.k.begin"))
+    consumer["inputs"].append("prefetched")
+    result.insert(start, hint)
+    return result
+
+
 def specialize(s, seq, make):
     tiles = 4 if s.atom == "wgmma_rs" else 1
-    warps = tiles * s.warps
+    warps = tiles * s.k_groups
     loader = {"first_warp": warps, "warp_count": 1, "collective_threads": 32}
     compute = {"first_warp": 0, "warp_count": warps, "collective_threads": 32}
     group = {"first_warp": 0, "warp_count": warps + 1, "collective_threads": 32}
@@ -94,9 +119,17 @@ def specialize(s, seq, make):
         # empty slot in the prologue. The cyclic producer resumes at a_prefill.
         result = [i for i in result if i["op"] not in ("packet.hint", "packet.init")]
         start = int(result[0]["op"] == "pdl.trigger")
+        anchor = preload_anchor(result, s.a_prefill_at)
+        if anchor:
+            start = result.index(anchor) + 1
+        if s.a_prefill_at != "entry":
+            for inst in result:
+                if inst["op"] == "pdl.acquire":
+                    inst["inputs"] = ["activation"]
         prefill = [
             dict(
-                make("packet.init", outputs=["ring", "ready_channel", "empty_channel"]),
+                make("packet.init", anchor["outputs"] if anchor else [],
+                     ["ring", "ready_channel", "empty_channel"]),
                 execution=group,
             )
         ]
@@ -116,11 +149,13 @@ def specialize(s, seq, make):
                 ),
             ]
             issued = f"prefill{q}"
-        for i in result:
+        for pos, i in enumerate(result):
             i["inputs"] = [
                 issued if n in ("first_packet", "prefetched") else n
                 for n in i["inputs"]
             ]
+            if pos >= start and i["op"] == "norm_load":
+                i["inputs"].append(issued)
             if i["op"] == "packet.producer.begin":
                 i["inputs"].append(issued)
                 if ready:
@@ -148,13 +183,18 @@ def specialize(s, seq, make):
 
 def lower(s, i):
     t = 4 if s.atom == "wgmma_rs" else 1
-    w, slots = s.warps, s.a_stages
+    w, slots = s.k_groups, s.a_stages
+    place = f"StripePlacement<{s.warps},{w}>"
+
+    def source(wave):
+        return (f"weight+(packet_address<{s.tile_group},{s.packets}>(tile-group+lane,"
+                f"{place}::packet({wave}))*{s.warps}+{place}::rank({wave},0))*96")
+
     op = i["op"]
     owner = f"threadIdx.x >= {32 * t * w}"
     if op == "packet.hint":
         return (
-            f"if({owner} && lane<{t}) {{auto src=weight+packet_address<{s.tile_group},{s.packets}>"
-            f"(tile-group+lane,first)*{w * 96}; cute::SM90_BULK_COPY_G2S::PREFETCH::copy(src,{w * 96 * 16});}}"
+            f"if({owner} && lane<{t}) {{auto src={source('first')}; cute::SM90_BULK_COPY_G2S::PREFETCH::copy(src,{w * 96 * 16});}}"
         )
     if op == "packet.init":
         return (
@@ -174,7 +214,7 @@ def lower(s, i):
             )
         return (
             begin
-            + f"{{auto src=weight+packet_address<{s.tile_group},{s.packets}>(tile-group+lane,first+{q})*{w * 96}; "
+            + f"{{auto src={source(f'first+{q}')}; "
             f"cute::SM90_BULK_COPY_G2S::copy(src,&ready_bar[lane][{q}],ring_slots[lane][{q}],{w * 1536});}}"
         )
     if op == "packet.producer.begin":
@@ -190,7 +230,7 @@ def lower(s, i):
         )
     if op == "packet.copy.async":
         return (
-            f"auto src=weight+packet_address<{s.tile_group},{s.packets}>(tile-group+lane,q)*{w * 96}; "
+            f"auto src={source('q')}; "
             f"cute::SM90_BULK_COPY_G2S::copy(src,&ready_bar[lane][slot],ring_slots[lane][slot],{w * 96 * 16});"
         )
     if op == "packet.producer.end":
@@ -225,15 +265,22 @@ def preload(s, seq, make):
         ),
     ]
     start = int(seq[0]["op"] == "pdl.trigger")
-    result = seq[:start] + ops
+    # Keep barrier initialization and its expected byte count at entry. Only
+    # the immutable-weight transfer moves when timing this bounded preload.
+    anchor = preload_anchor(seq, s.a_prefill_at)
+    pending = ops[-1]
+    result = seq[:start] + (ops[:-1] if anchor else ops)
+    issued = anchor is None
     for op in seq[start:]:
+        at_anchor = op is anchor
         name = op["op"]
         if name == "load.weight.prefetch":
             continue
         if name == "pdl.acquire":
-            op = make("pdl.acquire", ["activation", "pending_a"], ["ready"])
+            before_wait = "pending_a" if issued else "preload_tx"
+            op = make("pdl.acquire", ["activation", before_wait], ["ready"])
         if name == "norm_load":
-            op = dict(op, inputs=[*op["inputs"], "pending_a"])
+            op = dict(op, inputs=[*op["inputs"], "pending_a" if issued else "preload_tx"])
         if name == "loop.k.begin":
             dep = next(
                 (
@@ -261,6 +308,10 @@ def preload(s, seq, make):
                 "preload.select", ["ready_a", "weight", "iter"], op["outputs"], packet=0
             )
         result.append(op)
+        if at_anchor:
+            pending["inputs"].extend(op["outputs"])
+            result.append(pending)
+            issued = True
     return result
 
 

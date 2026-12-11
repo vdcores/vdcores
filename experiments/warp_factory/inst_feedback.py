@@ -125,6 +125,8 @@ def place_dense(macros, schedule):
             "atom",
             "a_stages",
             "a_prefill",
+            "a_prefill_at",
+            "compute_groups",
             "preload_warps",
             "preload_issuer",
             "issue_group",

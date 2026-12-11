@@ -231,5 +231,72 @@
       "out-first_packet": {"dense": {"$out": {"release_at": "first_packet"}}},
       "out-before_reduce": {"dense": {"$out": {"release_at": "before_reduce"}}}
     }
+  },
+  {
+    "id": "rs-group-placement-preload",
+    "roles": ["dense/gateup"],
+    "signal": "Time is spent in a streaming contraction adjacent to normalization.",
+    "approach": "Place the same RS stream on one or two 128-thread groups. Move equal-size CTA shared-memory transfers across local normalization or its PDL edge.",
+    "tradeoff": "Fewer groups eliminate CTA reduction but serialize more K work. Fusing can overlap local normalization while replicating it over output CTAs. A PDL successor depends on admission.",
+    "variants": {
+      "g1-fused-entry": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 1, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "entry"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}, "lookahead": {"$gateup": null}},
+      "g1-fused-after_acquire": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 1, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "after_acquire"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}, "lookahead": {"$gateup": null}},
+      "g1-fused-input_ready": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 1, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "input_ready"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}, "lookahead": {"$gateup": null}},
+      "g1-pdl-entry": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 1, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "entry"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": null}, "lookahead": {"$gateup": null}},
+      "g1-pdl-input_ready": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 1, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "input_ready"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": null}, "lookahead": {"$gateup": null}},
+      "g2-fused-entry": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 2, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "entry"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}, "lookahead": {"$gateup": null}},
+      "g2-fused-after_acquire": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 2, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "after_acquire"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}, "lookahead": {"$gateup": null}},
+      "g2-fused-input_ready": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 2, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "input_ready"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}, "lookahead": {"$gateup": null}},
+      "g2-pdl-entry": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 2, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "entry"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": null}, "lookahead": {"$gateup": null}},
+      "g2-pdl-input_ready": {"dense": {"$gateup": {"atom": "wgmma_rs", "compute_groups": 2, "a_stages": 1, "a_prefill": 1, "a_prefill_at": "input_ready"}}, "projection": {"$gateup": {"warps": 2, "stages": 4, "splits": 1, "order": "packet_first", "weight_layout": "row"}}, "fuse_norm": {"$gateup": null}, "lookahead": {"$gateup": null}}
+    }
+  },
+  {
+    "id": "bounded-gate-preload-cut",
+    "roles": ["dense/gateup"],
+    "signal": "A streaming projection consumes a row produced by normalization.",
+    "approach": "Give one compute warp a 1536-byte weight slice in CTA shared memory. Schedule the copy at entry, after the incoming acquire, or when the normalized row is ready. Include direct-load controls for each cut.",
+    "tradeoff": "The fused CTA can hide its copy under local RMS work. PDL can admit the consumer during a separate RMS grid. Both pay for the transactions and shared state.",
+    "variants": {
+      "fused-direct": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"prefetch": "none"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-entry": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"preload_warps": 1, "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-after_acquire": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"preload_warps": 1, "a_prefill_at": "after_acquire"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-input_ready": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"preload_warps": 1, "a_prefill_at": "input_ready"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "pdl-direct": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"prefetch": "none"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}},
+      "pdl-entry": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"preload_warps": 1, "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}},
+      "pdl-input_ready": {"projection": {"$gateup": {"warps": 8, "stages": 16, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$gateup": {"preload_warps": 1, "a_prefill_at": "input_ready"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}}
+    }
+  },
+  {
+    "id": "rs-head-compute-groups",
+    "roles": ["dense/head"],
+    "signal": "Head projection weight packets offer multiple independent K stripes.",
+    "approach": "Place one RS instruction stream over one, two, or four compute warpgroups with identical four-stripe weights and one activation load warp.",
+    "tradeoff": "Shorter serial K work competes with the occupancy and shared reduction costs of additional groups.",
+    "variants": {
+      "head-g1": {"projection": {"$head": {"warps": 4, "stages": 8, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "loader_warp", "compute_groups": 1}}},
+      "head-g2": {"projection": {"$head": {"warps": 4, "stages": 8, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "loader_warp", "compute_groups": 2}}},
+      "head-g4": {"projection": {"$head": {"warps": 4, "stages": 8, "weight_layout": "k-major", "order": "packet_first", "splits": 1}}, "dense": {"$head": {"atom": "wgmma_rs", "b_producer": "loader_warp", "compute_groups": 4}}}
+    }
+  },
+  {
+    "id": "gate-l2-issue-cut",
+    "roles": ["dense/gateup"],
+    "signal": "The gate uses a consumer-side first-packet hint and its normalized row can be local or globally published.",
+    "approach": "Move the same per-lane L2 hint across the PDL wait and local normalization. Test a full packet hint or one bulk hint per warp in each partition.",
+    "tradeoff": "Hints can hide memory latency without staging a shared tile. Wider coverage spends cache capacity and issue bandwidth.",
+    "variants": {
+      "fused-l2-entry": {"dense": {"$gateup": {"prefetch": "l2", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-l2-input_ready": {"dense": {"$gateup": {"prefetch": "l2", "a_prefill_at": "input_ready"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-none-entry": {"dense": {"$gateup": {"prefetch": "none", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-l2_full-entry": {"dense": {"$gateup": {"prefetch": "l2_full", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-bulk_warp-entry": {"dense": {"$gateup": {"prefetch": "bulk_warp", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "fused-l2-after_acquire": {"dense": {"$gateup": {"prefetch": "l2", "a_prefill_at": "after_acquire"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": {"ranks": 1, "credit_us": 8, "reduction": "each_warp"}}},
+      "pdl-l2-entry": {"dense": {"$gateup": {"prefetch": "l2", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}},
+      "pdl-l2-input_ready": {"dense": {"$gateup": {"prefetch": "l2", "a_prefill_at": "input_ready"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}},
+      "pdl-none-entry": {"dense": {"$gateup": {"prefetch": "none", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}},
+      "pdl-l2_full-entry": {"dense": {"$gateup": {"prefetch": "l2_full", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}},
+      "pdl-bulk_warp-entry": {"dense": {"$gateup": {"prefetch": "bulk_warp", "a_prefill_at": "entry"}}, "lookahead": {"$gateup": null}, "fuse_norm": {"$gateup": null}}
+    }
   }
 ]

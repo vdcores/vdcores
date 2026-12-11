@@ -50,6 +50,17 @@ def movement_profile(plan, resources):
         record = dict(role=a["role"], atom=a.get("atom", "mma"), k_partitions=a["splits"],
                       tiles_per_cta=4 if a.get("atom") == "wgmma_rs" else a.get("tiles_per_cta", 1),
                       actions=moves, resources=resources.get(str(macro["id"]), {}))
+        if record["atom"] == "wgmma_rs":
+            record.update(packet_stripes=a["warps"], compute_groups=a.get("compute_groups", a["warps"]))
+        if a.get("a_prefill"):
+            groups = record.get("compute_groups", a["warps"])
+            record.update(prefill_at=a.get("a_prefill_at", "entry"),
+                          prefill_bytes_per_cta=1536 * groups * record["tiles_per_cta"] * a["a_prefill"])
+        elif a.get("preload_warps"):
+            record.update(prefill_at=a.get("a_prefill_at", "entry"),
+                          prefill_bytes_per_cta=1536 * a["preload_warps"])
+        elif "load.weight.prefetch" in moves:
+            record.update(prefetch=a.get("prefetch", "l2"), prefill_at=a.get("a_prefill_at", "entry"))
         entry = placements.setdefault(digest(record), dict(record, macro_ids=[]))
         entry["macro_ids"].append(macro["id"])
     return list(placements.values())
