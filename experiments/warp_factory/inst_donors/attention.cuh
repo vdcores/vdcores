@@ -20,9 +20,9 @@ template<int D> __device__ __forceinline__ BF rotate(const BF* row,const BF* c,c
     if(d<D/2) v=__hneg(v);
     return __hadd(__hmul(row[d],c[d]),__hmul(v,s[d]));
 }
-template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
+template<int Q,int K,int D,int S,int X,int Y,int Z,int T,int Chunks=(S+Z*T-1)/(Z*T)> struct Attention {
     static_assert(D%X==0 && (Q/K)%Y==0);
-    static constexpr int V=D/X, tile=Z*T,C=(S+tile-1)/tile;
+    static constexpr int V=D/X, tile=Z*T,C=Chunks;
     using Vector=flashinfer::vec_t<float,V>;
     using State=flashinfer::state_t<V>;
     union alignas(16) Storage {
@@ -30,10 +30,10 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
         struct { float o[Z*Y*D],md[Z*Y*2]; } states;
     };
     int x=threadIdx.x,y=threadIdx.y,z=threadIdx.z;
-    int group,chunk,b,tid,head,kv;
+    int group,chunk,b,tid,head,kv,length;
     size_t row,base;
-    __device__ Attention(int group=blockIdx.x,int chunk=blockIdx.y,int batch=blockIdx.z)
-        :group(group),chunk(chunk),b(batch),tid((z*Y+y)*X+x),head(group*Y+y),kv(head/(Q/K)),
+    __device__ Attention(int group=blockIdx.x,int chunk=blockIdx.y,int batch=blockIdx.z,int active=S)
+        :group(group),chunk(chunk),b(batch),tid((z*Y+y)*X+x),head(group*Y+y),kv(head/(Q/K)),length(active),
          row(size_t(b)*Q+head),base((size_t(b)*K+kv)*S*D) {}
     Params<D,S> params;
     Variant variant{params,uint32_t(b),nullptr};
@@ -46,25 +46,25 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
         for(int j=0;j<V;++j) q[j]=float(rotate<D>(raw,c,s,x*V+j));
     }
     __device__ void load_q(const BF* query) {q.cast_load(query+row*D+x*V);}
-    template<bool Append,bool ReadK=true,bool ReadV=true> __device__ void stage(Storage& sm,const BF* keys,const BF* vals,int first) {
+    template<bool Append,bool ReadK=true,bool ReadV=true,bool Full=false> __device__ void stage(Storage& sm,const BF* keys,const BF* vals,int first) {
         for(int i=tid;i<tile*(D/8);i+=X*Y*Z) {
             int pos=first+i/(D/8);
-            if constexpr(Append) if(pos==S-1) continue;
+            if constexpr(Append && !Full) if(pos==length-1) continue;
             size_t off=base/8+size_t(first)*(D/8)+i;
-            if constexpr(ReadK) reinterpret_cast<uint4*>(sm.kv.k)[i]=pos<S?reinterpret_cast<const uint4*>(keys)[off]:make_uint4(0,0,0,0);
-            if constexpr(ReadV) reinterpret_cast<uint4*>(sm.kv.v)[i]=pos<S?reinterpret_cast<const uint4*>(vals)[off]:make_uint4(0,0,0,0);
+            if constexpr(ReadK) reinterpret_cast<uint4*>(sm.kv.k)[i]=(Full || pos<length)?reinterpret_cast<const uint4*>(keys)[off]:make_uint4(0,0,0,0);
+            if constexpr(ReadV) reinterpret_cast<uint4*>(sm.kv.v)[i]=(Full || pos<length)?reinterpret_cast<const uint4*>(vals)[off]:make_uint4(0,0,0,0);
         }
     }
     __device__ void rope_kv(Storage& sm,const BF* joined,const BF* c,const BF* s,BF* k,BF* v,int first) {
-        if(first<=S-1 && S-1<first+tile) {
+        if(first<=length-1 && length-1<first+tile) {
             const BF* raw=joined+(size_t(b)*(Q+2*K)+Q+kv)*D;
             for(int d=tid;d<D;d+=X*Y*Z) {
-                int slot=(S-1-first)*D+d;
+                int slot=(length-1-first)*D+d;
                 BF key=rotate<D>(raw,c,s,d),val=raw[K*D+d];
                 sm.kv.k[slot]=key;
                 sm.kv.v[slot]=val;
                 if((group*Y)%(Q/K)==0) {
-                    size_t off=base+size_t(S-1)*D+d;
+                    size_t off=base+size_t(length-1)*D+d;
                     k[off]=key;
                     v[off]=val;
                 }
@@ -89,7 +89,7 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T> struct Attention {
 #pragma unroll
         for(int j=0;j<T;++j) {
             int pos=first+z*T+j;
-            scores[j]=pos<S?scores[j]*variant.sm_scale_log2:-flashinfer::math::inf;
+            scores[j]=pos<length?scores[j]*variant.sm_scale_log2:-flashinfer::math::inf;
             st.m=max(st.m,scores[j]);
         }
         float m=max(st.m,-cuda::std::numeric_limits<float>::max());
@@ -158,6 +158,16 @@ template<int C,int D,int X> __device__ void merge_global(flashinfer::state_t<D/X
                                               const float* partial,const float* md,int row) {
 #pragma unroll
     for(int part=0;part<C;++part) {
+        int i=row*C+part;
+        flashinfer::vec_t<float,D/X> o;
+        o.load(partial+i*D+threadIdx.x*(D/X));
+        st.merge(o,md[2*i],md[2*i+1]);
+    }
+}
+// The physical row stride stays fixed across graph replays. Only live chunks participate.
+template<int C,int D,int X> __device__ void merge_prefix(flashinfer::state_t<D/X>& st,
+        const float* partial,const float* md,int row,int active) {
+    for(int part=0;part<active;++part) {
         int i=row*C+part;
         flashinfer::vec_t<float,D/X> o;
         o.load(partial+i*D+threadIdx.x*(D/X));

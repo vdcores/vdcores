@@ -25,14 +25,28 @@ def signature(m):
         attrs.get("chunk", 1024),
         attrs.get("internal_transport", "cuda"),
         attrs.get("pair_body", "packed"),
+        tuple(attrs.get("advance_decode", ())),
     )
 
 
 def emit(key, batch, index):
-    kind, ops, width, chunk, transport, pair_body = key
+    kind, ops, width, chunk, transport, pair_body, advance = key
     shards = math.ceil(width / chunk)
     name = f"macro_{index}"
-    prefix = f'extern "C" int {name}(void* a,void* b,void* c,void* scratch,void* counts,void* ticket,cudaStream_t stream)'
+    extra = ",int* position,int64_t* history,const uint4* rotary,uint4* row_data" if advance else ""
+    state = ",position,history,rotary,row_data" if advance else ""
+    publish = ""
+    if advance:
+        dim, capacity = advance
+        publish = f"""
+        if(threadIdx.x<32) {{
+            int pos=__shfl_sync(0xffffffffu, threadIdx.x==0 ? *position : 0, 0);
+            constexpr int vectors={2*dim//8};
+            if(pos+1<{capacity})
+                for(int j=threadIdx.x;j<vectors;j+=32) row_data[j]=rotary[(pos+1)*vectors+j];
+            if(threadIdx.x==0) {{ history[pos]=*out; *position=pos+1; }}
+        }}"""
+    prefix = f'extern "C" int {name}(void* a,void* b,void* c,void* scratch,void* counts,void* ticket{extra},cudaStream_t stream)'
     if kind == "embed":
         if ops != ("embed.gather",) or width % 8:
             raise ValueError("Expected a complete vector embedding gather")
@@ -48,12 +62,13 @@ __global__ void k_{index}(const int64_t* ids,const BF* w,BF* dst) {{
         if ops != ("argmax.merge",):
             raise ValueError("Expected a value/index merge")
         return f"""
-__global__ void k_{index}(const Pair* pairs,int64_t* out) {{
+__global__ void k_{index}(const Pair* pairs,int64_t* out{extra}) {{
     __shared__ Pair shared[8];
     merge_pairs<{shards}>(pairs+blockIdx.x*{shards},out+blockIdx.x,shared);
+    {publish}
 }}
 {prefix} {{
-    k_{index}<<<{batch},256,0,stream>>>((Pair*)a,(int64_t*)b);
+    k_{index}<<<{batch},256,0,stream>>>((Pair*)a,(int64_t*)b{state});
     return cudaGetLastError();
 }}"""
     if not 1 <= chunk <= 65535 or width <= 0:
@@ -85,6 +100,7 @@ __global__ void k_{index}(const Pair* pairs,int64_t* out) {{
         __syncthreads();
         if (last) {{
             merge_pairs<{shards}>(partials+row*{shards},out+row,scratch);
+            {publish}
             if(threadIdx.x==0) Atomic(counts[row]).store(0,cuda::memory_order_release);
         }}""",
     }
@@ -96,7 +112,7 @@ __global__ void k_{index}(const Pair* pairs,int64_t* out) {{
     )
     launch = min(batch * shards, 132) if queue else batch * shards
     return f"""
-__global__ void k_{index}(const BF* input,Pair* partials,int64_t* out,unsigned* counts,unsigned* ticket) {{
+__global__ void k_{index}(const BF* input,Pair* partials,int64_t* out,unsigned* counts,unsigned* ticket{extra}) {{
     __shared__ unsigned shared[8],last;
     __shared__ Pair scratch[8];
     {"__shared__ unsigned tile;" if queue else ""}
@@ -110,7 +126,7 @@ __global__ void k_{index}(const BF* input,Pair* partials,int64_t* out,unsigned* 
 {prefix} {{
     {prefix_memset}
     k_{index}<<<{launch},256,0,stream>>>((BF*)a,(Pair*){"scratch" if combined else "b"},(int64_t*)b,
-                                      (unsigned*)counts,(unsigned*)ticket);
+                                      (unsigned*)counts,(unsigned*)ticket{state});
     return cudaGetLastError();
 }}"""
 
@@ -164,13 +180,16 @@ class Library:
         keys = list(dict.fromkeys(signature(m) for m in macros))
         src = "\n".join(emit(k, batch, i) for i, k in enumerate(keys))
         kwargs = {}
-        if any(k[-1] == "aten" for k in keys):
+        if any(k[-1] for k in keys):
+            src += '\n#include "inst_replay.cuh"\n'
+            kwargs["extra"] = (HERE / "inst_replay.cuh").read_bytes()
+        if any(k[-2] == "aten" for k in keys):
             include = Path(torch.__file__).resolve().parent / "include"
             header = include / "ATen/native/SharedReduceOps.h"
             src = '#include "inst_aten.cuh"\n' + src
             kwargs = dict(
                 includes=[include],
-                extra=header.read_bytes()
+                extra=kwargs.get("extra", b"") + header.read_bytes()
                 + (HERE / "inst_aten.cuh").read_bytes()
                 + torch.__version__.encode(),
             )
@@ -180,7 +199,7 @@ class Library:
         self.scratch = {}
         for i, key in enumerate(keys):
             fn = getattr(self.lib, f"macro_{i}")
-            fn.argtypes = [ctypes.c_void_p] * 7
+            fn.argtypes = [ctypes.c_void_p] * (11 if key[-1] else 7)
             self.functions[key] = fn
         for m in macros:
             if m["kind"] == "argmax":
@@ -197,7 +216,11 @@ class Library:
         ptrs = [buffers[n].data_ptr() for n in m["inputs"] + m["outputs"]]
         ptrs += [0] * (3 - len(ptrs))
         aux = [t.data_ptr() for t in self.scratch.get(m["id"], ())]
-        rc = self.functions[signature(m)](*ptrs, *aux, *([0] * (3 - len(aux))), stream)
+        step = []
+        if m["attrs"].get("advance_decode"):
+            names = ("decode.position", "decode.history", "decode.rotary_table", "decode.rotary_row")
+            step = [buffers[n].data_ptr() for n in names]
+        rc = self.functions[signature(m)](*ptrs, *aux, *([0] * (3 - len(aux))), *step, stream)
         if rc:
             raise RuntimeError(f"CUDA error {rc} launching {m['kind']}")
 

@@ -1,5 +1,22 @@
 # Replaying compiled warp instructions
 
+## Validate continuous generation and decode-only latency
+
+Use an SM90 GPU and a local BF16 Llama 3.2 1B or 3.1 8B checkpoint. Run the text app with `--timings` to print setup, prefill through the first output, and the actual subsequent decode count. EOS can shorten that count. For exactly 32 decode steps, request 33 output tokens and add `--ignore-eos`.
+
+```sh
+na run python app/python/warp_factory/generate.py --model "$SNAPSHOT" \
+    --chat --timings -N 64 "Explain why the sky is blue."
+na run python tests/script/warp_generation_check.py --model "$SNAPSHOT" \
+    --extended --rounds 81 --output .agentlog/generation/check.json
+```
+
+The checker compares logits and updated KV against Transformers, exercises session reuse and stopping, and interleaves three timing arms. The fixed control replays the original context-256 graph. Exact-length and EOS-aware generation feed real outputs back as inputs. One step uses context 256, and a 32-step continuation spans contexts 225 through 256. Prefill completes before the start event. The end event precedes the final host read. The extended cases also check the last logits against an independent full-context forward and compare split and uninterrupted decoding.
+
+To embed the decoder, construct `GenerationSession(model, max_context, eos_token_ids=...)` once. For a prompt of length P and at most N positive outputs, reserve at least P + N − 1 positions. `first = session.prefill(prompt_ids)` consumes the full prompt and yields one GPU token. Call `session.decode(N - 1)` for exact length or `session.decode_until_eos(N - 1)` to stop on the first EOS, including the case where `first` is already EOS. Reuse the session with another `prefill`. Token views share the session's GPU history until the next prompt. Clone them or pass `copy=True` to exact decoding when retaining tokens across prompts. [Generation interface](../../experiments/warp_factory/inst_generation.py)
+
+## Paired decoder benchmarks
+
 Use the same local Hugging Face snapshot, prefix-cache directory, token seed, active batch, context and physical GPU for both measurements. The 1B adapter uses the original head-64 VM schedule in `app/python/llama32_1b/sched.py`. The 8B adapter uses `app/python/llama3/sched.py`. Both run the native physical eight-row tile for each active batch size.
 
 ## Searching warp placement and preload timing

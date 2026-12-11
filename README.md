@@ -49,6 +49,18 @@ Notes:
 - The build is currently configured for `sm_90a` in [`Makefile`](Makefile) and [`setup.py`](setup.py), so only Hopper-class GPUs are currently supported.
 - The Python extension is packaged as `dae` and links [`src/torch_runtime.cu`](src/torch_runtime.cu) with [`src/runtime.cu`](src/runtime.cu) via `runtime.o`.
 
+## WarpFactory text generation
+
+Run batch-one greedy inference on Hopper with a BF16 Llama 3.2 1B or Llama 3.1 8B checkpoint. The demo accepts a prompt argument or reads it from stdin. `-N` sets the maximum number of output tokens, including the first token and any EOS. Add `--ignore-eos` for an exact output length. The prompt and requested continuation must fit the checkpoint's context window and GPU memory. [Build and validation workflow](agents/workflows/warp-inst-validation.md)
+
+```sh
+python app/python/warp_factory/generate.py --model "$SNAPSHOT" --chat --timings -N 64 \
+    "What is the capital of France?"
+python app/python/warp_factory/generate.py --model "$SNAPSHOT" --timings --ignore-eos -N 256 - < prompt.txt
+```
+
+The decode timer starts after the full prompt has produced its first output token. The demo reports setup and prefill separately. The per-token number divides decode GPU time by the actual number of subsequent output tokens, including a decoded EOS. A request with zero decode steps has no per-token sample. Text goes to stdout and timing goes to stderr.
+
 ## Getting Started
 
 The codebase is organized around three layers:

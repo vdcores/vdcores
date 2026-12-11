@@ -1,5 +1,22 @@
 # WarpFactory on Hopper
 
+## Stateful Llama generation
+
+A batch-one session compiles the measured context-256 instruction partition once per session, with a fixed KV allocation and a device position. FlashInfer-derived attention reads the live prefix. Short merges reuse neutral states initialized at request start. The greedy reduction writes the output history, advances the input ID and position, and preloads the next rotary row. Transformers prefill writes directly into the session's KV allocation in chunks of up to 2,048 tokens. [Session and compiler](../../experiments/warp_factory/inst_generation.py) · [Attention lowering](../../experiments/warp_factory/inst_donors/lower.py)
+
+For an exact output length, one native submission enqueues uploaded graphs containing groups of eight decoder steps plus a tail. For EOS-aware generation, one conditional CUDA graph runs the decoder until the first stop ID or length limit. The host reads the final cursor once. The text app includes the first sampled token in prefill. Its decode timer ends before host readback and divides by subsequent output tokens actually produced. [Replay implementation](../../experiments/warp_factory/inst_replay.cuh) · [CUDA conditional graph nodes](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-graph-nodes)
+
+H100 80 GB, BF16, batch one. Values are median GPU milliseconds per decode token across 81 shuffled rounds for 1B and 41 for 8B. The one-step inputs have context 256. A 32-step continuation spans contexts 225–256 and the static control replays context 256 each time.
+
+| Model | Decode steps | Static graph | Exact generation | Stop on EOS |
+|---|---:|---:|---:|---:|
+| Llama 3.2 1B | 1 | 0.8273 | 0.8393 | 0.8534 |
+| Llama 3.2 1B | 32 | 0.8168 | 0.8244 | 0.8296 |
+| Llama 3.1 8B | 1 | 4.3715 | 4.3860 | 4.3868 |
+| Llama 3.1 8B | 32 | 4.3643 | 4.3698 | 4.3625 |
+
+After an 11-token prompt, 1B generated 1,025 post-prefill tokens at 0.8426 ms/token. After an 8,193-token prompt, 33 steps took 1.4882 ms/token. Both final tokens matched a full-context HF forward. At context 256, the first step's logits, token and appended KV matched the fixed WarpFactory graph bit for bit on both models. Across the six short fixtures HF and WarpFactory chose the same greedy token at 22/23 positions on 1B and 23/23 on 8B. At the differing 1B step both WarpFactory graphs chose token 91. [Raw timings and checks](../../experiments/warp_factory/results/inst-generation-h100.json.gz) · [Reproduction workflow](../workflows/warp-inst-validation.md)
+
 ## Progress-aware warp admission on H100
 
 WarpFactory can control which physical warp cohorts enter a named instruction interval and the maximum number of K tiles one cohort can lead. The attention experiments order the FlashInfer-derived QK, online update or PV phase. The dense experiments order an operand decode, a 32-thread MMA issue, or the commit or retirement of a 128-thread WGMMA collective. The starting cohort and number of cohorts are independent of the arithmetic. Hopper still selects the SM and issues eligible warps. Software enforces a partial order inside a CTA. [Warp placement](../../experiments/warp_factory/llama/inst_warp_order.py) · [Approach catalog](../../experiments/warp_factory/inst-warp-order-approaches.json)

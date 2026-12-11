@@ -140,6 +140,9 @@ class CompiledProgram:
         values = self.plan["values"]
         required = {n for m in self.macros for n in (*m["inputs"], *m["outputs"])}
         required.update(self.plan["outputs"].values())
+        for m in self.macros:
+            required.update(m.get("state_inputs", ()))
+            required.update(m.get("state_outputs", ()))
         resolving = set()
 
         def resolve(name):
@@ -158,6 +161,11 @@ class CompiledProgram:
                     raise ValueError(
                         f"Binding conflicts with a required alias at {name}"
                     )
+            elif "state_view" in value:
+                source, index = value["state_view"]
+                tensor = resolve(source)[index]
+                if external is not None and external.data_ptr() != tensor.data_ptr():
+                    raise ValueError(f"Binding conflicts with a state view at {name}")
             elif external is not None:
                 tensor = external
             elif value["role"] in ("input", "weight", "cache"):
@@ -342,7 +350,7 @@ class CompiledProgram:
                 call(stream)
 
     @torch.inference_mode()
-    def capture(self):
+    def capture(self, *, replay=True):
         if self.graph is not None:
             raise RuntimeError("Program already captured")
         with torch.cuda.device(self.device):
@@ -356,7 +364,10 @@ class CompiledProgram:
                 raise RuntimeError(
                     f"Captured {self.captured_edges['pdl']} PDL edges, expected {self.edge_counts['pdl']}"
                 )
-            self.graph.replay()
+            if replay:
+                self.graph.replay()
+            else:
+                self.graph.instantiate()
 
     @torch.inference_mode()
     def run(self):

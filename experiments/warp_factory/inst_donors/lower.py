@@ -70,6 +70,35 @@ def ordered_attention(inst, code, positions, vector_width, ticket, count):
     return wrap(inst, code, "a.tid", ticket, count, input_reg=inputs[inst["op"]], checkpoint=checkpoint)
 
 
+def generation_chunk(macro, q, kv, dim, capacity, x, y, z, tile_steps, chunks, early_cache):
+    tile = z * tile_steps
+    # The cursor is immutable for the full decoder step. The final greedy
+    # reduction advances it after all KV reads and writes have retired.
+    lines = [f"using A=Attention<{q},{kv},{dim},{capacity},{x},{y},{z},{tile_steps},{chunks}>;",
+             "int pos=*cursor, first=blockIdx.y*A::tile;",
+             "A a(blockIdx.x,blockIdx.y,blockIdx.z,pos+1); __shared__ A::Storage sm;"]
+    stage = ("if(first+A::tile<=pos) a.stage<false,true,true,true>(sm,p3,p4,first); "
+             "else if(first<=pos) a.stage<true>(sm,p3,p4,first);")
+    if early_cache:
+        lines.extend([stage, "cudaGridDependencySynchronize();"])
+    lines.extend(["if(first>pos) return;",
+                  "a.rope_q(p0,p1,p2);"])
+    if chunks*tile < capacity:
+        lines.append(f"for(; first<=pos; first+={chunks*tile}) {{")
+    if not early_cache:
+        lines.append(stage)
+    elif chunks*tile < capacity:
+        lines.append(f"if(first!=blockIdx.y*A::tile) {{{stage}}}")
+    lines.extend(["a.rope_kv(sm,p0,p1,p2,p5,p6,first);", "__syncthreads();"])
+    actions = {"attn_qk": "a.qk(sm);", "attn_online": "a.online(first);", "attn_pv": "a.pv(sm);"}
+    lines.extend(actions[i["op"]] for i in macro["insts"] if i["op"] in actions)
+    lines.append("__syncthreads();")
+    if chunks*tile < capacity:
+        lines.append("}")
+    lines.extend(["a.merge_z(sm);", "if(!threadIdx.z) a.publish(p7,p8);"])
+    return lines
+
+
 def emit(macro, model, batch, context):
     k, attrs = macro["kind"], macro["attrs"]
     ops = tuple(i["op"] for i in macro["insts"])
@@ -184,15 +213,25 @@ def emit(macro, model, batch, context):
             raise ValueError(f"Bad attention geometry {(X,Y,Z,T)}")
         if max(4*Z*T*D,4*Z*Y*(D+2)) + (4*X*Y*Z if order else 0)>48*1024 or X*Y*Z%32:
             raise ValueError("Attention needs whole warps and at most 48 KiB of static CTA scratch")
-        C=(S+Z*T-1)//(Z*T)
+        dynamic = "generation_chunks" in attrs
+        C=attrs["generation_chunks"] if dynamic else (S+Z*T-1)//(Z*T)
+        if dynamic and (not fused or clustered or order or k not in ("attn_chunk", "attn_merge")):
+            raise ValueError("Generation needs a fused rotary chunk and an independent state merge")
         fragments=str(attrs.get("out_layout","row")=="mma-B").lower()
         if k=="attn_merge":
             grid,block=f"dim3({B*Q})","dim3(32)"
             sig[:2]=["float*","float*"]
-            body += [f"flashinfer::state_t<{D//32}> st;",
-                     (f"merge_slices<{C},{Z},{D},32>(st,p0,p1,blockIdx.x);" if attrs.get("state_slices")
-                      else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);"),
+            merge = (f"merge_slices<{C},{Z},{D},32>(st,p0,p1,blockIdx.x);" if attrs.get("state_slices")
+                     else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);")
+            if dynamic and not attrs.get("neutral_partials"):
+                merge = f"merge_prefix<{C},{D},32>(st,p0,p1,blockIdx.x,min({C},*cursor/{Z*T}+1));"
+            body += [f"flashinfer::state_t<{D//32}> st;", merge,
                      f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]
+        elif dynamic:
+            split = True
+            grid,block=f"dim3({Q//Y},{C},{B})",f"dim3({X},{Y},{Z})"
+            sig[-2:]=["float*","float*"]
+            body += generation_chunk(macro,Q,K,D,S,X,Y,Z,T,C,early_cache)
         else:
             split = k != "attn_row" or clustered
             if clustered and not 2 <= C <= 16:
@@ -294,6 +333,9 @@ def emit(macro, model, batch, context):
             prefix.append(f"if(blockIdx.x>={nx}) {{{trigger} return;}}")
         body=prefix+body
     args=",".join(t+" p"+str(i) for i,t in enumerate(sig))
+    if "decode.position" in macro.get("state_inputs", ()):
+        args += ",const int* cursor"
+        sig.append("const int*")
     kernel='\n'.join(body)
     ranks = C if clustered else ranks
     content = f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
@@ -338,7 +380,10 @@ class Library:
             fn=getattr(self.lib,f"launch_{idx}")
             fn.argtypes=[ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
             fn.restype=ctypes.c_int
-            self.bindings[m["id"]]=(fn,tuple(m["inputs"]+m["outputs"]+[("weight_packets",r["consumer"]) for r in m.get("early_loads",[])]),m["kind"],m.get("attrs",{}))
+            names = m["inputs"]+m["outputs"]+[("weight_packets",r["consumer"]) for r in m.get("early_loads",[])]
+            if "decode.position" in m.get("state_inputs", ()):
+                names.append("decode.position")
+            self.bindings[m["id"]]=(fn,tuple(names),m["kind"],attrs)
     def run(self,macro,buffers,stream):
         fn,names,k,attrs=self.bindings[macro["id"]]
         tensors=[buffers[n] for n in names]
