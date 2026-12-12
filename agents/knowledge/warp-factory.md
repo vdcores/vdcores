@@ -44,6 +44,21 @@ The earlier synchronous-layout baseline used the following connection timings. O
 
 This separate connection test uses CUDA events, 16,384 KV capacity, 32 steps, two warmups and nine shuffled rounds. The queue reduced launches to 83 and 227 respectively. PDL won on 1B and CUDA on 8B at all eight measured prefixes. IDs, final logits and appended KV matched bit for bit within each model across all three connections. The queue remains an explicit option. [Connection benchmark](../../tests/script/warp_generation_attention.py)
 
+### Resource scheduling on H100
+
+[The scheduler](../../experiments/warp_factory/inst_resources.py) consumes dependencies and physical contracts. Unit service controls when the next instruction may issue. Result latency controls when readers may start. The beam search tracks register lifetimes, aligned collective widths, formats, shared bytes and memory bandwidth. The vectorized search finds independent chains from register edges and tests different owners for shared values whose readers coincide. The [binding](../../experiments/warp_factory/inst_donors/streams.py) supplies SM90 cost estimates and a vectorized implementation for the 1B four-slice geometry. Arbitrary scalar placements use the existing fragment emitter. The projected occupancy is an upper bound. The tuner corrects register and shared memory estimates from the compiled binary before exploring more placements.
+
+[H100 evidence](../../experiments/warp_factory/results/inst-resources-1b-h100.json.gz) covers 36 placements, three projection changes and ten prompt lengths. The old control is `inst-frontiers-1b-h100.json.gz`. The two winning layouts assign the four independent arithmetic chains to warps 2, 3, 1 and 0 and the two transfer streams to warps 4 and 5. Both use PDL to the eight-warp reduction. Near multiples of 2,048 positions, two buffers and writes on warps 0 and 1 win. Most partial passes favor three buffers and writes on warps 4 and 5 with a shared completion event. They use 80 and 76 registers per thread respectively. The output projection prefetches decoded packets. Both alternate head implementations changed logits and missed the exactness gate.
+
+| Prompt tokens | Historical ms/token | Selected ms/token |
+| ---: | ---: | ---: |
+| 5,120 | 0.90192 | 0.89414 |
+| 6,144 | 0.90517 | 0.90327 |
+| 7,168 | 0.92279 | 0.91558 |
+| 8,192 | 0.92553 | 0.92346 |
+
+These are medians of three fresh-seed medians, each from 21 shuffled rounds of 16 BF16 batch-one decode steps, excluding prefill through the first output. The mean of the four median paired reductions was 0.53%. The independent replay measured 0.43%. At 8,320 tokens the difference was under 0.01%. Only the 8,448-position capacity was profiled. Reuse the report as an explicit `--kv-policy`. The default remains unchanged. [Workflow](../workflows/warp-inst-validation.md#schedule-by-hardware-resources-and-retest-decode)
+
 ### Mapping instructions without donor boundaries
 
 [The mapper](../../experiments/warp_factory/inst_mapping.py) receives numbered operands, completion edges, bytes per lane, collective widths, external readiness and iteration lifetimes. It can change the topological order, cut anywhere legal, assign each instruction to an aligned range of warps, and select CUDA or PDL for each launch boundary. Equal owners communicate in registers. Different owners in a CTA share a buffer and a counted barrier. A cut materializes live lane fragments in device memory. A whole-grid edge requires separate launches on this backend.

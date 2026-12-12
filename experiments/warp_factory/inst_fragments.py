@@ -20,6 +20,8 @@ class Program:
     last: str = "true"
     graph: list = field(default_factory=list)
     actions: list = field(default_factory=list)
+    extent: tuple = ()
+    specialize: object = None
 
     def add(
         self,
@@ -181,6 +183,11 @@ def stages(program, schedule, ports, scratch, *, acquire=False, trigger=False):
     size = plan["stride"] * max(
         [program.blocks * program.steps] + [a["blocks"] or 0 for a in program.actions]
     )
+    codes = None
+    if "execution" in schedule:
+        if program.specialize is None:
+            raise ValueError("No specialized implementation for this binding")
+        codes = program.specialize(program, plan, schedule["execution"])
     if size:
         ports = [*ports, scratch]
     result = []
@@ -212,7 +219,7 @@ def stages(program, schedule, ports, scratch, *, acquire=False, trigger=False):
                 "inputs": [],
                 "outputs": [],
                 "incoming": [],
-                "code": emit(program, plan, j),
+                "code": codes[j] if codes is not None else emit(program, plan, j),
             }
         )
     return result, size, plan

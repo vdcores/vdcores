@@ -126,9 +126,24 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
         from inst_donors.fragments import bind, install
         from inst_ir import llama_program
         binding = bind(llama_program(config, 1, 256), capacity, active[0])
-    plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link, publish))
+    profile = _attention_schedule(config, attention_link, publish)
+    projection = kv_policy.get("projection_choices") if isinstance(kv_policy, dict) else None
+    if projection:
+        if set(projection) - {"projection", "dense"}:
+            raise ValueError("Unknown projection resource decision")
+        if profile is None:
+            from inst_feedback import select, signature
+            from inst_ir import llama_program
+            ir = llama_program(config, 1, 256)
+            profile = {"workloads": [dict(signature=signature(ir), sm=90, schedule=select(ir, None, 90))]}
+        schedule = profile["workloads"][0]["schedule"]
+        for key, decisions in projection.items():
+            schedule.setdefault(key, {}).update(decisions)
+    plan = compile_llama(config, 1, 256, sm=90, schedule_profile=profile)
     plan["generation"] = {"schedule_context": plan["context"], "capacity": capacity,
                           "position": "decode.position", "history": "decode.history"}
+    if projection:
+        plan["generation"]["projection_choices"] = projection
     plan["context"] = capacity
     values = plan["values"]
     values["decode.position"] = value([1], dtype="i32", role="input")
@@ -341,22 +356,29 @@ class GenerationSession:
         bodies = [self.program]
         ends = []
         if generation["kv_dispatch"] == "graph":
+            variants = {}
             for region in generation["kv_regions"][1:]:
                 ends.append(region["start"] - 1)
+                key = json.dumps({k: v for k, v in region.items() if k != "start"}, sort_keys=True)
+                if key in variants:
+                    bodies.append(variants[key])
+                    continue
                 plan = compile_generation(self.model.config.to_dict(), self.capacity,
                                           token_link=generation["token_link"],
                                           kv_policy=dict(dispatch="graph", regions=[[1, region["name"]]],
+                                                         projection_choices=generation.get("projection_choices"),
                                                          mappings={region["name"]: region["mapping"]}
                                                          if "mapping" in region else {},
                                                          composition={region["name"]: region["placement"]}
                                                          if "placement" in region else {}),
                                           attention_link=generation["attention_link"])
-                bodies.append(self._variant_program(plan))
+                variants[key] = self._variant_program(plan)
+                bodies.append(variants[key])
         ends.append(self.capacity)
         self._clear_partials()
         # Warm the same valid position before each capture. Each real request
         # overwrites that position or masks it.
-        for body in bodies:
+        for body in dict.fromkeys(bodies):
             self.cursor.zero_()
             self.tokens.zero_()
             self.rotary_row.copy_(self.rotary[0])
@@ -387,12 +409,17 @@ class GenerationSession:
             return graph
 
         self._bodies = []
+        bundles = {}
         for end, body in zip(ends, bodies, strict=True):
+            if body in bundles:
+                self._bodies.append((end, body, bundles[body]))
+                continue
             bundle = body.graph.raw_cuda_graph_exec()
             if replay_block > 1:
                 build = library.build_decode_block
                 build.argtypes = [ptr, ctypes.c_int, ctypes.POINTER(ptr)]
                 bundle = build_graph(build, [body.graph.raw_cuda_graph(), replay_block])
+            bundles[body] = bundle
             self._bodies.append((end, body, bundle))
         self._bundle_exec = self._bodies[0][2]
         self._loop_exec = None

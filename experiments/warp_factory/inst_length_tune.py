@@ -54,11 +54,23 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
     ids = torch.randint(32, 10000, (max(lengths)+1,), generator=torch.Generator().manual_seed(seed))
     ids[0] = 128000
     control.reset(ids)
+    # Different weight layouts may require private decoder sessions.
+    # Copy the common causal prefix before the timed section in that case.
+    for session in sessions.values():
+        if session.cache is not control.cache:
+            for key, target in session.cache.items():
+                target[:, :, :max(lengths)].copy_(control.cache[key][:, :, :max(lengths)])
     ids = ids.cuda()
     for length in sorted(lengths, reverse=True):
         # Finish prefill through the first sample with one common decoder.
         rewind(control, length-1, ids[length-1:length])
         first = control.decode(1, copy=True)
+        # The common first-token replay replaces the last prefill row with
+        # decoder arithmetic. Replicate that row in private cache layouts.
+        for session in sessions.values():
+            if session.cache is not control.cache:
+                for key, target in session.cache.items():
+                    target[:, :, length-1].copy_(control.cache[key][:, :, length-1])
         relative_mae, attention_mae, top1 = {}, {}, {}
         for name, session in sessions.items():
             rewind(session, length, first)
@@ -102,7 +114,8 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
         if exact:
             for name in names:
                 torch.testing.assert_close(expected[name], expected[baseline])
-                torch.testing.assert_close(final[name], final[baseline], atol=0, rtol=0)
+                torch.testing.assert_close(final[name], final[baseline], atol=0, rtol=0,
+                                           msg=lambda detail: f"{name} at length {length}: {detail}")
         medians = {k: statistics.median(v) for k, v in samples.items()}
         print(length, {k: round(v, 4) for k, v in medians.items()}, flush=True)
         results[length] = dict(samples=samples, median_ms=medians, relative_mae=relative_mae,

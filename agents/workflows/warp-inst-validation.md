@@ -90,6 +90,27 @@ Read `evidence` for the loop graph and consumer cycles, `trials` for the signal 
 
 [Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
 
+### Schedule by hardware resources and retest decode
+
+Use an H100 and the same local Llama 3.2 1B Instruct BF16 checkpoint for all arms. Set `LLAMA1B` to its path. The standalone compiler search tests 36 instructions across all 16 layers. It compares with the pinned historical policy even if the app default changes.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/resources
+mkdir -p "$D"
+python "$W/inst_resource_check.py"
+na run python "$W/inst_resource_check.py" --model "$LLAMA1B" --output "$D/probes.json"
+na run python "$W/inst_resource_tune.py" --model "$LLAMA1B" --output "$D/result.json.gz"
+na run python "$W/inst_resource_check.py" --model "$LLAMA1B" \
+    --verify "$D/result.json.gz" --output "$D/verify.json"
+na run python app/python/warp_factory/generate.py --model "$LLAMA1B" --kv-policy "$D/result.json.gz" \
+    --max-context 8448 --timings --ignore-eos -N 33 - < prompt.txt
+```
+
+Inspect `history` for raw shuffled samples, `candidates` for instruction timelines, resource estimates and compiled footprints, `dispatch` for the winners by partial pass, and `projection` for numerical exclusions. The clock probes run in a separate capture. Probe intervals include contention and instrumentation overhead. Only uninstrumented end-to-end timings determine selection.
+
+Keep `--lengths` within one input geometry. The other lengths in `--checks` guard against regression. The tuner compares median ratios across fresh seeds, requiring an average saving over 0.2%, a win at each target and no loss over 0.2% anywhere checked. The report replays the selected policy. Use `--candidate-output` for a separate experimental policy even if the control wins. Verification exercises that experimental policy at every internal boundary and records the dense kernel resource queries.
+
 ### Search directly over instruction placements
 
 Use a local BF16 Llama 3.2 1B snapshot. The search starts from the deployed length policy and varies the region containing both prompts. It times 16 decode steps after prefill with five shuffled trials per round, eleven for each final connection comparison and eleven for independent confirmation. The connection comparison fixes the best placement and flips one link at a time.

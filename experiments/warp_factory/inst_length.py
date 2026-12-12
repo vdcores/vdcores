@@ -73,7 +73,7 @@ def compile_regions(model, capacity, policy):
     policy = resolve_policy(model, capacity, policy)
     if policy == "auto":
         return "kernel", []
-    dispatch, placement, mappings = "graph", {}, {}
+    dispatch, placement, mappings, by_start = "graph", {}, {}, {}
     if isinstance(policy, dict):
         placement = policy.get("composition", {})
         mappings = policy.get("mappings", {})
@@ -81,6 +81,9 @@ def compile_regions(model, capacity, policy):
             raise ValueError("Unknown placement target")
         if not isinstance(mappings, dict) or set(mappings)-LAYOUTS.keys() or set(mappings).intersection(placement):
             raise ValueError("A physical layout needs one unambiguous mapping")
+        by_start = policy.get("region_mappings", {})
+        if not isinstance(by_start, dict) or (by_start and policy.get("dispatch") != "graph"):
+            raise ValueError("Per-region mappings need graph dispatch")
         dispatch, policy = policy.get("dispatch"), policy.get("regions")
     if dispatch not in ("graph", "kernel"):
         raise ValueError("Expected graph or kernel KV dispatch")
@@ -94,6 +97,8 @@ def compile_regions(model, capacity, policy):
         raise ValueError("Expected a list of KV start positions and layout names")
     if not policy or policy[0][0] != 1:
         raise ValueError("KV regions must cover the first position")
+    if set(by_start) - {str(start) for start, _ in policy}:
+        raise ValueError("Mapping refers to an unknown region")
     regions = []
     previous = 0
     for start, name in policy:
@@ -103,9 +108,11 @@ def compile_regions(model, capacity, policy):
         if start > capacity:
             continue
         r = layout(name, model["head_dim"])
-        if name in mappings:
+        if str(start) in by_start:
+            r["mapping"] = by_start[str(start)]
+        elif name in mappings:
             r["mapping"] = mappings[name]
-        if name in placement:
+        elif name in placement:
             if not isinstance(placement[name], dict):
                 raise ValueError("Expected a map of placement choices")
             r["placement"] = placement[name]
@@ -122,7 +129,7 @@ def compile_regions(model, capacity, policy):
             p = regions[-1]
             if dispatch == "kernel" and block_shape(p) != block_shape(r):
                 raise ValueError("A shared block needs equal lane widths and thread counts across KV regions")
-            if p["name"] == name:
+            if p["name"] == name and p.get("mapping") == r.get("mapping"):
                 continue
         regions.append(dict(start=start, **r))
     if len(regions) == 1:

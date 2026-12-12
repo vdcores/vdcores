@@ -242,6 +242,10 @@ def gqa(capacity, splits, stripes=8):
         p10[blockIdx.x*64+lane*2+1]=ARG0_.v[1];""",
         blocks=32,
     )
+    from inst_donors.streams import lower
+
+    p.extent = (capacity, splits, stripes)
+    p.specialize = lower
     return p
 
 
