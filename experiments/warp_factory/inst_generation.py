@@ -118,6 +118,14 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
     if len(cuts) > 1:
         raise ValueError("A change of macro partition requires graph dispatch")
     publish = "publish" in cuts
+    active = regions[:1] if dispatch == "graph" else regions
+    binding = None
+    if any("mapping" in r for r in active):
+        if len(active) != 1 or attention_link == "queue":
+            raise ValueError("A physical mapping needs its own graph body")
+        from inst_donors.fragments import bind, install
+        from inst_ir import llama_program
+        binding = bind(llama_program(config, 1, 256), capacity, active[0])
     plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link, publish))
     plan["generation"] = {"schedule_context": plan["context"], "capacity": capacity,
                           "position": "decode.position", "history": "decode.history"}
@@ -143,6 +151,8 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
         # The first body owns the common program. Later bodies rebind just
         # the attention instructions and allocate private partial states.
         regions = regions[:1]
+    if binding is not None:
+        install(plan, binding, active[0])
     for m in plan["macros"]:
         k, attrs = m["kind"], m["attrs"]
         if k in ("attn_chunk", "attn_merge", "ready_group"):
@@ -275,7 +285,7 @@ class GenerationSession:
         if neutral:
             buffers = []
             for operand in (0, 1):
-                names = [m["inputs"][operand] for m in neutral]
+                names = [m.get("partials", m["inputs"])[operand] for m in neutral]
                 shape = plan["values"][names[0]]["shape"]
                 storage = torch.empty((len(names), *shape), device=self.device, dtype=torch.float32)
                 buffers.append(storage)
@@ -287,7 +297,9 @@ class GenerationSession:
         runner = copy.copy(self.program)
         runner.plan = plan
         runner.plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        runner.buffers = dict(runner.buffers)
+        # A different cut can reuse a launch index with a different spill extent.
+        runner.buffers = {k: v for k, v in runner.buffers.items()
+                          if not (isinstance(k, str) and k.startswith("$fragments."))}
         self._bind_partials(plan, runner.buffers)
         runner.graph = None
         runner.libraries = dict(runner.libraries)
@@ -301,7 +313,7 @@ class GenerationSession:
             lib = runner.libraries["donor"] = lower.compile_many(donors, plan["model"], 1, self.capacity)
         # A cut can add or remove macros. Match the unaffected calls by
         # their instruction sequence and operands, never by a shifted ID.
-        changed = {"attn_chunk", "attn_merge", "ready_group", "rope"}
+        changed = {"attn_chunk", "attn_merge", "ready_group", "rope", "fragment"}
         def stable(m):
             return {k: v for k, v in m.items() if k not in ("id", "incoming")}
         old = [m for m in self.program.plan["macros"] if m["kind"] not in changed]
@@ -334,6 +346,8 @@ class GenerationSession:
                 plan = compile_generation(self.model.config.to_dict(), self.capacity,
                                           token_link=generation["token_link"],
                                           kv_policy=dict(dispatch="graph", regions=[[1, region["name"]]],
+                                                         mappings={region["name"]: region["mapping"]}
+                                                         if "mapping" in region else {},
                                                          composition={region["name"]: region["placement"]}
                                                          if "placement" in region else {}),
                                           attention_link=generation["attention_link"])

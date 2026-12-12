@@ -1,0 +1,357 @@
+"""Instruction bindings for a 64-wide four-query-head GQA split.
+
+This module supplies lane arithmetic and array addressing only. In particular,
+there are no templates for which actions share a warp or cross a grid.
+"""
+
+from inst_fragments import Program, stages
+from inst_ir import value
+
+
+def gqa(capacity, splits, stripes=8):
+    # Each logical iteration visits 32 positions. The four 8-position rows
+    # have distinct running state. A lane covers eight BF16 head dimensions.
+    if type(capacity) is not int or type(splits) is not int or min(capacity, splits) < 1:
+        raise ValueError("Invalid split extent")
+    if type(stripes) is not int or stripes <= 0 or splits % stripes:
+        raise ValueError("Invalid split reduction order")
+    stride = 32 * splits
+    p = Program(
+        ["BF*"] * 7 + ["float*", "float*", "const int*", "BF*"],
+        splits * 8,
+        f"""[[maybe_unused]] int pos=*p9, part=blockIdx.x/8, kv=blockIdx.x%8;
+                [[maybe_unused]] int x=lane%8, y=lane/8, head=kv*4+y, d=x*8;
+                [[maybe_unused]] size_t offset=size_t(kv)*{capacity}*64;
+                [[maybe_unused]] constexpr int stride={stride};""",
+        "part*32+it*stride<=pos",
+        (capacity + stride - 1) // stride,
+        last="part*32+(it+1)*stride>pos",
+    )
+
+    # FlashInfer decode.cuh compute_qk and update_local_state operate on a
+    # lane vector. Separate immutable reads from the one unpublished element.
+    rows = []
+    for z in range(4):
+        pair = []
+        for port in (3, 4):
+            pair.append(
+                p.add(
+                    "read.prefix",
+                    [],
+                    "BF",
+                    64,
+                    f"""
+                #pragma unroll
+                for(int j=0;j<8;++j) {{
+                    int t=part*32+it*stride+{8 * z}+j;
+                    flashinfer::vec_t<BF,8> row;
+                    if(t<pos) row.load(p{port}+offset+t*64+d);
+                    else row.fill(BF(0.f));
+                    #pragma unroll
+                    for(int k=0;k<8;++k) RESULT.v[j*8+k]=row[k];
+                }}""",
+                )
+            )
+        rows.append(pair)
+    q = p.add(
+        "rope_q",
+        [],
+        "float",
+        8,
+        """
+        #pragma unroll
+        for(int k=0;k<8;++k) RESULT.v[k]=float(rotate<64>(p0+head*64,p1,p2,d+k));""",
+        acquire=True,
+        cadence="first",
+    )
+    tail = []
+    for port, expr in ((5, "rotate<64>(p0+(32+kv)*64,p1,p2,d+k)"), (6, "p0[(40+kv)*64+d+k]")):
+        # Only one head lane group writes the cache. Replicas supply the
+        # current row directly, so no early read can race the in-place append.
+        tail.append(
+            p.add(
+                "write.append",
+                [],
+                "BF",
+                8,
+                f"""
+            bool last=part==(pos%stride)/32;
+            #pragma unroll
+            for(int k=0;k<8;++k) {{
+                BF v=last?{expr}:BF(0.f);
+                RESULT.v[k]=v;
+                if(last && !y) p{port}[offset+pos*64+d+k]=v;
+            }}""",
+                acquire=True,
+                cadence="first",
+            )
+        )
+    parts = []
+    for z, (keys, vals) in enumerate(rows):
+        first = f"part*32+it*stride+{z * 8}"
+        score = p.add(
+            "attn_qk",
+            [keys, q, tail[0]],
+            "float",
+            8,
+            f"""
+            #pragma unroll
+            for(int j=0;j<8;++j) {{
+                float sum=0.f;
+                #pragma unroll
+                for(int k=0;k<8;++k) {{
+                    BF b=({first}+j==pos)?ARG2_.v[k]:ARG0_.v[8*j+k];
+                    sum+=ARG1_.v[k]*float(b);
+                }}
+                #pragma unroll
+                for(int s=4;s;s/=2) sum+=flashinfer::math::shfl_xor_sync(sum,s);
+                RESULT.v[j]=sum;
+            }}""",
+        )
+        # Keep the two recurrences on their respective instructions. Scaling
+        # crosses an SSA edge if online softmax and PV get different owners.
+        prob = p.add(
+            "attn_online",
+            [score],
+            "float",
+            11,
+            f"""
+            float prev=STATE.st.m;
+            #pragma unroll
+            for(int j=0;j<8;++j) STATE.scores[j]=ARG0_.v[j];
+            STATE.online({first});
+            #pragma unroll
+            for(int j=0;j<8;++j) RESULT.v[j]=STATE.scores[j];
+            RESULT.v[8]=STATE.st.m; RESULT.v[9]=STATE.st.d;
+            RESULT.v[10]=flashinfer::math::ptx_exp2(prev-max(STATE.st.m,-cuda::std::numeric_limits<float>::max()));
+            """,
+            init=f"Attention<32,8,64,{capacity},8,4,1,8,{splits}> STATE(kv,part,0,pos+1,y,0);",
+        )
+        parts.append(
+            p.add(
+                "attn_pv",
+                [vals, prob, tail[1]],
+                "float",
+                10,
+                f"""
+            #pragma unroll
+            for(int k=0;k<8;++k) STATE[k]*=ARG1_.v[10];
+            #pragma unroll
+            for(int j=0;j<8;++j) {{
+                #pragma unroll
+                for(int k=0;k<8;++k) {{
+                    BF v=({first}+j==pos)?ARG2_.v[k]:ARG0_.v[8*j+k];
+                    STATE[k]+=ARG1_.v[j]*float(v);
+                }}
+            }}
+            #pragma unroll
+            for(int k=0;k<8;++k) RESULT.v[k]=STATE[k];
+            RESULT.v[8]=ARG1_.v[8]; RESULT.v[9]=ARG1_.v[9];
+            """,
+                init="float STATE[8]={};",
+            )
+        )
+    merge = ["flashinfer::state_t<8> st; flashinfer::vec_t<float,8> o;"]
+    for j in range(4):
+        merge += [
+            "#pragma unroll",
+            f"for(int k=0;k<8;++k) o[k]=ARG{j}_.v[k];",
+            f"st.merge(o,ARG{j}_.v[8],ARG{j}_.v[9]);",
+        ]
+    merge += [
+        "#pragma unroll",
+        "for(int k=0;k<8;++k) RESULT.v[k]=st.o[k];",
+        "RESULT.v[8]=st.m; RESULT.v[9]=st.d;",
+    ]
+    combined = p.add("state.reduce", parts, "float", 10, "\n".join(merge), cadence="last")
+    published = p.add(
+        "state.write",
+        [combined],
+        "float",
+        0,
+        f"""
+            int row=head*{splits}+part;
+            #pragma unroll
+            for(int k=0;k<8;++k) p7[row*64+d+k]=ARG0_.v[k];
+            if(!x) {{p8[row*2]=ARG0_.v[8];p8[row*2+1]=ARG0_.v[9];}}
+        """,
+        cadence="last",
+    )
+    # The final gather changes the grid from (split, KV head) to query
+    # head. Stripes specify the FP32 association, never a physical warp ID.
+    # For short prefixes preserve the donor's sequential 4/8-part order.
+    short = " : ".join(f"pos<{32 * j} ? {j}" for j in (4, 8) if j < splits)
+    parts = f"{short} : 0" if short else "0"
+    pieces = []
+    for stripe in range(stripes):
+        pieces.append(
+            p.add(
+                "state.gather",
+                [],
+                "float",
+                4,
+                f"""
+            flashinfer::state_t<2> st;
+            const int direct = {parts};
+            #pragma unroll
+            for(int j=0;j<{max(8, splits // stripes)};++j) {{
+                if(direct ? ({stripe}==0 && j<direct) : j<{splits // stripes}) {{
+                    int row=blockIdx.x*{splits}+(direct ? j : j*{stripes}+{stripe});
+                    flashinfer::vec_t<float,2> o;
+                    o.load(p7+row*64+lane*2);
+                    st.merge(o,p8[2*row],p8[2*row+1]);
+                }}
+            }}
+            RESULT.v[0]=st.o[0]; RESULT.v[1]=st.o[1];
+            RESULT.v[2]=st.m; RESULT.v[3]=st.d;
+            """,
+                grid_after=(published,),
+                blocks=32,
+            )
+        )
+    combine = [
+        f"const int direct={parts};",
+        "flashinfer::state_t<2> st; flashinfer::vec_t<float,2> o;",
+        "st.o[0]=ARG0_.v[0]; st.o[1]=ARG0_.v[1]; st.m=ARG0_.v[2]; st.d=ARG0_.v[3];",
+        "if(!direct) {",
+    ]
+    for i in range(1, stripes):
+        combine += [f"o[0]=ARG{i}_.v[0]; o[1]=ARG{i}_.v[1];", f"st.merge(o,ARG{i}_.v[2],ARG{i}_.v[3]);"]
+    combine += ["}", "RESULT.v[0]=st.o[0]; RESULT.v[1]=st.o[1];", "RESULT.v[2]=st.m; RESULT.v[3]=st.d;"]
+    total = p.add("state.merge", pieces, "float", 4, "\n".join(combine), blocks=32)
+    normal = p.add(
+        "state.normalize",
+        [total],
+        "BF",
+        2,
+        """
+        flashinfer::state_t<2> st;
+        st.o[0]=ARG0_.v[0]; st.o[1]=ARG0_.v[1]; st.m=ARG0_.v[2]; st.d=ARG0_.v[3];
+        st.normalize();
+        RESULT.v[0]=BF(st.o[0]); RESULT.v[1]=BF(st.o[1]);
+        """,
+        blocks=32,
+    )
+    p.add(
+        "write",
+        [normal],
+        "BF",
+        0,
+        """
+        p10[blockIdx.x*64+lane*2]=ARG0_.v[0];
+        p10[blockIdx.x*64+lane*2+1]=ARG0_.v[1];""",
+        blocks=32,
+    )
+    return p
+
+
+def bind(ir, capacity, region):
+    """Extract live ports from unpartitioned SSA. Follow operands, ignoring order."""
+    shape = ir["model"]
+    if (shape["heads"], shape["kv_heads"], shape["head_dim"]) != (32, 8, 64):
+        raise ValueError("The GQA lane binding needs 32 heads, eight KV heads and dimension 64")
+    if tuple(region[k] for k in "xyzt") != (8, 4, 4, 8):
+        raise ValueError("Use the four-row 8-lane GQA coefficient order for the fragment binding")
+    ops = ir["instructions"]
+    definitions = {v: op for op in ops for v in op["outputs"]}
+    users = {v: op for op in ops for v in op["inputs"]}
+    sites = {}
+    for pv in ops:
+        if pv["op"] != "attn_pv":
+            continue
+        online, append = (definitions[v] for v in pv["inputs"])
+        qk = definitions[online["inputs"][0]]
+        query, key = (definitions[v] for v in qk["inputs"])
+        if (
+            key is not append
+            or query["inputs"] != append["inputs"][:3]
+            or (online["op"], append["op"], qk["op"], query["op"])
+            != ("attn_online", "rope_kv", "attn_qk", "rope_q")
+        ):
+            raise ValueError("Unsupported attention operands")
+        inputs = append["inputs"]
+        merge = users[pv["outputs"][0]]
+        final = users[merge["outputs"][0]]
+        if (merge["op"], final["op"]) != ("attn_merge", "attn_normalize"):
+            raise ValueError("Unsupported state reduction")
+        outputs = [*append["outputs"], *final["outputs"]]
+        partials = [pv["outputs"][0], online["outputs"][1]]
+        names = {v for item in (query, append, qk, online, pv, merge, final) for v in item["outputs"]}
+        sites[pv["outputs"][0]] = (inputs, outputs, partials, names)
+    if len(sites) != shape["layers"]:
+        raise ValueError("Missing layer bindings")
+    return gqa(capacity, region["splits"], region["merge_warps"]), sites
+
+
+def install(plan, binding, region):
+    """Splice by SSA outputs. Only the two external handoffs survive the splice."""
+    program, sites = binding
+    schedule = region["mapping"]
+    old = plan["macros"]
+    owner = {v: i for i, m in enumerate(old) for op in m["insts"] for v in op["outputs"]}
+    spans = {}
+    for inputs, outputs, partials, names in sites.values():
+        indices = {owner[v] for v in names}
+        a, b = min(indices), max(indices)
+        provided = {v for m in old[a : b + 1] for op in m["insts"] for v in op["outputs"]}
+        if provided != names or any(
+            v in names and v not in outputs for m in old[b + 1 :] for v in m["inputs"]
+        ):
+            raise ValueError("The surrounding decoder needs a different external fragment ABI")
+        spans[a] = b, inputs, outputs, partials
+    expanded, translated, replaced = [], {}, set()
+    i = 0
+    while i < len(old):
+        m = old[i]
+        start = len(expanded)
+        if i in spans:
+            end, inputs, outputs, partials = spans[i]
+            if old[end]["attrs"].get("out_layout", "row") != "row":
+                raise ValueError("Expected a row-major interface to the following consumer")
+            scratch = f"$fragments.{start}"
+            ports = [*inputs, *outputs[:2], *partials, "decode.position", outputs[-1]]
+            groups, size, layout = stages(
+                program,
+                schedule,
+                ports,
+                scratch,
+                acquire=m["attrs"].get("acquire", False),
+                trigger=old[end]["attrs"].get("trigger", False),
+            )
+            for name in partials:
+                plan["values"][name]["shape"][2] = region["splits"]
+            if size:
+                plan["values"][scratch] = value([size // 4], "i32")
+            for j, group in enumerate(groups):
+                group["state_inputs"] = group["ports"]
+                if j:
+                    group["incoming"] = [{"source": start + j - 1, "transport": schedule["links"][j - 1]}]
+            groups[0]["inputs"] = inputs
+            groups[-1]["outputs"] = outputs
+            groups[-1]["partials"] = partials
+            groups[-1]["attrs"]["neutral_partials"] = True
+            plan["fragment_layout"] = layout
+            replaced.update(range(i, end + 1))
+        else:
+            end, groups = i, [m]
+        groups[0]["incoming"] = [dict(e, source=translated[e["source"]][1]) for e in m["incoming"]]
+        for k in range(i, end + 1):
+            translated[k] = start, start + len(groups) - 1
+        for group in groups:
+            group["id"] = len(expanded)
+            expanded.append(group)
+        i = end + 1
+
+    # Internal transfers are fully described by fragment_layout.edges. An
+    # old in-register edge may now cross an arbitrary number of launches.
+    transfers = []
+    for edge in plan["transfers"]:
+        a, b = edge.get("from_macro"), edge.get("to_macro")
+        if a in replaced and b in replaced and translated[a] == translated[b]:
+            continue
+        if a is not None:
+            edge["from_macro"] = translated[a][1]
+        if b is not None:
+            edge["to_macro"] = translated[b][0]
+        transfers.append(edge)
+    plan.update(macros=expanded, transfers=transfers)

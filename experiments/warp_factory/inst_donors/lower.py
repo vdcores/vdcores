@@ -154,6 +154,8 @@ def generation_merge(regions, stride, dim):
 
 
 def emit(macro, model, batch, context):
+    if macro["kind"] == "fragment":
+        return macro["code"]
     k, attrs = macro["kind"], macro["attrs"]
     ops = tuple(i["op"] for i in macro["insts"])
     order = WarpOrder.parse(attrs.get("warp_order"))
@@ -444,7 +446,7 @@ class Library:
         self.symbols={}
         prepared=set()
         for m,idx in zip(macrolist,indices,strict=True):
-            if scratch_bytes(m) and idx not in prepared:
+            if (scratch_bytes(m) or m["attrs"].get("shared_bytes", 0)>48*1024) and idx not in prepared:
                 rc=getattr(self.lib, f"prepare_inst_{idx}")()
                 if rc:
                     raise RuntimeError(f"CUDA error {rc} enabling opt-in shared memory")
@@ -466,7 +468,7 @@ class Library:
                 names.append("decode.position")
             if m.get("profile_tiles"):
                 names.append(("cycles", m["id"]))
-            self.bindings[m["id"]]=(fn,tuple(names),m["kind"],attrs)
+            self.bindings[m["id"]]=(fn,tuple(m.get("ports", names)),m["kind"],attrs)
     def run(self,macro,buffers,stream):
         fn,names,k,attrs=self.bindings[macro["id"]]
         tensors=[buffers[n] for n in names]

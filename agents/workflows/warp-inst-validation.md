@@ -90,6 +90,25 @@ Read `evidence` for the loop graph and consumer cycles, `trials` for the signal 
 
 [Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
 
+### Search directly over instruction placements
+
+Use a local BF16 Llama 3.2 1B snapshot. The search starts from the deployed length policy and varies the region containing both prompts. It times 16 decode steps after prefill with five shuffled trials per round, eleven for each final connection comparison and eleven for independent confirmation. The connection comparison fixes the best placement and flips one link at a time.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/mapping
+mkdir -p "$D"
+python "$W/inst_mapping_check.py"
+na run python "$W/inst_mapping_check.py" --gpu "$D/pointwise.json" --model "$LLAMA1B"
+na run python "$W/inst_mapping_tune.py" --model "$LLAMA1B" \
+    --lengths 6144 8192 --capacity 8448 --rounds 3 --width 12 \
+    --output "$D/search.json.gz" --candidate-output "$D/experimental.json"
+```
+
+Pass the search report to the text app's `--kv-policy` to replay the selected policy. The separate experimental export forces the best challenger even when the control wins. Use `--max-context 8448` with a prompt in the measured length range. Reports include every schedule, derived handoff, timing sample and the independent confirmation. The exact checks compare IDs, first attention output, initial and final logits. The GPU check also poisons KV rows at six cursor positions and compares the updated cache.
+
+For pointwise SSA, call `vector_program(ir)`, pass only its `graph` field to `inst_mapping.explore`, and pass each result to `compile_program(ir, mapping=...)`. Each group lists pairs of instruction index and first warp in issue order. Each link chooses CUDA ordering or PDL between successive groups. Use `inst_mapping_check.py` for examples with a mixed warp, reordered reads and different launch widths.
+
 ### Compare cuts and prefetch timing
 
 Use the previous deployed schedule as the control to reproduce the H100 study. The newer `auto` policy includes the bulk-copy winner. `LLAMA1B` points to the local snapshot.

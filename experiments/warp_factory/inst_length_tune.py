@@ -63,7 +63,7 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
         for name, session in sessions.items():
             rewind(session, length, first)
             token = session.decode(1).item()
-            merge = next(m for m in session.plan["macros"] if m["kind"] in ("attn_merge", "ready_group"))
+            merge = next(m for m in session.plan["macros"] if m["kind"] in ("attn_merge", "ready_group") or "partials" in m)
             attention = session.program.buffers[merge["outputs"][-1]]
             logits = session.program.outputs["logits"]
             if name == baseline:

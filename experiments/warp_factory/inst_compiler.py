@@ -703,9 +703,16 @@ def add_compound_choices(graph, candidates):
 
 
 def compile_program(
-    program, *, costs=None, strategy="auto", sm=90, allow_pdl=True, profiles=None, explain=False, schedule_profile=None
+    program, *, mapping=None, costs=None, strategy="auto", sm=90, allow_pdl=True, profiles=None, explain=False, schedule_profile=None
 ):
     validate(program)
+    if mapping is not None:
+        from inst_fragments import vector_plan
+        if strategy != "auto" and (strategy not in ("cuda", "pdl") or any(k != strategy for k in mapping["links"])):
+            raise ValueError("Connection strategy conflicts with explicit mapping")
+        if "pdl" in mapping["links"] and (not allow_pdl or sm < 90):
+            raise ValueError("PDL unavailable for the requested target")
+        return vector_plan(program, mapping)
     if strategy not in ("auto", "cuda", "atomic", "live_queue", "vdcores", "pdl"):
         raise ValueError(f"Unknown connection strategy {strategy}")
     costs = {} if costs is None else costs

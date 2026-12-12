@@ -73,11 +73,14 @@ def compile_regions(model, capacity, policy):
     policy = resolve_policy(model, capacity, policy)
     if policy == "auto":
         return "kernel", []
-    dispatch, placement = "graph", {}
+    dispatch, placement, mappings = "graph", {}, {}
     if isinstance(policy, dict):
         placement = policy.get("composition", {})
+        mappings = policy.get("mappings", {})
         if not isinstance(placement, dict) or set(placement)-LAYOUTS.keys():
             raise ValueError("Unknown placement target")
+        if not isinstance(mappings, dict) or set(mappings)-LAYOUTS.keys() or set(mappings).intersection(placement):
+            raise ValueError("A physical layout needs one unambiguous mapping")
         dispatch, policy = policy.get("dispatch"), policy.get("regions")
     if dispatch not in ("graph", "kernel"):
         raise ValueError("Expected graph or kernel KV dispatch")
@@ -100,6 +103,8 @@ def compile_regions(model, capacity, policy):
         if start > capacity:
             continue
         r = layout(name, model["head_dim"])
+        if name in mappings:
+            r["mapping"] = mappings[name]
         if name in placement:
             if not isinstance(placement[name], dict):
                 raise ValueError("Expected a map of placement choices")
