@@ -1,7 +1,7 @@
 """Bind FlashInfer's linear decode operands to the repeated instruction IR."""
 
 from inst_component_sources import FLASHINFER
-from inst_composition import place
+from inst_composition import place, scratch_bytes
 from inst_tile_lower import emit_loop
 
 
@@ -17,6 +17,12 @@ def tile_program(macro, region, dim):
         ops.append(dict(op="copy.global.shared", inputs=[key], outputs=[key+".tile"],
                         effect="copy", implementations=["sync", "async", "bulk"],
                         source=FLASHINFER+"attention/decode.cuh#L565-L597"))
+    if not macro["attrs"].get("fused_rope"):
+        for key in ("k", "v"):
+            values[key+".new"] = dict(space="global", dtype="bf16", external=True)
+            values[key+".append"] = dict(space="shared", dtype="bf16")
+        ops.append(dict(op="load.append", inputs=["k.new", "v.new"], outputs=["k.append", "v.append"],
+                        predicate="append"))
     # Bind the actual computational order chosen by the SSA cover.
     formals = {"rope_kv": (["joined", "cos", "sin"], ["k.append", "v.append"]),
                "attn_qk": (["q", "k.tile", "k.append"], ["score"]),
@@ -35,6 +41,7 @@ def tile_program(macro, region, dim):
             action["predicate"] = "append"
         ops.append(action)
     return dict(values=values, instructions=ops, compute_warps=x*y*z//32,
+                widths=[x*h*z//32 for h in range(1,5) if 4%h==0 and x*h*z%32==0],
                 slot_bytes=max(2*size, 4*z*y*(dim+2)))
 
 
@@ -45,7 +52,15 @@ def bind_tiles(macro, regions, dim):
         slots = r.get("stages", 1)
         default = dict(slots=slots, producer_warps=0, copy="async" if slots > 1 else "sync")
         plan = place(loop, r.get("placement", default))
-        programs.append(dict(loop=loop, plan=plan))
+        # A movable prefix is disjoint from the row written by the rotary
+        # instructions. Expose both legal placements to the common planner.
+        active = "local" if macro["attrs"]["fused_rope"] else "publish"
+        if plan["choice"].get("cut", "local") != active:
+            raise ValueError("The scan placement and rotary cut disagree")
+        frontiers = dict(cuts=["local", "publish"],
+                         issues=["early", "late", "after_setup"] if macro["attrs"].get("acquire")
+                         else ["early", "after_setup"])
+        programs.append(dict(loop=loop, plan=plan, frontiers=frontiers))
     if len({p["plan"]["threads"] for p in programs}) != 1:
         raise ValueError("Kernel-dispatched regions must use the same physical block")
     macro["tile_loops"] = programs
@@ -59,17 +74,24 @@ def lower_tiles(program, dim, stride, acquire, profile):
                              f"min(int(A::tile),pos-({i}))*{2*dim}", 2*dim)
 
     def arithmetic(inst, sm):
-        return {"rope_kv": f"a.rope_kv({sm},p0,p1,p2,p5,p6,first);",
+        return {"load.append": f"""for(int j=a.tid;j<{dim};j+={plan['compute_warps']*32}) {{
+                    auto dst=(pos-first)*{dim}+j;
+                    auto src=a.base+size_t(pos)*{dim}+j;
+                    {sm}.kv.k[dst]=p1[src]; {sm}.kv.v[dst]=p2[src];
+                }}""",
+                "rope_kv": f"a.rope_kv({sm},p0,p1,p2,p5,p6,first);",
                 "attn_qk": f"a.qk({sm});", "attn_online": "a.online(first);",
                 "attn_pv": f"a.pv({sm});"}[inst["op"]]
 
-    lines = emit_loop(loop, plan, bindings={"k.tile": address("k", "p3"), "v.tile": address("v", "p4")},
+    published = any(i["op"] == "load.append" for i in plan["insts"])
+    k, v, out = ("p1", "p2", 3) if published else ("p3", "p4", 7)
+    lines = emit_loop(loop, plan, bindings={"k.tile": address("k", k), "v.tile": address("v", v)},
                       arithmetic=arithmetic, start="part*A::tile", end="(pos+1)", stride=stride,
-                      setup=["a.rope_q(p0,p1,p2);"], acquire=acquire, profile=profile,
+                      setup=["a.load_q(p0);" if published else "a.rope_q(p0,p1,p2);"], acquire=acquire, profile=profile,
                       predicates={"append": "first+A::tile>pos"})
     if plan["choice"]["producer_warps"]:
         lines.append(f"if(wf_tid>={plan['compute_warps']*32}) return;")
-    return lines + ["a.merge_z(sm[0]);", "if(!a.z) a.publish(p7,p8);"]
+    return lines + ["a.merge_z(sm[0]);", f"if(!a.z) a.publish(p{out},p{out+1});"]
 
 
 def bind_pointwise(macro, batch, schedule):
@@ -102,6 +124,8 @@ def bind_pointwise(macro, batch, schedule):
     key = f"tile-{macro['id']}"
     macro["tile_site"] = dict(loop=loop, key=key, blocks=blocks, elements=n, tiles_per_cta=n/(256*blocks))
     if key in schedule:
+        if schedule[key].get("cut", "local") != "local" or schedule[key].get("issue", "early") != "early":
+            raise ValueError("This vector region has no external prefetch frontier")
         macro["tile_loops"] = [dict(loop=loop, plan=place(loop, schedule[key]))]
 
 
@@ -132,6 +156,8 @@ def lower_pointwise(macro):
         return f"{declare}\n#pragma unroll\nfor(int j=0;j<8;++j) {dst}[j]=wf_inst::{kind}({args});"
 
     code = [f"__shared__ __align__(16) BF sm[{slots}][{len(bindings)}][256];"]
+    if scratch_bytes(macro):
+        code = [f"extern __shared__ __align__(16) BF sm[][{len(bindings)}][256];"]
     code += emit_loop(site["loop"], plan, bindings=bindings, arithmetic=arithmetic,
                       start="blockIdx.x*256", end=str(n), stride=blocks*256)
     return f"dim3({blocks})", f"dim3({plan['threads']})", code

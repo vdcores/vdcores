@@ -60,7 +60,7 @@ def resolve_policy(model, capacity, policy, *, worker_owned=False):
         filename = f"inst-length-{size}-h100.json.gz"
         if size == "1b":
             # Queue workers require the cooperative control for the same geometry.
-            filename = "inst-long-1b-h100.json.gz" if worker_owned else "inst-composition-1b-h100.json.gz"
+            filename = "inst-long-1b-h100.json.gz" if worker_owned else "inst-frontiers-1b-h100.json.gz"
         path = HERE / "results" / filename
         return load_policy(path, model, auto=True) if size and path.exists() else "uniform"
     if isinstance(policy, Path) or (isinstance(policy, str) and policy.endswith((".json", ".json.gz"))):
@@ -101,7 +101,18 @@ def compile_regions(model, capacity, policy):
             continue
         r = layout(name, model["head_dim"])
         if name in placement:
+            if not isinstance(placement[name], dict):
+                raise ValueError("Expected a map of placement choices")
             r["placement"] = placement[name]
+            # Group fewer/more independent query heads without changing
+            # lane or position reductions. Each row keeps its operand order.
+            warps = placement[name].get("compute_warps", r["x"]*r["y"]*r["z"]//32)
+            if type(warps) is not int or warps < 1:
+                raise ValueError("Expected a positive integer consumer warp count")
+            y, rem = divmod(warps*32, r["x"]*r["z"])
+            if rem or y < 1 or (model["heads"]//model["kv_heads"]) % y:
+                raise ValueError("Consumer warps must own whole head groups")
+            r["y"] = y
         if regions:
             p = regions[-1]
             if dispatch == "kernel" and block_shape(p) != block_shape(r):

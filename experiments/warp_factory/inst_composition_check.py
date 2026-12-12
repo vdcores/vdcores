@@ -9,7 +9,7 @@ import torch
 
 from inst_bench import instrument, trace_summaries
 from inst_compiler import compile_program
-from inst_composition import place, proposals
+from inst_composition import domain, place, proposals, sample
 from inst_donors import lower
 from inst_evolve import observation, propose, save
 from inst_ir import value
@@ -59,6 +59,35 @@ def compiler_checks(ir, plan):
         assert ("port.consume" in code) == bool(workers)
         assert ("port.release" in code) == bool(workers)
     assert widths == {0, 1, 2}
+    # Bigger operands can be striped over more warps than the number of reads.
+    large = copy.deepcopy(loop)
+    large.update(slot_bytes=8192, widths=[1, 2, 4], shared_limit=227*1024)
+    for v in large["values"].values():
+        if v["space"] == "shared":
+            v["bytes"] = 4096
+    site = dict(facts, loop=large, profile=dict(metric, tiles_per_cta=40), cuts=["local","publish"],
+                issues=["early","late"], current=dict(slots=2, producer_warps=1, copy="async"))
+    options = list(domain(site))
+    assert max(c["slots"] for c in options) == 28
+    assert max(c["slots"] for c in options if c["barrier"] == "named") == 7
+    assert max(c["producer_warps"] for c in options) == 16
+    assert max(c["slots"] for c in options if c["barrier"] == "cta") == 9
+    selected = list(sample(site, 24))
+    assert selected == list(sample(site, 24)) and selected != list(sample(site, 24, seed=2))
+    assert {c["compute_warps"] for c in selected} == {1, 2, 4}
+    assert {c["barrier"] for c in selected} == {"cta", "named", "mbarrier"}
+    assert {(c["cut"], c["issue"]) for c in selected} >= {("local","late"), ("publish","early"), ("publish","late")}
+    matched = list(sample(dict(site, pair_cuts=True), 13))
+    assert len(matched) == 13
+    assert all(c["issue"] == "early" for c in matched)
+    for c in matched:
+        if c["cut"] == "local":
+            assert dict(c, cut="publish") in matched
+    for choice in selected:
+        layout = place(large, choice)
+        assert layout["shared_bytes"] <= large["shared_limit"]
+        assert len({w for i in layout["moves"] for w in layout["insts"][i]["warps"]}) == (
+            choice["producer_warps"] or choice["compute_warps"])
     choice = dict(producer_warps=1, slots=2, copy="bulk")
     wide = place(dict(loop, compute_warps=4), choice)
     assert all(i["warps"] == list(range(4)) for i in wide["insts"] if i.get("effect") != "copy")

@@ -285,6 +285,7 @@ def patterns(graph, match, indices):
                     block,
                     [joined, cos, sin, k, v],
                     [*block[0]["outputs"], *block[1]["outputs"]],
+                    **({"live_prefix": True} if graph.schedule.get("attention", {}).get("publish_rotary") else {}),
                 )
             ],
         )
@@ -316,6 +317,8 @@ def patterns(graph, match, indices):
         p, md, prob = tail[2]["outputs"][0], tail[1]["outputs"][1], tail[1]["outputs"][0]
         output = tail[-1]["outputs"][0]
         geometry = graph.schedule.get("attention", {})
+        if has_rope and geometry.get("publish_rotary"):
+            return  # Materialize the rotary outputs through the ordinary SSA cover.
         x, y, z = (geometry.get(k, v) for k, v in (("x", 16), ("y", 4), ("z", 4)))
         for t in [geometry["t"]] if "t" in geometry else (8, 16):
             if (
@@ -335,6 +338,7 @@ def patterns(graph, match, indices):
                     z=z,
                     t=t,
                     fused_rope=has_rope,
+                    **({"live_prefix": True} if geometry.get("publish_rotary") else {}),
                     out_layout=ol,
                     padding_initialized=1 < b < 8 and ol == "mma-B",
                 )

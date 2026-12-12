@@ -24,6 +24,12 @@ def early_inputs(m, values):
     if m["kind"] in ("attn_chunk", "attn_scores", "attn_row") and m["attrs"].get("fused_rope"):
         # The current position stays private until acquire. Prior cache positions are immutable.
         return [3, 4] if all(values[n]["role"] == "cache" for n in m["inputs"][3:5]) else []
+    if m["attrs"].get("live_prefix"):
+        if m["kind"] == "rope":
+            return [1, 2]  # The cursor's rotary coefficients precede QKV.
+        if m["kind"] == "attn_chunk" and all(
+                values[values[n].get("alias_of", n)]["role"] == "cache" for n in m["inputs"][1:3]):
+            return [1, 2]  # Only the prefix preceding the new row.
     if m["kind"] == "norm" and not m["attrs"].get("embed"):
         return [1] if values[m["inputs"][1]]["role"]=="weight" else []
     if m["kind"] == "pointwise":

@@ -148,18 +148,35 @@ def refine_suffix(incumbent, screen, weights, max_regions, guard=None):
     return candidates
 
 
-def select(holdout, weights, candidates):
+def relative_scores(holdout, weights, candidates, baseline):
+    """Use all probes for correctness, and only weighted prompts for timing."""
     scores = {}
-    winner = baseline = next(iter(candidates))
     for name in candidates:
-        if not all(qualified(row, name) for row in holdout.values()):
-            continue
-        scores[name] = sum(w * holdout[n]["median_ms"][name] / holdout[n]["median_ms"][baseline]
-                           for n, w in weights.items()) / sum(weights.values())
-        # Prefer the simpler deployment when the held-out margin is tiny.
+        if all(qualified(row, name) for row in holdout.values()):
+            scores[name] = sum(w * holdout[n]["median_ms"][name] / holdout[n]["median_ms"][baseline]
+                               for n, w in weights.items()) / sum(weights.values())
+    if baseline not in scores:
+        raise ValueError("The incumbent failed numerical qualification")
+    return scores
+
+
+def select(holdout, weights, candidates):
+    winner = next(iter(candidates))
+    scores = relative_scores(holdout, weights, candidates, winner)
+    # Geometry proposals are ordered by increasing deployment complexity.
+    for name in scores:
         if scores[name] < scores[winner] * 0.998:
             winner = name
     return dict(scores=scores, winner=winner, policy=candidates[winner])
+
+
+def select_placement(measured, weights, candidates):
+    """Apply the margin once against deployment. Peers have no complexity order."""
+    scores = relative_scores(measured, weights, candidates, "incumbent")
+    best = min(scores, key=lambda k: (scores[k], k))
+    if scores[best] >= 0.998 * scores["incumbent"]:
+        best = "incumbent"
+    return dict(scores=scores, winner=best, policy=candidates[best])
 
 
 def combine_placements(screen, weights, evidence, candidates, trials):
@@ -170,7 +187,7 @@ def combine_placements(screen, weights, evidence, candidates, trials):
         subset = {n: weights[n] for n, sites in evidence.items() if any(s["key"] == key for s in sites)}
         choices = {"incumbent": candidates["incumbent"]}
         choices.update({n: candidates[n] for n, t in trials.items() if key in t["patch"]["composition"]})
-        winner = select(screen, subset, choices)["winner"]
+        winner = select_placement(screen, subset, choices)["winner"]
         if winner != "incumbent":
             result = patch_schedule(result, trials[winner]["patch"])
             selected[key] = winner
@@ -192,6 +209,10 @@ def tune_placement(args, control, incumbent, weights, trace):
         if "observation" not in trace["results"].get(str(length), {}):
             raise ValueError(f"Need --tile-waits measurements at {length}")
         obs = trace["results"][str(length)]["observation"]
+        if args.pair_cuts and any("cuts" not in s for s in obs["tile_loops"]):
+            raise ValueError("Collect a trace with legal cuts before pairing partitions")
+        obs = dict(obs, placement_seed=args.placement_seed, explore=args.explore,
+                   tile_loops=[dict(s, pair_cuts=args.pair_cuts) for s in obs["tile_loops"]])
         evidence[length] = obs["tile_loops"]
         # The same loop can be hot at several lengths. History prevents
         # compiling a placement twice when probing the same physical body.
@@ -200,18 +221,18 @@ def tune_placement(args, control, incumbent, weights, trace):
         trials.update(new)
     report = dict(model=control.plan["model"], checkpoint=args.model.name, gpu=trace["gpu"],
                   capacity=control.capacity, catalog=CATALOG, weights=weights, seed=args.seed,
-                  steps=args.steps, candidates=candidates, trials=trials, evidence=evidence)
+                  steps=args.steps, candidates=candidates, trials=trials, evidence=evidence,
+                  placement_seed=args.placement_seed, explore=args.explore, width=args.width)
     save(args.output, report)
     sessions = {"incumbent": control}
     for name in trials:
         print("Capturing", name, flush=True)
         sessions[name] = variant(control, candidates[name])
     screen = measure(sessions, weights, args.steps, args.rounds, args.seed, exact=True)
-    selected = select(screen, weights, candidates)
+    selected = select_placement(screen, weights, candidates)
     joint, parts = combine_placements(screen, weights, evidence, candidates, trials)
     report.update(screen=screen, proposal=selected, selected_by_site=parts)
     save(args.output, report)
-    # Tie-breaking can keep a simpler schedule within 0.2% of the minimum.
     # Always validate the proposal. If it lost to the incumbent, probe the
     # closest challenger for evidence without promoting it on that run.
     keep = {"incumbent": incumbent}
@@ -220,6 +241,8 @@ def tune_placement(args, control, incumbent, weights, trace):
         if best == "incumbent":
             best = min(trials, key=selected["scores"].get)
         keep[best] = candidates[best]
+    if args.confirm_all:
+        keep.update(candidates)
     if len(parts) > 1:
         keep["joint"] = joint
         sessions["joint"] = variant(control, joint)
@@ -227,10 +250,20 @@ def tune_placement(args, control, incumbent, weights, trace):
     for r in generation["kv_regions"][1:]:
         checks.add(max(1, r["start"]-1-args.steps//2))
     held = measure({n: sessions[n] for n in keep}, checks, args.steps, args.confirm, args.seed+1, exact=True)
-    selection = select(held, weights, keep)
+    selection = select_placement(held, weights, keep)
     if selection["winner"] not in ("joint", selected["winner"]):
         selection.update(winner="incumbent", policy=incumbent)
-    report.update(holdout=held, selection=selection, exact=True)
+    physical = {}
+    for name, session in sessions.items():
+        bodies = []
+        for end, runner, _ in session._bodies:
+            macro = next(m for m in runner.macros if m.get("tile_loops"))
+            plan = macro["tile_loops"][0]["plan"]
+            bodies.append(dict(until=end, macros=len(runner.plan["macros"]), edges=runner.captured_edges,
+                               choice=plan["choice"], threads=plan["threads"], shared_bytes=plan["shared_bytes"],
+                               copy_owners=[plan["insts"][m]["warps"] for m in plan["moves"]]))
+        physical[name] = bodies
+    report.update(holdout=held, selection=selection, exact=True, physical=physical)
     save(args.output, report)
     print(selection, flush=True)
 
@@ -352,6 +385,12 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=17041)
     parser.add_argument("--confirm", type=int, default=9)
+    parser.add_argument("--placement-seed", type=int, default=1, help="Seed for sampling joint schedules")
+    parser.add_argument("--explore", action="store_true", help="Probe legal placements even for low-wait regions")
+    parser.add_argument("--pair-cuts", action="store_true",
+                        help="Compare each warp layout across every legal cut at fixed issue timing")
+    parser.add_argument("--confirm-all", action="store_true",
+                        help="Remeasure every composition on the independent prompt")
     parser.add_argument("--max-regions", type=int, default=3)
     parser.add_argument("--weights", type=float, nargs="+",
                         help="Relative importance of latency at each measured length, equal by default")

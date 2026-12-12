@@ -1,6 +1,7 @@
 """Reusable batch-one greedy Llama session backed by the WarpFactory decoder."""
 
 from contextlib import contextmanager
+from collections import Counter
 import copy
 import ctypes
 from functools import partial
@@ -67,9 +68,9 @@ def _connect_tokens(plan, token_link):
             first["early_loads"] = [dict(consumer=qkv["id"], bytes=512 * 1024, chunk=16384, workers=0)]
 
 
-def _attention_schedule(config, attention_link):
+def _attention_schedule(config, attention_link, publish=False):
     """Explore only attention handoffs. Keep dense and token policies independent."""
-    if attention_link == "auto":
+    if attention_link == "auto" and not publish:
         return None
     if attention_link not in ATTENTION_LINKS:
         raise ValueError(f"Unknown attention connection {attention_link}")
@@ -78,6 +79,15 @@ def _attention_schedule(config, attention_link):
 
     ir = llama_program(config, 1, 256)
     schedule = select(ir, None, 90)
+    if publish:
+        schedule.setdefault("attention", {})["publish_rotary"] = True
+        if attention_link == "auto":
+            credits = schedule.setdefault("pdl_credit_us", {})
+            credits["rope"] = credits.get("attn_chunk", credits.get("*", -0.15))
+            return {"workloads": [dict(signature=signature(ir), sm=90, schedule=schedule)]}
+        if attention_link == "queue":
+            raise ValueError("Queue workers require a local append")
+        schedule.setdefault("pdl_credit_us", {})["rope"] = 1.5 if ATTENTION_PDL[attention_link][0] else -1.
     if attention_link == "queue":
         schedule["ready_queue"] = dict(cut="chunk", banks=4, workers=132, home_bank="sm",
                                        producer_sm_residues=1, cost_us=0.1)
@@ -103,7 +113,12 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
     kv_policy = resolve_policy(model_shape(config), capacity, kv_policy, worker_owned=attention_link == "queue")
     if attention_link == "auto" and isinstance(kv_policy, dict):
         attention_link = kv_policy.get("attention_link", "auto")
-    plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link))
+    dispatch, regions = compile_regions(model_shape(config), capacity, kv_policy)
+    cuts = {r.get("placement", {}).get("cut", "local") for r in (regions[:1] if dispatch == "graph" else regions)}
+    if len(cuts) > 1:
+        raise ValueError("A change of macro partition requires graph dispatch")
+    publish = "publish" in cuts
+    plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link, publish))
     plan["generation"] = {"schedule_context": plan["context"], "capacity": capacity,
                           "position": "decode.position", "history": "decode.history"}
     plan["context"] = capacity
@@ -121,7 +136,6 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
     for index, name in enumerate(("cos", "sin")):
         values[name]["state_view"] = ["decode.rotary_row", index]
 
-    dispatch, regions = compile_regions(plan["model"], capacity, kv_policy)
     plan["generation"].update(kv_regions=regions, kv_dispatch=dispatch, attention_link=attention_link)
     if attention_link == "queue" and not any(m["kind"] == "ready_group" for m in plan["macros"]):
         raise ValueError("No compatible sharded attention queue for this program")
@@ -132,8 +146,8 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
     for m in plan["macros"]:
         k, attrs = m["kind"], m["attrs"]
         if k in ("attn_chunk", "attn_merge", "ready_group"):
-            if not attrs.get("fused_rope") or attrs.get("state_slices") or attrs.get("cluster_merge"):
-                raise ValueError("Generation needs fused rotary chunks and global state merge")
+            if bool(attrs.get("fused_rope")) == publish or attrs.get("state_slices") or attrs.get("cluster_merge"):
+                raise ValueError("Generation requires the selected append ownership and global state merge")
             if regions:
                 attrs["kv_regions"] = regions
                 attrs.update({n: regions[0][n] for n in "xyzt"})
@@ -167,6 +181,8 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
             attrs["advance_decode"] = [dim, capacity]
             m["state_inputs"] = ["decode.position", "decode.rotary_table"]
             m["state_outputs"] = ["decode.position", "decode.history", "decode.rotary_row"]
+        elif k == "rope" and publish:
+            m["state_inputs"] = ["decode.position"]
         elif k in ("rope", "attn_scores", "attn_values", "attn_row"):
             raise ValueError(f"Unsupported stateful generation cut {k}")
     if not plan["macros"][-1]["attrs"].get("advance_decode"):
@@ -274,8 +290,6 @@ class GenerationSession:
         runner.buffers = dict(runner.buffers)
         self._bind_partials(plan, runner.buffers)
         runner.graph = None
-        runner.calls = list(runner.calls)
-        runner.macros = list(runner.macros)
         runner.libraries = dict(runner.libraries)
         if plan["generation"]["attention_link"] == "queue":
             from inst_ready import Library
@@ -285,13 +299,29 @@ class GenerationSession:
         else:
             donors = [m for m in plan["macros"] if macro_provider(m) == "donor"]
             lib = runner.libraries["donor"] = lower.compile_many(donors, plan["model"], 1, self.capacity)
-        for m, original in zip(plan["macros"], self.program.plan["macros"], strict=True):
-            if m["kind"] in ("attn_chunk", "attn_merge", "ready_group"):
-                index = runner.order.index(m["id"])
-                runner.macros[index] = m
-                runner.calls[index] = partial(lib.run, m, runner.buffers)
-            elif m != original:
+        # A cut can add or remove macros. Match the unaffected calls by
+        # their instruction sequence and operands, never by a shifted ID.
+        changed = {"attn_chunk", "attn_merge", "ready_group", "rope"}
+        def stable(m):
+            return {k: v for k, v in m.items() if k not in ("id", "incoming")}
+        old = [m for m in self.program.plan["macros"] if m["kind"] not in changed]
+        new = [m for m in plan["macros"] if m["kind"] not in changed]
+        reuse = {}
+        for original, m in zip(old, new, strict=True):
+            if stable(original) != stable(m):
                 raise ValueError("KV variants must preserve the surrounding program")
+            reuse[m["id"]] = original["id"]
+        calls = dict(zip(self.program.order, self.program.calls, strict=True))
+        runner.macros = list(plan["macros"])
+        runner._bind_values(runner.buffers)
+        cycle = self.program.plan["generation"].get("cycle")
+        if cycle:
+            calls[cycle["seed"]] = self.program._seed
+        runner.order = [m["id"] for m in runner.macros]
+        runner.edge_counts = Counter(e["transport"] for m in runner.macros for e in m["incoming"])
+        runner.calls = [partial(lib.run, m, runner.buffers) if m["kind"] in changed
+                        else calls[reuse[m["id"]]] for m in runner.macros]
+        runner._bind_cycle()
         return runner
 
     def _capture(self, replay_block, eos_token_ids):

@@ -4,7 +4,7 @@ Bindings supply only operand addresses, tail bounds and arithmetic fragments.
 The same program can issue copies cooperatively or on disjoint warps.
 """
 
-from inst_composition import place
+from inst_composition import place, protocol
 
 
 def emit_loop(loop, plan, *, bindings, arithmetic, start, end, stride, setup=(), acquire=False, profile=False,
@@ -16,8 +16,21 @@ def emit_loop(loop, plan, *, bindings, arithmetic, start, end, stride, setup=(),
     consumers = plan["compute_warps"]
     workers = consumers*32
     wait = "cudaGridDependencySynchronize();" if acquire else ""
-    lines = [f"int first={start};", f"if(first>={end}) {{ {wait} return; }}",
+    # For a late issue, acquire before the first copy. Only immutable reads
+    # are eligible for motion through the incoming launch edge.
+    before = []
+    if choice.get("issue") in ("late", "after_setup") and acquire:
+        before = [wait]
+        acquire, wait = False, ""
+    lines = before + [f"int first={start};", f"if(first>={end}) {{ {wait} return; }}",
              "int wf_tid=threadIdx.x+blockDim.x*(threadIdx.y+blockDim.y*threadIdx.z);"]
+    if choice.get("issue") == "after_setup":
+        if not setup:
+            raise ValueError("No independent setup to cross")
+        # Dedicated writers rendezvous with consumers at port initialization.
+        # Co-placed copies cannot pass the loads in setup.
+        lines += [f"if(wf_tid<{workers}) {{", *setup, 'asm volatile("":::"memory");', "}"]
+        setup = ()
     actions = plan["insts"]
     moves = plan["moves"]
 
@@ -46,13 +59,14 @@ def emit_loop(loop, plan, *, bindings, arithmetic, start, end, stride, setup=(),
             op = actions[m]
             src, dst, valid, reserved = bindings[op["outputs"][0]](index, slot)
             size = loop["values"][op["outputs"][0]]["bytes"]
+            lo, hi = op["warps"][0], op["warps"][-1]+1
             if producers > 1:
-                body.append(f"if(wf_tid/32=={op['warps'][0]}) {{")
+                body.append(f"if(wf_tid>={lo*32} && wf_tid<{hi*32}) {{")
             if method == "bulk":
                 body.append(f"port.bulk<{size}>(it,wf_tid%32,{dst},{src},{valid},{reserved});")
             else:
-                threads = 32 if producers else workers
-                tid = "wf_tid%32" if producers else "wf_tid"
+                threads = (hi-lo)*32
+                tid = f"(wf_tid-{lo*32})" if producers else "wf_tid"
                 body.append(f"wf_tile::copy<{size},{threads},{str(method=='async').lower()}>"
                             f"({dst},{src},{tid},{valid},{reserved});")
             if producers > 1:
@@ -72,7 +86,9 @@ def emit_loop(loop, plan, *, bindings, arithmetic, start, end, stride, setup=(),
 
     if producers:
         arrivals = len(moves) if method == "bulk" else producers
-        lines += [f"__shared__ wf_tile::Channel<{slots},{consumers},{arrivals}> port;",
+        port = (f"wf_tile::Named<{slots},{plan['threads']}> port;" if protocol(choice) == "named"
+                else f"__shared__ wf_tile::Channel<{slots},{consumers},{arrivals}> port;")
+        lines += [port,
                   "if(!wf_tid) port.init();", "__syncthreads();",
                   f"if(wf_tid>={workers}) {{",
                   f"for(int it=0;first<{end};first+={stride},++it) {{",
@@ -121,7 +137,8 @@ def emit_loop(loop, plan, *, bindings, arithmetic, start, end, stride, setup=(),
             lines += compute(i)
         if i == plan["last_read"]:
             if producers:
-                lines.append("port.release(it,wf_tid%32);")
+                guard = f"if(first+{slots*stride}<{end}) " if protocol(choice) == "named" else ""
+                lines.append(guard+"port.release(it,wf_tid%32);")
             elif slots == 1:
                 lines.append("__syncthreads();")
     lines.append("}")

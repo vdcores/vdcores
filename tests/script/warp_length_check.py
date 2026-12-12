@@ -10,7 +10,7 @@ from transformers import AutoModelForCausalLM
 
 from warp_generation_check import GenerationSession, numerical, prompt
 from inst_length import HERE, LAYOUTS, compile_regions, load_policy, propose, resolve_policy
-from inst_length_tune import combine_placements, refine_suffix, rewind, select, select_connections, variant
+from inst_length_tune import combine_placements, refine_suffix, rewind, select, select_connections, select_placement, variant
 from inst_partition_check import MODEL
 
 
@@ -45,6 +45,9 @@ def check_compiler():
     assert propose(screen, {224: 8., 8192: 1.}, 1, "graph")["flexible"] == [[1, "pairs"]]
     long["relative_mae"]["long64"] = 1.
     assert propose(screen, mix, 2, "graph")["regional"][-1] == [8193, "uniform"]
+    for variants in (dict(a=.9969, b=.995), dict(b=.995, a=.9969)):
+        peers = dict(incumbent=1., **variants)
+        assert select_placement({1: fixture(peers)}, {1: 1.}, peers)["winner"] == "b"
     arm = fixture(dict(uniform=1., flexible=0.9, graph=0.8999))
     assert select({1: arm}, {1: 1.}, arm["median_ms"])["winner"] == "flexible"
     assert compile_regions(MODEL, 256, "auto")[1] == []
@@ -95,6 +98,20 @@ def check_staging(model):
             placement = dict(slots=2, producer_warps=producers, copy=method)
             wide.append(variant(control, dict(dispatch="graph", regions=[[1, "vecWide160"]],
                                               composition={"vecWide160": placement})))
+    # Exercise physical changes independently of data and reduction order.
+    # The last two cases require opt-in shared memory on the H100.
+    for cut, issue, barrier, producers, slots, consumers in (
+            ("publish", "early", "cta", 0, 2, 4),
+            ("publish", "late", "mbarrier", 1, 3, 2),
+            ("local", "early", "named", 3, 2, 1),
+            ("publish", "early", "named", 4, 7, 4),
+            ("local", "early", "mbarrier", 8, 12, 4)):
+        placement = dict(slots=slots, producer_warps=producers, copy="async", compute_warps=consumers,
+                         cut=cut, issue=issue, barrier=barrier)
+        arm = variant(control, dict(dispatch="graph", regions=[[1, "vecWide160"]],
+                                    composition={"vecWide160": placement}))
+        assert sum(m["kind"] == "rope" for m in arm.program.macros) == (16 if cut == "publish" else 0)
+        wide.append(arm)
     ids = prompt(control.capacity).cuda()
     control.reset(ids)
     # Descending positions preserve the shared causal prefix. Cross the
@@ -116,9 +133,9 @@ def check_staging(model):
 
 
 @torch.inference_mode()
-def check_replay(model, policy):
+def check_replay(model, policy, token_link="auto"):
     gc.collect()
-    s = GenerationSession(model, 4096, kv_policy=policy, eos_token_ids=[128002])
+    s = GenerationSession(model, 4096, kv_policy=policy, token_link=token_link, eos_token_ids=[128002])
     bodies = tuple(body.graph.raw_cuda_graph_exec() for _, body, _ in s._bodies)
     for edge in (1024, 256):
         numerical(s, edge-1, 4)
@@ -165,6 +182,11 @@ if __name__ == "__main__":
             parser.error("--check-staging requires the 1B checkpoint")
         if args.check_staging:
             check_staging(checkpoint)
+            # Rebind the physical calls in both directions with a recurrent PDL edge.
+            split = dict(slots=2, producer_warps=1, copy="bulk", cut="publish", compute_warps=2)
+            check_replay(checkpoint, dict(dispatch="graph", attention_link="pdl_merge",
+                                          regions=[[1, "vecPipe64"], [257, "parallel"], [1025, "vecPipe64"]],
+                                          composition={"vecPipe64": split}), token_link="pdl")
         check_replay(checkpoint, [[1, "parallel"], [257, "long64"], [1025, "uniform"]])
         check_replay(checkpoint, dict(dispatch="kernel", regions=[[1, "pairs"], [257, "parallel"],
                                                                   [1025, "compact"]]))

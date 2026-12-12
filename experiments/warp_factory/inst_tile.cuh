@@ -49,6 +49,23 @@ template<int Slots,int Readers,int Arrivals> struct alignas(8) Channel {
     }
 };
 
+// Non-aligned named barriers let disjoint warp groups use arrive and
+// sync independently. Each generation consumes a separate ready/free pair.
+template<int Slots,int Threads> struct Named {
+    static_assert(2*Slots+2<=16);
+    __device__ void init() {}
+    __device__ static void arrive(int id) {
+        asm volatile("barrier.arrive %0,%1;"::"r"(id),"n"(Threads):"memory");
+    }
+    __device__ static void wait(int id) {
+        asm volatile("barrier.sync %0,%1;"::"r"(id),"n"(Threads):"memory");
+    }
+    __device__ void acquire(int i) { if(i>=Slots) wait(3+2*(i%Slots)); }
+    __device__ void publish(int i,int) { arrive(2+2*(i%Slots)); }
+    __device__ void consume(int i) { wait(2+2*(i%Slots)); }
+    __device__ void release(int i,int) { arrive(3+2*(i%Slots)); }
+};
+
 template<int Bytes,int Threads,bool Async>
 __device__ __forceinline__ void copy(void* dst,const void* src,int tid,int valid,int reserved) {
     using namespace flashinfer::cp_async;

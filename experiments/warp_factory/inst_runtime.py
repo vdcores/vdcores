@@ -132,8 +132,15 @@ class CompiledProgram:
                         t.view(t.shape[-1] // 16, 8, 4, 2, 2)[:, self.batch :].zero_()
         with torch.cuda.device(self.device):
             self._bind_calls(observe_packet_order)
+        self._bind_cycle()
+        self.outputs = {
+            role: self.buffers[name] for role, name in plan["outputs"].items()
+        }
+
+    def _bind_cycle(self):
+        """Normalize token feedback after a physical macro order has been bound."""
         self._seed = None
-        cycle = plan.get("generation", {}).get("cycle")
+        cycle = self.plan.get("generation", {}).get("cycle")
         if cycle:
             # Cut the recurrent schedule after the gather. The prompt seeds
             # it once, and each iteration prepares the following input.
@@ -152,9 +159,6 @@ class CompiledProgram:
                 edge = dict(source=cycle["source"], transport="pdl", operand=cycle["operand"])
                 self.macros.append(dict(seed, incoming=[edge]))
                 self.edge_counts["pdl"] += 1
-        self.outputs = {
-            role: self.buffers[name] for role, name in plan["outputs"].items()
-        }
 
     def _bind_values(self, bindings):
         values = self.plan["values"]

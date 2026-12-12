@@ -182,7 +182,7 @@ def propose(catalog, observed, incumbent, history, width):
     tried.add(digest(incumbent))
     ranked = []
     from inst_composition import proposals as placement_proposals
-    for group in [*catalog, *placement_proposals(observed)]:
+    for group in [*catalog, *placement_proposals(observed, width, len(history))]:
         us = sum(observed["attributed_us"].get(k, 0) for k in group["roles"])
         if us:
             ranked.append((visits[group["id"]], -us, group))

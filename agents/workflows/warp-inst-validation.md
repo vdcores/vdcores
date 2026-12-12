@@ -88,7 +88,30 @@ Add `--unstaged` to the profiler to discard placement hints and begin with synch
 
 Read `evidence` for the loop graph and consumer cycles, `trials` for the signal and placement patch, and `holdout` for shuffled decode medians on another prompt. The probe times the consumer region through readiness with `clock64` in a separate capture. It includes local work and its boundaries vary with placement. Compare final latency using uninstrumented graphs. A candidate must match token IDs, first-step attention and logits, and final logits exactly. A promotion needs at least 0.2% lower weighted relative latency. Queue workers own their warp assignments. Connection tests including the queue use the compatible cooperative control when the policy is automatic.
 
-[Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) drives the 1B default.
+[Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
+
+### Compare cuts and prefetch timing
+
+Use the previous deployed schedule as the control to reproduce the H100 study. The newer `auto` policy includes the bulk-copy winner. `LLAMA1B` points to the local snapshot.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/frontiers
+mkdir -p "$D"
+OLD=$W/results/inst-composition-1b-h100.json.gz
+na run python "$W/inst_length_profile.py" --model "$LLAMA1B" --kv-policy "$OLD" --tile-waits \
+    --lengths 224 8192 130944 --output "$D/probe.json"
+na run python "$W/inst_length_tune.py" --model "$LLAMA1B" --compose-profile "$D/probe.json" \
+    --width 5 --confirm-all --rounds 7 --confirm 13 --steps 32 --output "$D/timing.json"
+na run python "$W/inst_length_profile.py" --model "$LLAMA1B" --kv-policy "$OLD" --tile-waits \
+    --lengths 4096 6144 8192 10240 12224 --seed 6731 --output "$D/range-profile.json"
+na run python "$W/inst_length_tune.py" --model "$LLAMA1B" --compose-profile "$D/range-profile.json" \
+    --width 7 --pair-cuts --confirm-all --rounds 9 --confirm 17 --steps 32 --seed 6731 --output "$D/range.json"
+```
+
+The initial five proposals compare three issue points and two cuts including the incumbent. `--pair-cuts` holds issue timing fixed and measures the same warp assignments on both cuts. Otherwise a wider budget samples resource extremes and joint alternatives. Use `--placement-seed` to vary the sample independently of the prompt. `--explore` probes low-wait sites. `--width` bounds compilations per observation. `--confirm-all` also times all controls on the independent prompt. The placer ranks peers first and applies the promotion margin against the incumbent once. Check `physical` for captured PDL edges, macro counts, threads, shared bytes and warp owners. Region changes that alter the number of launches require graph dispatch.
+
+[Study archive](../../experiments/warp_factory/results/inst-frontiers-h100.json.gz) includes the initial two-issue trace (`observe`) and 18-probe screens (`mid`, `long`), the three-issue trace (`probe`), matched timings (`frontiers`), the 8,192 cut comparison (`paired`), and the first range test (`range`) before correcting candidate ordering. The independent [deployment run](../../experiments/warp_factory/results/inst-frontiers-1b-h100.json.gz) uses `fresh-profile`. The wall runs compare the prior and current policies on the same prompts. All decode times exclude prefill.
 
 ### Refine a long-context policy
 

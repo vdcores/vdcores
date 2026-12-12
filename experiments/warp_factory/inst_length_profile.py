@@ -44,8 +44,11 @@ def profile_loops(session, body, length, first, replays):
         data = buffers["cycles", m["id"]] = torch.zeros((blocks*warps, 2), device="cuda", dtype=torch.int64)
         probe.calls[body.order.index(m["id"])] = partial(lib.run, m, buffers)
         count = length//(r["z"]*r["t"])+1
-        site = dict(key=r["name"], role=m["kind"], loop=program["loop"], current=program["plan"]["choice"],
-                    tiles_per_cta=count/min(count, r["splits"]))
+        device = torch.cuda.get_device_properties(0)
+        loop = dict(program["loop"], shared_limit=device.shared_memory_per_block_optin,
+                    thread_limit=device.max_threads_per_block)
+        site = dict(key=r["name"], role=m["kind"], loop=loop, current=program["plan"]["choice"],
+                    tiles_per_cta=count/min(count, r["splits"]), **program["frontiers"])
         groups.setdefault(site["key"], (site, [], []))[1].append(data)
     rewind(session, length, first)
     probe.capture(replay=False)
@@ -83,8 +86,12 @@ def main(args):
     if args.unstaged:
         # Discard previous movement decisions, retaining only arithmetic
         # geometry and inter-grid connections for a cold placement search.
-        policy = dict(policy, composition={name: dict(copy="sync", slots=1, producer_warps=0)
-                                           for _, name in policy["regions"]})
+        reset = {}
+        for _, name in policy["regions"]:
+            old = policy.get("composition", {}).get(name, {})
+            keep = {k: old[k] for k in ("compute_warps", "cut", "issue") if k in old}
+            reset[name] = dict(keep, copy="sync", slots=1, producer_warps=0)
+        policy = dict(policy, composition=reset)
     s = GenerationSession(model, args.capacity, kv_policy=policy,
                           attention_link=args.attention_link, replay_block=1)
     if not 1 <= min(args.lengths) <= max(args.lengths) < s.capacity:

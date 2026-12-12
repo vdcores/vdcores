@@ -24,6 +24,8 @@ else:
     from operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
 from llama.inst_warp_order import WarpOrder, attention_site, wrap
 
+from inst_composition import scratch_bytes
+
 KINDS = {"norm", "norm_reduce", "norm_apply", "rope", "attn_chunk", "attn_row", "attn_merge",
          "attn_scores", "attn_values", "pointwise", "gate", "silu", "mul", "residual_add"}
 
@@ -99,7 +101,11 @@ def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
     # even when different paths have different physical tile shapes.
     fields = " ".join(f"A{i}::Storage s{i}[{p['plan']['choice']['slots']}];"
                       for i, p in enumerate(programs))
-    lines.append(f"__shared__ union Scratch {{ {fields} }} scratch;")
+    if scratch_bytes(expected):
+        lines += [f"union Scratch {{ {fields} }};", "extern __shared__ __align__(16) char ring[];",
+                  "auto& scratch=*reinterpret_cast<Scratch*>(ring);"]
+    else:
+        lines.append(f"__shared__ union Scratch {{ {fields} }} scratch;")
     for i, r in enumerate(regions):
         y, z, t = (r[n] for n in "yzt")
         scale = (q//y)//groups
@@ -199,12 +205,14 @@ def emit(macro, model, batch, context):
         for idx in attrs["prefetch_args"]:
             body.append(f'if((blockIdx.x*128+threadIdx.x)*8<{B*width}) asm volatile("prefetch.global.L2 [%0];" :: "l"(p{idx}+(blockIdx.x*128+threadIdx.x)*8) : "memory");')
     early_cache = bool(
-        attrs.get("acquire") and fused and k in ("attn_row", "attn_chunk", "attn_scores")
+        attrs.get("acquire") and (fused or attrs.get("live_prefix")) and k in ("attn_row", "attn_chunk", "attn_scores")
     )
     if attrs.get("acquire") and k == "norm" and not embed:
         body.append(
             f'for(int j=threadIdx.x*8;j<{H};j+=blockDim.x*8) asm volatile("prefetch.global.L2 [%0];" :: "l"(p1+j) : "memory");'
         )
+    if attrs.get("acquire") and k == "rope" and attrs.get("live_prefix"):
+        body.append('if(!blockIdx.x && !(threadIdx.x%64)) asm volatile("prefetch.global.L2 [%0]; prefetch.global.L2 [%1];"::"l"(p1+threadIdx.x),"l"(p2+threadIdx.x):"memory");')
     if attrs.get("acquire") and not early_cache:
         body.append("cudaGridDependencySynchronize();")
     if attrs.get("trigger"):
@@ -251,9 +259,10 @@ def emit(macro, model, batch, context):
             body.append("if(threadIdx.x==0) p1[b]=inv;")
     elif k=="rope":
         grid,block=f"dim3({Q+K},{B})",f"dim3({D})"
+        pos = "*cursor" if attrs.get("live_prefix") else S-1
         body += [f"int b=blockIdx.y,h=blockIdx.x,d=threadIdx.x; const BF* raw=p0+b*{(Q+2*K)*D};",
                  f"if(h<{Q}) p5[(b*{Q}+h)*{D}+d]=rotate<{D}>(raw+h*{D},p1,p2,d);",
-                 f"else {{int kv=h-{Q};size_t off=((b*{K}+kv)*{S}+{S-1})*{D}+d;",
+                 f"else {{int kv=h-{Q};size_t off=((b*{K}+kv)*{S}+{pos})*{D}+d;",
                  f"p6[off]=rotate<{D}>(raw+h*{D},p1,p2,d);p7[off]=raw[(h+{K})*{D}+d];}}"]
     elif k.startswith("attn"):
         X,Y,Z,T=(int(attrs.get(n,v)) for n,v in zip("xyzt",(16,4,4,16)))
@@ -263,7 +272,7 @@ def emit(macro, model, batch, context):
             raise ValueError("Attention needs whole warps and at most 48 KiB of static CTA scratch")
         dynamic = "generation_chunks" in attrs
         C=attrs["generation_chunks"] if dynamic else (S+Z*T-1)//(Z*T)
-        if dynamic and (not fused or clustered or order or k not in ("attn_chunk", "attn_merge")):
+        if dynamic and (not (fused or attrs.get("live_prefix")) or clustered or order or k not in ("attn_chunk", "attn_merge")):
             raise ValueError("Generation needs a fused rotary chunk and an independent state merge")
         fragments=str(attrs.get("out_layout","row")=="mma-B").lower()
         if k=="attn_merge":
@@ -399,7 +408,12 @@ def emit(macro, model, batch, context):
         sig.append("unsigned long long*")
     kernel='\n'.join(body)
     ranks = C if clustered else ranks
-    content = f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
+    shared = scratch_bytes(macro)
+    placements = macro.get("tile_loops", [])
+    bounds = f"__launch_bounds__({placements[0]['plan']['threads']}) " if placements and placements[0]["plan"]["threads"] > 512 else ""
+    content = f"__global__ void {bounds}KERNEL({args}) {{\n{kernel}\n}}\n"
+    if shared:
+        content += f'extern "C" int prepare_KERNEL() {{return cudaFuncSetAttribute(KERNEL,cudaFuncAttributeMaxDynamicSharedMemorySize,{shared});}}\n'
     if ranks > 1:
         content += f'extern "C" int inspect_KERNEL(int* maximum,int* active) {{return wf_cluster::inspect((const void*)KERNEL,{grid},{block},{ranks},maximum,active);}}\n'
     content+=f'extern "C" int LAUNCH(void** ptr,cudaStream_t stream) {{\n'
@@ -411,12 +425,12 @@ def emit(macro, model, batch, context):
 attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
 attr.val.programmaticStreamSerializationAllowed=1;
 cudaLaunchConfig_t cfg{{}};
-cfg.gridDim={grid}; cfg.blockDim={block}; cfg.stream=stream; cfg.attrs=&attr; cfg.numAttrs=1;
+cfg.gridDim={grid}; cfg.blockDim={block}; cfg.dynamicSmemBytes={shared}; cfg.stream=stream; cfg.attrs=&attr; cfg.numAttrs=1;
 return cudaLaunchKernelExC(&cfg,(const void*)KERNEL,args);
 }}
 """
     else:
-        content+=f'return cudaLaunchKernel((const void*)KERNEL,{grid},{block},args,0,stream);\n}}\n'
+        content+=f'return cudaLaunchKernel((const void*)KERNEL,{grid},{block},args,{shared},stream);\n}}\n'
     return content
 
 
@@ -428,7 +442,13 @@ class Library:
         self.cluster_info={}
         self.bindings={}
         self.symbols={}
+        prepared=set()
         for m,idx in zip(macrolist,indices,strict=True):
+            if scratch_bytes(m) and idx not in prepared:
+                rc=getattr(self.lib, f"prepare_inst_{idx}")()
+                if rc:
+                    raise RuntimeError(f"CUDA error {rc} enabling opt-in shared memory")
+                prepared.add(idx)
             self.symbols[m["id"]]=f"inst_{idx}"
             attrs = m["attrs"]
             ranks = attrs.get("norm_cluster", 1) if m["kind"] == "norm" else 1
