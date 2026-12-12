@@ -29,11 +29,12 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T,int Chunks=(S+Z*T-1)/(Z
         struct { BF k[tile*D],v[tile*D]; } kv;
         struct { float o[Z*Y*D],md[Z*Y*2]; } states;
     };
-    int x=threadIdx.x,y=threadIdx.y,z=threadIdx.z;
+    int x=threadIdx.x,y,z;
     int group,chunk,b,tid,head,kv,length;
     size_t row,base;
-    __device__ Attention(int group=blockIdx.x,int chunk=blockIdx.y,int batch=blockIdx.z,int active=S)
-        :group(group),chunk(chunk),b(batch),tid((z*Y+y)*X+x),head(group*Y+y),kv(head/(Q/K)),length(active),
+    __device__ Attention(int group=blockIdx.x,int chunk=blockIdx.y,int batch=blockIdx.z,int active=S,
+                         int logical_y=threadIdx.y,int logical_z=threadIdx.z)
+        :y(logical_y),z(logical_z),group(group),chunk(chunk),b(batch),tid((z*Y+y)*X+x),head(group*Y+y),kv(head/(Q/K)),length(active),
          row(size_t(b)*Q+head),base((size_t(b)*K+kv)*S*D) {}
     Params<D,S> params;
     Variant variant{params,uint32_t(b),nullptr};
@@ -163,6 +164,32 @@ template<int C,int D,int X,int Parts=C> __device__ void merge_global(flashinfer:
         flashinfer::vec_t<float,D/X> o;
         o.load(partial+i*D+threadIdx.x*(D/X));
         st.merge(o,md[2*i],md[2*i+1]);
+    }
+}
+// One CTA per query head. Each warp folds a stripe of the split states,
+// then warp zero combines the warp-local softmax numerators and moments.
+template<int C,int D,int Parts,int Warps> __device__ void merge_stripes(
+        flashinfer::state_t<D/32>& st,const float* partial,const float* md,int row) {
+    static_assert(Parts<=C && Parts%Warps==0);
+    __shared__ float outputs[Warps*D], moments[2*Warps];
+    const int warp=threadIdx.y, lane=threadIdx.x;
+#pragma unroll
+    for(int part=0;part<Parts;part+=Warps) {
+        int i=row*C+part+warp;
+        flashinfer::vec_t<float,D/32> o;
+        o.load(partial+i*D+lane*(D/32));
+        st.merge(o,md[2*i],md[2*i+1]);
+    }
+    st.o.store(outputs+warp*D+lane*(D/32));
+    if(!lane) {moments[2*warp]=st.m; moments[2*warp+1]=st.d;}
+    __syncthreads();
+    if(!warp) {
+#pragma unroll
+        for(int w=1;w<Warps;++w) {
+            flashinfer::vec_t<float,D/32> o;
+            o.load(outputs+w*D+lane*(D/32));
+            st.merge(o,moments[2*w],moments[2*w+1]);
+        }
     }
 }
 // The physical row stride stays fixed across graph replays. Only live chunks participate.

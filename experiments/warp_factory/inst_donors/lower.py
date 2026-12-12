@@ -70,33 +70,97 @@ def ordered_attention(inst, code, positions, vector_width, ticket, count):
     return wrap(inst, code, "a.tid", ticket, count, input_reg=inputs[inst["op"]], checkpoint=checkpoint)
 
 
-def generation_chunk(macro, q, kv, dim, capacity, x, y, z, tile_steps, chunks, early_cache):
-    tile = z * tile_steps
-    # The cursor is immutable for the full decoder step. The final greedy
-    # reduction advances it after all KV reads and writes have retired.
-    lines = [f"using A=Attention<{q},{kv},{dim},{capacity},{x},{y},{z},{tile_steps},{chunks}>;",
-             "int pos=*cursor, first=blockIdx.y*A::tile;",
-             "A a(blockIdx.x,blockIdx.y,blockIdx.z,pos+1); __shared__ A::Storage sm;"]
+def generation_chunk(macro, capacity, part, tile, splits, early_cache):
+    lines = [f"int first={part}*A::tile;"]
     stage = ("if(first+A::tile<=pos) a.stage<false,true,true,true>(sm,p3,p4,first); "
              "else if(first<=pos) a.stage<true>(sm,p3,p4,first);")
     if early_cache:
         lines.extend([stage, "cudaGridDependencySynchronize();"])
     lines.extend(["if(first>pos) return;",
                   "a.rope_q(p0,p1,p2);"])
-    if chunks*tile < capacity:
-        lines.append(f"for(; first<=pos; first+={chunks*tile}) {{")
+    if splits*tile < capacity:
+        lines.append(f"for(; first<=pos; first+={splits*tile}) {{")
     if not early_cache:
         lines.append(stage)
-    elif chunks*tile < capacity:
-        lines.append(f"if(first!=blockIdx.y*A::tile) {{{stage}}}")
+    elif splits*tile < capacity:
+        lines.append(f"if(first!={part}*A::tile) {{{stage}}}")
     lines.extend(["a.rope_kv(sm,p0,p1,p2,p5,p6,first);", "__syncthreads();"])
     actions = {"attn_qk": "a.qk(sm);", "attn_online": "a.online(first);", "attn_pv": "a.pv(sm);"}
     lines.extend(actions[i["op"]] for i in macro["insts"] if i["op"] in actions)
     lines.append("__syncthreads();")
-    if chunks*tile < capacity:
+    if splits*tile < capacity:
         lines.append("}")
-    lines.extend(["a.merge_z(sm);", "if(!threadIdx.z) a.publish(p7,p8);"])
+    lines.extend(["a.merge_z(sm);", "if(!a.z) a.publish(p7,p8);"])
     return lines
+
+
+def region_branch(regions, index):
+    if index+1 == len(regions):
+        return "else {" if index else "{"
+    # pos is zero-based and includes the current append.
+    limit = regions[index+1]["start"] - 1
+    return ("else " if index else "") + f"if(pos<{limit}) {{"
+
+
+def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
+    attrs = macro["attrs"]
+    regions = attrs.get("kv_regions") or [dict(attrs, splits=stride)]
+    groups = min(q//r["y"] for r in regions)
+    blocks = max(q//r["y"]*r["splits"] for r in regions)
+    shape = (groups, blocks//groups, 1)
+    lines = ["const int pos=*cursor;"]
+    for i, r in enumerate(regions):
+        x, y, z, t = (r[n] for n in "xyzt")
+        lines.append(f"using A{i}=Attention<{q},{kv},{dim},{capacity},{x},{y},{z},{t},{stride}>;")
+    # A block takes exactly one path. Overlay the KV and reduction scratch
+    # even when different paths have different physical tile shapes.
+    fields = " ".join(f"A{i}::Storage s{i};" for i in range(len(regions)))
+    lines.append(f"__shared__ union Scratch {{ {fields} }} scratch;")
+    for i, r in enumerate(regions):
+        y, z, t = (r[n] for n in "yzt")
+        scale = (q//y)//groups
+        lines.extend([region_branch(regions, i), f"using A=A{i}; auto& sm=scratch.s{i};",
+                      f"int part=blockIdx.y/{scale}, group=blockIdx.x+(blockIdx.y%{scale})*{groups};"])
+        if q//y*r["splits"] < blocks:
+            wait = "cudaGridDependencySynchronize();" if early_cache else ""
+            lines.append(f"if(part>={r['splits']}) {{ {wait} return; }}")
+        if y == attrs["y"]:
+            lines.append("A a(group,part,0,pos+1);")
+        else:
+            lines.extend(["int yz=threadIdx.y+blockDim.y*threadIdx.z;",
+                          f"A a(group,part,0,pos+1,yz%{y},yz/{y});"])
+        end = regions[i+1]["start"]-1 if i+1 < len(regions) else capacity
+        lines.extend(generation_chunk(macro, end, "part", z*t, r["splits"], early_cache))
+        lines.append("}")
+    return shape, lines
+
+
+def generation_merge(regions, stride, dim):
+    warps = max(r["merge_warps"] for r in regions)
+    lines = ["const int pos=*cursor;"]
+    for i, r in enumerate(regions):
+        tile, splits, workers = r["z"]*r["t"], r["splits"], r["merge_warps"]
+        lines.append(region_branch(regions, i))
+        if workers < warps:
+            lines.append(f"if(threadIdx.y>={workers}) return;")
+        # A larger tile can strand previously live slots. Until the new
+        # schedule overwrites the row, read precisely the active prefix.
+        if i and r["start"] <= (splits-1)*tile:
+            lines.append(f"if(pos<{(splits-1)*tile}) {{ if(threadIdx.y) return; "
+                         f"merge_prefix<{stride},{dim},32>(st,p0,p1,blockIdx.x,pos/{tile}+1); }} else")
+        elif not i:
+            for parts in (4, 8):
+                if parts < splits:
+                    lines.append(f"if(pos<{parts*tile}) {{ if(threadIdx.y) return; "
+                                 f"merge_global<{stride},{dim},32,{parts}>(st,p0,p1,blockIdx.x); }} else")
+        if workers > 1:
+            lines.append(f"merge_stripes<{stride},{dim},{splits},{workers}>(st,p0,p1,blockIdx.x);")
+        else:
+            lines.append(f"merge_global<{stride},{dim},32,{splits}>(st,p0,p1,blockIdx.x);")
+        lines.append("}")
+    if warps > 1:
+        lines.append("if(threadIdx.y) return;")
+    return f"dim3(32,{warps})", "\n".join(lines)
 
 
 def emit(macro, model, batch, context):
@@ -223,21 +287,20 @@ def emit(macro, model, batch, context):
             sig[:2]=["float*","float*"]
             merge = (f"merge_slices<{C},{Z},{D},32>(st,p0,p1,blockIdx.x);" if attrs.get("state_slices")
                      else f"merge_global<{C},{D},32>(st,p0,p1,blockIdx.x);")
-            if attrs.get("prefix_merge"):
-                # A single graph selects an unrolled merge using the live KV
-                # length. Unused slots are neutral until their first write.
-                merge = (f"if (*cursor < {4*Z*T}) merge_global<{C},{D},32,4>(st,p0,p1,blockIdx.x);\n"
-                         f"else if (*cursor < {8*Z*T}) merge_global<{C},{D},32,8>(st,p0,p1,blockIdx.x);\n"
-                         f"else {merge}")
+            if attrs.get("kv_regions"):
+                block, merge = generation_merge(attrs["kv_regions"], C, D)
             elif dynamic and not attrs.get("neutral_partials"):
                 merge = f"merge_prefix<{C},{D},32>(st,p0,p1,blockIdx.x,min({C},*cursor/{Z*T}+1));"
             body += [f"flashinfer::state_t<{D//32}> st;", merge,
                      f"normalize<{B},{Q},{D},32,{fragments},{padding}>(st,p2,blockIdx.x);"]
         elif dynamic:
-            split = True
-            grid,block=f"dim3({Q//Y},{C},{B})",f"dim3({X},{Y},{Z})"
+            if B != 1:
+                raise ValueError("Live KV tiles require batch one")
+            block=f"dim3({X},{Y},{Z})"
             sig[-2:]=["float*","float*"]
-            body += generation_chunk(macro,Q,K,D,S,X,Y,Z,T,C,early_cache)
+            (nx, ny, nz), tiles = generation_tiles(macro,Q,K,D,S,C,early_cache)
+            grid = f"dim3({nx},{ny},{nz})"
+            body += tiles
         else:
             split = k != "attn_row" or clustered
             if clustered and not 2 <= C <= 16:
@@ -312,7 +375,7 @@ def emit(macro, model, batch, context):
             nx, ny, nz = B, ranks, 1
         elif k == "attn_merge":
             nx, ny, nz = B * Q, 1, 1
-        else:
+        elif not (k == "attn_chunk" and dynamic):
             nx, ny, nz = Q // Y, C if split else 1, B
         extra = max((r["workers"] + ny * nz - 1) // (ny * nz) for r in loads)
         grid = f"dim3({nx + extra},{ny},{nz})"

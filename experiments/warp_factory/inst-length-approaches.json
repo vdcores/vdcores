@@ -1,0 +1,50 @@
+[
+  {
+    "id": "live-kv-tiling",
+    "category": "Input variants",
+    "roles": ["attn_chunk", "attn_merge"],
+    "signal": "Short prefixes leave most CTAs idle. As the live KV extent grows the same CTAs make repeated trips through the QK, online softmax and PV loop.",
+    "approach": "Change how many query heads share each KV load, positions per warp, and the stride between tiles of a split. CUDA places the independent CTAs.",
+    "tradeoff": "Small tiles expose parallelism earlier. Wider tiles and head sharing reduce repeated reads and barriers but consume more registers and shared memory.",
+    "variants": {
+      "uniform": {"y":4, "z":8, "t":8, "splits":16, "merge_warps":1},
+      "pairs":   {"y":2, "z":16,"t":2, "splits":8,  "merge_warps":1},
+      "compact": {"y":4, "z":8, "t":4, "splits":16, "merge_warps":1},
+      "wide":    {"y":4, "z":8, "t":16,"splits":16, "merge_warps":1}
+    }
+  },
+  {
+    "id": "live-kv-reduction",
+    "category": "Input variants",
+    "roles": ["attn_chunk", "attn_merge"],
+    "signal": "A split repeatedly scans KV tiles while a single warp serially merges all split states.",
+    "approach": "Increase independent KV splits beyond one wave and distribute each head's state merge over several warps with a CTA-local final reduction.",
+    "tradeoff": "More resident work can hide cache latency and reduce the longest tile loop. Every extra split adds partial traffic, merge work and potentially idle CTAs at small lengths.",
+    "variants": {
+      "parallel": {"y":4, "z":8, "t":8, "splits":16, "merge_warps":4},
+      "split32":  {"y":4, "z":8, "t":8, "splits":32, "merge_warps":4},
+      "split64":  {"y":4, "z":8, "t":8, "splits":64, "merge_warps":8},
+      "slim64":   {"y":4, "z":4, "t":8, "splits":64, "merge_warps":8},
+      "wide32":   {"y":4, "z":8, "t":16,"splits":32, "merge_warps":4}
+    }
+  },
+  {
+    "id": "live-kv-occupancy",
+    "category": "Input variants",
+    "roles": ["attn_chunk", "attn_merge"],
+    "signal": "Increasing the number of splits with 16 warps per CTA did little for long sequences.",
+    "approach": "Use two or four position groups per head. Sweep tile depth and independent splits with 4 or 8 warps per CTA.",
+    "tradeoff": "Smaller CTAs can share an SM more easily. Each one has fewer threads to move KV and may need additional tiles or global merge traffic.",
+    "variants": {
+      "slim16":   {"y":4, "z":4, "t":8,  "splits":16,  "merge_warps":4},
+      "slim32":   {"y":4, "z":4, "t":8,  "splits":32,  "merge_warps":4},
+      "deep32":   {"y":4, "z":4, "t":16, "splits":32,  "merge_warps":4},
+      "deep64":   {"y":4, "z":4, "t":16, "splits":64,  "merge_warps":8},
+      "tiny32":   {"y":4, "z":2, "t":8,  "splits":32,  "merge_warps":4},
+      "tiny64":   {"y":4, "z":2, "t":8,  "splits":64,  "merge_warps":8},
+      "tiny128":  {"y":4, "z":2, "t":8,  "splits":128, "merge_warps":8},
+      "long64":   {"y":4, "z":2, "t":16, "splits":64,  "merge_warps":8},
+      "long128":  {"y":4, "z":2, "t":16, "splits":128, "merge_warps":8}
+    }
+  }
+]

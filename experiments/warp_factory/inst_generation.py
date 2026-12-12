@@ -1,7 +1,9 @@
 """Reusable batch-one greedy Llama session backed by the WarpFactory decoder."""
 
 from contextlib import contextmanager
+import copy
 import ctypes
+from functools import partial
 import hashlib
 import json
 import weakref
@@ -11,7 +13,9 @@ from transformers.cache_utils import Cache, DynamicLayer
 
 from inst_compiler import compile_llama
 from inst_ir import value
-from inst_runtime import CompiledProgram
+from inst_length import compile_regions
+from inst_runtime import CompiledProgram, macro_provider
+from inst_donors import lower
 
 TOKEN_LINKS = ("auto", "cuda", "pdl", "pdl_prefetch", "atomic")
 
@@ -58,7 +62,7 @@ def _connect_tokens(plan, token_link):
             first["early_loads"] = [dict(consumer=qkv["id"], bytes=512 * 1024, chunk=16384, workers=0)]
 
 
-def compile_generation(config, capacity, *, token_link="auto"):
+def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto"):
     """Reuse the calibrated contraction/connection choices with a live KV extent."""
     if type(capacity) is not int or not 1 <= capacity <= config["max_position_embeddings"]:
         raise ValueError("KV capacity exceeds the model's supported context")
@@ -85,24 +89,29 @@ def compile_generation(config, capacity, *, token_link="auto"):
     for index, name in enumerate(("cos", "sin")):
         values[name]["state_view"] = ["decode.rotary_row", index]
 
+    dispatch, regions = compile_regions(plan["model"], capacity, kv_policy)
+    plan["generation"].update(kv_regions=regions, kv_dispatch=dispatch)
+    if dispatch == "graph":
+        # The first body owns the common program. Later bodies rebind just
+        # the attention instructions and allocate private partial states.
+        regions = regions[:1]
     for m in plan["macros"]:
         k, attrs = m["kind"], m["attrs"]
         if k in ("attn_chunk", "attn_merge"):
             if not attrs.get("fused_rope") or attrs.get("state_slices") or attrs.get("cluster_merge"):
                 raise ValueError("Generation needs fused rotary chunks and global state merge")
-            # For the two measured Llama shapes, share each KV load across
-            # all four query heads. 8 groups x 16 splits launch 128 CTAs.
-            # The live cursor controls how many tiles each CTA accumulates.
-            if capacity > 256 and (plan["model"]["heads"], plan["model"]["kv_heads"]) == (32, 8):
-                attrs.update(x=16, y=4, z=8, t=8)
-            tile = attrs["z"] * attrs["t"]
-            chunks = min(16, (capacity + tile - 1) // tile)
+            if regions:
+                attrs["kv_regions"] = regions
+                attrs.update({n: regions[0][n] for n in "xyzt"})
+                chunks = max(r["splits"] for r in regions)
+            else:
+                tile = attrs["z"] * attrs["t"]
+                chunks = min(16, (capacity + tile - 1) // tile)
             attrs["generation_chunks"] = chunks
             m["state_inputs"] = ["decode.position"]
             if k == "attn_merge":
                 attrs["neutral_partials"] = True
-                attrs["prefix_merge"] = chunks == 16
-                if not attrs["prefix_merge"]:
+                if not regions:
                     m["state_inputs"] = []
             if k == "attn_chunk":
                 for name in m["outputs"][-2:]:
@@ -152,7 +161,7 @@ class GenerationSession:
     """
 
     @torch.inference_mode()
-    def __init__(self, model, max_context=None, *, replay_block=8, eos_token_ids=(), token_link="auto"):
+    def __init__(self, model, max_context=None, *, replay_block=8, eos_token_ids=(), token_link="auto", kv_policy="auto"):
         self.model = model
         self.device = model.model.embed_tokens.weight.device
         if self.device.type != "cuda" or model.dtype != torch.bfloat16:
@@ -170,7 +179,8 @@ class GenerationSession:
             raise ValueError(f"Requested context must be between 1 and {limit}")
         self.max_context = max_context
         self.capacity = max_context
-        self.plan = compile_generation(model.config.to_dict(), self.capacity, token_link=token_link)
+        self.plan = compile_generation(model.config.to_dict(), self.capacity, token_link=token_link,
+                                       kv_policy=kv_policy)
         self.stream = torch.cuda.current_stream(self.device)
         self.next_position = None
         self.cache = {}
@@ -189,30 +199,71 @@ class GenerationSession:
             elif v["role"] == "cache":
                 tensor = torch.empty(v["shape"], device=self.device, dtype=model.dtype)
                 self.cache[v["binding"]] = bindings[v["binding"]] = tensor
-        # A chunk that becomes live stays live until reset. Seed unused
-        # chunks with the online-softmax identity so a fixed-width merge
-        # can include a few extra slots without reading stale state.
-        neutral = [m for m in self.plan["macros"] if m["attrs"].get("neutral_partials")]
         self._neutral = []
+        self._bind_partials(self.plan, bindings)
+        self.program = CompiledProgram(self.plan, bindings, self.device)
+        self._capture(replay_block, eos_token_ids)
+
+    def _bind_partials(self, plan, bindings):
+        # Unwritten slots start neutral. Region transitions that shrink the
+        # active prefix use an exact merge until all reused slots are live.
+        neutral = [m for m in plan["macros"] if m["attrs"].get("neutral_partials")]
         if neutral:
+            buffers = []
             for operand in (0, 1):
                 names = [m["inputs"][operand] for m in neutral]
-                shape = self.plan["values"][names[0]]["shape"]
+                shape = plan["values"][names[0]]["shape"]
                 storage = torch.empty((len(names), *shape), device=self.device, dtype=torch.float32)
-                self._neutral.append(storage)
+                buffers.append(storage)
                 bindings.update(zip(names, storage.unbind(), strict=True))
+            self._neutral.append(buffers)
+
+    def _variant_program(self, plan):
+        """Specialize the two attention macros while retaining packed weights and recurrent state."""
+        runner = copy.copy(self.program)
+        runner.plan = plan
+        runner.plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        runner.buffers = dict(runner.buffers)
+        self._bind_partials(plan, runner.buffers)
+        runner.graph = None
+        runner.calls = list(runner.calls)
+        runner.macros = list(runner.macros)
+        runner.libraries = dict(runner.libraries)
+        donors = [m for m in plan["macros"] if macro_provider(m) == "donor"]
+        lib = runner.libraries["donor"] = lower.compile_many(donors, plan["model"], 1, self.capacity)
+        for m, original in zip(plan["macros"], self.program.plan["macros"], strict=True):
+            if m["kind"] in ("attn_chunk", "attn_merge"):
+                index = runner.order.index(m["id"])
+                runner.macros[index] = m
+                runner.calls[index] = partial(lib.run, m, runner.buffers)
+            elif m != original:
+                raise ValueError("KV variants must preserve the surrounding program")
+        return runner
+
+    def _capture(self, replay_block, eos_token_ids):
+        generation = self.plan["generation"]
+        bodies = [self.program]
+        ends = []
+        if generation["kv_dispatch"] == "graph":
+            for region in generation["kv_regions"][1:]:
+                ends.append(region["start"] - 1)
+                plan = compile_generation(self.model.config.to_dict(), self.capacity,
+                                          token_link=generation["token_link"], kv_policy=region["name"])
+                bodies.append(self._variant_program(plan))
+        ends.append(self.capacity)
         self._clear_partials()
-        self.program = CompiledProgram(self.plan, bindings, self.device)
-        # Warm one valid position before capture. Each real request overwrites
-        # that position or masks it. Graph capture itself consumes no token.
-        self.program.capture(replay=False)
+        # Warm the same valid position before each capture. Each real request
+        # overwrites that position or masks it.
+        for body in bodies:
+            self.cursor.zero_()
+            self.tokens.zero_()
+            self.rotary_row.copy_(self.rotary[0])
+            body.capture(replay=False)
         self._launch = self.program.libraries["misc"].lib.launch_decode_steps
         self._launch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
         self._launch.restype = ctypes.c_int
-        self._exec = self.program.graph.raw_cuda_graph_exec()
         self._stream_ptr = self.stream.cuda_stream
         self.replay_block = replay_block
-        self._bundle_exec = self._exec
         library = self.program.libraries["misc"].lib
         release = library.release_decode_block
         release.argtypes = [ctypes.c_void_p]
@@ -223,7 +274,7 @@ class GenerationSession:
         def build_graph(fn, arguments):
             graph = ptr()
             with torch.cuda.device(self.device):
-                rc = fn(self.program.graph.raw_cuda_graph(), *arguments, ctypes.byref(graph))
+                rc = fn(*arguments, ctypes.byref(graph))
             if rc:
                 raise RuntimeError(f"{fn.__name__} returned CUDA error {rc}")
             weakref.finalize(self, release, graph)
@@ -233,25 +284,31 @@ class GenerationSession:
                 raise RuntimeError(f"Uploading decode graph returned CUDA error {rc}")
             return graph
 
-        if replay_block > 1:
-            build = library.build_decode_block
-            build.argtypes = [ptr, ctypes.c_int, ctypes.POINTER(ptr)]
-            self._bundle_exec = build_graph(build, [replay_block])
+        self._bodies = []
+        for end, body in zip(ends, bodies, strict=True):
+            bundle = body.graph.raw_cuda_graph_exec()
+            if replay_block > 1:
+                build = library.build_decode_block
+                build.argtypes = [ptr, ctypes.c_int, ctypes.POINTER(ptr)]
+                bundle = build_graph(build, [body.graph.raw_cuda_graph(), replay_block])
+            self._bodies.append((end, body, bundle))
+        self._bundle_exec = self._bodies[0][2]
         self._loop_exec = None
         if eos_token_ids:
             eos = sorted(set(eos_token_ids))
-            if any(type(i) is not int or not 0 <= i < model.config.vocab_size for i in eos):
+            if any(type(i) is not int or not 0 <= i < self.model.config.vocab_size for i in eos):
                 raise ValueError("Invalid EOS token ID")
             self._stop_limit = self.max_context
             self._stop = torch.tensor([self._stop_limit, 0, *eos], dtype=torch.int32, device=self.device)
             build = library.build_decode_loop
-            build.argtypes = [ptr, ptr, ptr, ptr, ctypes.c_int, ctypes.POINTER(ptr)]
-            self._loop_exec = build_graph(build, [self.cursor.data_ptr(), self.tokens.data_ptr(),
-                                                   self._stop.data_ptr(), len(eos)])
+            build.argtypes = [ptr, ptr, ctypes.c_int, ptr, ptr, ptr, ctypes.c_int, ctypes.POINTER(ptr)]
+            steps = (ptr * len(bodies))(*(b.graph.raw_cuda_graph() for b in bodies))
+            limits = (ctypes.c_int * len(ends))(*ends)
+            self._loop_exec = build_graph(build, [steps, limits, len(bodies), self.cursor.data_ptr(),
+                                                  self.tokens.data_ptr(), self._stop.data_ptr(), len(eos)])
 
     def _clear_partials(self):
-        if self._neutral:
-            partial, moments = self._neutral
+        for partial, moments in self._neutral:
             partial.zero_()
             moments[..., 0].fill_(float("-inf"))
             moments[..., 1].zero_()
@@ -359,12 +416,22 @@ class GenerationSession:
         return result
 
     def _decode(self, start, count, copy):
-        if count == 1:
-            self.program.graph.replay()
-        elif count:
-            rc = self._launch(self._exec, self._bundle_exec, self.replay_block, self._stream_ptr, count)
-            if rc:
-                self.next_position = None  # A prefix may have been submitted.
-                raise RuntimeError(f"Submitting decode graphs returned CUDA error {rc}")
+        # The host already knows the exact range. Submit each intersection
+        # without a cursor readback, including non-multiple replay tails.
+        pos = start
+        for end, body, bundle in self._bodies:
+            if pos >= start + count:
+                break
+            if pos >= end:
+                continue
+            steps = min(end, start+count) - pos
+            if steps == 1:
+                body.graph.replay()
+            else:
+                rc = self._launch(body.graph.raw_cuda_graph_exec(), bundle, self.replay_block, self._stream_ptr, steps)
+                if rc:
+                    self.next_position = None
+                    raise RuntimeError(f"Submitting decode graphs returned CUDA error {rc}")
+            pos += steps
         result = self.history.narrow(0, start, count)
         return result.clone() if copy else result

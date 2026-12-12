@@ -12,9 +12,9 @@ from warp_generation_check import GenerationSession, prompt
 
 
 def graph_handles(session):
-    graph = session.program.graph
-    return (graph.raw_cuda_graph(), graph.raw_cuda_graph_exec(),
-            session._bundle_exec.value, session._loop_exec.value)
+    handles = tuple((body.graph.raw_cuda_graph(), body.graph.raw_cuda_graph_exec(), getattr(bundle, "value", bundle))
+                    for _, body, bundle in session._bodies)
+    return handles, session._loop_exec.value
 
 
 def measure(session, length, steps, rounds):
@@ -51,12 +51,15 @@ def main(args):
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
-    session = GenerationSession(model, args.max_context, eos_token_ids=[128002], token_link=args.token_link)
+    session = GenerationSession(model, args.max_context, eos_token_ids=[128002], token_link=args.token_link,
+                                kv_policy=args.kv_policy)
     handles = graph_handles(session)
     attrs = next(m["attrs"] for m in session.plan["macros"] if m["kind"] == "attn_chunk")
     results = dict(checkpoint=args.model.name, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                    max_context=session.max_context, kv_bytes=sum(x.nbytes for x in session.cache.values()),
                    graph_edges=session.program.captured_edges, attention=attrs,
+                   kv_regions=session.plan["generation"]["kv_regions"],
+                   kv_dispatch=session.plan["generation"]["kv_dispatch"],
                    token_link=session.plan["generation"]["token_link"],
                    output_sweep=[], prompt_sweep=[])
     previous = None
@@ -90,6 +93,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--token-link", default="auto")
+    parser.add_argument("--kv-policy", default="auto")
     args = parser.parse_args()
     if args.rounds < 1 or (args.max_context is not None and args.max_context < 1055):
         parser.error("The sweep requires a positive round count and at least 1055 KV positions")

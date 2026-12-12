@@ -4,9 +4,38 @@
 
 The text app captures once at the first request and keeps the decoder, graph executables and KV allocation alive in `TextGenerator`. The default 131,072-position window takes 4 GiB of BF16 KV for Llama 3.2 1B and 16 GiB for Llama 3.1 8B. Output limits update a device stop position. Omitting the limit uses EOS or the final KV position. An exact-length call uses an eight-step replay block and a single-step tail. The EOS-aware path uses a conditional graph with one cursor readback per request. [Text app](../../app/python/warp_factory/generate.py) · [Session](../../experiments/warp_factory/inst_generation.py)
 
-The long-window schedule places four query heads sharing a KV head in the same CTA. Eight groups and sixteen KV splits give 128 CTAs. A CTA accumulates 64-position tiles at a stride of 1,024 positions until it reaches the device cursor. The merge reads four partials through context 256, eight through 512 and sixteen thereafter. Inactive slots start at the softmax identity on every reset. This lets the same graph cover short and long prompts. [Attention lowering](../../experiments/warp_factory/inst_donors/lower.py)
-
 Transformers prefill writes directly into the KV allocation in chunks of up to 2,048 tokens. The greedy reduction records the output ID, advances the device cursor and preloads the next rotary row. The app counts the first sampled token as part of prefill. It divides decode GPU time by subsequent output tokens actually produced and ends the timer before host readback. [Replay implementation](../../experiments/warp_factory/inst_replay.cuh) · [CUDA conditional graph nodes](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-graph-nodes)
+
+### Live KV length as a compiler input
+
+The [input-variant catalog](../../experiments/warp_factory/inst-length-approaches.json) targets the FlashInfer-derived KV stage, QK, online softmax, PV and state merge instructions. The [compiler](../../experiments/warp_factory/inst_length.py) distinguishes capacity, which fixes the allocation and row stride, from active length, which is the GPU cursor plus one. The selected H100 layouts group four query heads per KV head. CUDA chooses physical SMs. Each CTA owns a split and walks the remaining tiles at a stride of splits times tile length. Several warps can reduce disjoint stripes of the partial states and combine them in shared memory. [Attention lowering](../../experiments/warp_factory/inst_donors/lower.py) · [State merge](../../experiments/warp_factory/inst_donors/attention.cuh)
+
+| Model and active KV positions | Layout | Warps per KV CTA | Tile positions | KV splits | Maximum KV CTAs | Merge warps per head |
+|---|---|---:|---:|---:|---:|---:|
+| 1B through 2,048 | parallel | 16 | 64 | 16 | 128 | 4 |
+| 1B from 2,049 through 32,768 | long64 | 4 | 32 | 64 | 512 | 8 |
+| 1B from 32,769 | long128 | 4 | 32 | 128 | 1,024 | 8 |
+| 8B all lengths | long64 | 4 | 32 | 64 | 512 | 8 |
+
+These are full-window layouts. Smaller capacities drop unreachable regions and cap splits. Capacities through 256 retain the static reference geometry. At most four or eight live splits can use an unrolled single-warp merge. Inactive slots start with the softmax identity on reset.
+
+The 1B EOS graph chains three conditional loops. The GPU checks the device cursor, request limit and EOS before entering each body and after each token. Calls with a known exact count submit intersections of the requested range with the compiled regions. Steps share KV, recurrent tensors, weight packets and connections. Each body has its own attention partials. This costs extra graph setup once per session. The alternative in-kernel dispatch uses one body and shared scratch across regions, which requires equal thread counts and a grid sized for the largest region. On a switch to wider tiles, it reads only the live prefix until all reused slots have been overwritten. [Graph construction](../../experiments/warp_factory/inst_replay.cuh) · [Session dispatch](../../experiments/warp_factory/inst_generation.py)
+
+| Prompt tokens | 1B uniform | 1B selected | 8B uniform | 8B selected |
+|---:|---:|---:|---:|---:|
+| 32 | 0.8191 | 0.8218 | 4.3182 | 4.2799 |
+| 224 | 0.8182 | 0.8210 | 4.3120 | 4.2904 |
+| 512 | 0.8446 | 0.8244 | 4.3896 | 4.3436 |
+| 1,024 | 0.8562 | 0.8487 | 4.4315 | 4.3828 |
+| 8,192 | 1.0510 | 0.9803 | 5.0415 | 4.7422 |
+| 16,384 | 1.2553 | 1.1437 | 5.7082 | 5.1217 |
+| 32,768 | 1.6538 | 1.4600 | 7.0761 | 5.9575 |
+| 65,536 | 2.4595 | 2.0728 | 9.6939 | 7.5402 |
+| 131,056 | 4.0610 | 3.2785 | 14.9082 | 10.6736 |
+
+Median milliseconds per decode token on one H100 80 GB, BF16, batch one. Timers exclude prefill through the first output. The control uses the original 16 splits, 64-position tiles and one merge warp. The tuner screened 18 layouts on 1B and 16 on 8B. The separate holdout interleaved four schedules over 16 steps and 11 rounds for 1B, eight steps and nine rounds for 8B. All four chose the same next token at 18/18 and 16/16 holdout positions respectively. Six 1B layouts exceeded the 0.025 relative logit error cutoff on the 512-token screening sample and were excluded there.
+
+Across 15 equally weighted prefix lengths, 1B latency ratios to the control averaged 0.95877 for one flexible layout, 0.96028 for in-kernel selection and 0.95108 for graph selection. A 16-step submission crossing 32,768 measured 1.4631 ms/token against 1.6465 for the control. On 8B the flexible and graph scores were 0.93797 and 0.93794. The 0.2% promotion margin kept one flexible layout. Thresholds are empirical choices at the sampled lengths. [1B results](../../experiments/warp_factory/results/inst-length-1b-h100.json.gz) · [8B results](../../experiments/warp_factory/results/inst-length-8b-h100.json.gz) · [Retuning and verification](../workflows/warp-inst-validation.md#tuning-attention-across-live-kv-lengths)
 
 ### Connecting one token to the next
 
@@ -24,7 +53,7 @@ Each delta is the median of paired differences for 32 decode steps after 224 pro
 
 On 1B, `auto` reuses the sampler's device-scope atomic counter. The CTA that acquires the final logit partial broadcasts the winning ID in shared memory and gathers the next embedding after a CTA barrier. This removes one kernel per replay. On 8B, embedding and RMSNorm share a macro. `auto` launches it with PDL, prefetches 512 KiB of immutable first-layer QKV weights into L2, then waits for the ID before accessing its embedding. The graph has 33 programmatic edges. [Sampling and gather](../../experiments/warp_factory/inst_misc.py) · [Recurrent schedule binding](../../experiments/warp_factory/inst_runtime.py)
 
-### Length scaling on the same graph
+### Earlier uniform-layout length sweep
 
 The default connections used the same graph handles across all requests for each H100 model. Each cell reports median GPU milliseconds per decode token across five runs after one warmup. The test used a reserved stop ID to reach each requested output length. A 32-token prompt with output limits of 64, 65 and 66 gave 0.8287, 0.8286 and 0.8287 ms/token for 1B and 4.3156, 4.3158 and 4.3160 for 8B. [Length sweep](../../tests/script/warp_generation_lengths.py) · [Raw samples](../../experiments/warp_factory/results/inst-generation-lengths-h100.json.gz)
 

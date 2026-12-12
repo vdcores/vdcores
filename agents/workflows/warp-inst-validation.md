@@ -23,6 +23,27 @@ The connection benchmark interleaves sessions with a shared BF16 prefix and chec
 
 To reuse the text app, import `TextGenerator` from `app.python.warp_factory.generate` and keep it alive across requests. For raw token IDs, construct `GenerationSession(model, eos_token_ids=...)` once. By default it reserves the model's context window. For a prompt of length P and N positive outputs, the session needs P + N − 1 KV positions. `first = session.prefill(prompt_ids)` yields one GPU token. Call `session.decode_until_eos()` for the rest, optionally passing a count to cap subsequent steps. Call `session.decode(N - 1)` for exact length. Token views share the session's GPU history until the next prompt. Clone them or pass `copy=True` to exact decoding when retaining tokens across prompts. [Generation interface](../../experiments/warp_factory/inst_generation.py)
 
+### Tuning attention across live KV lengths
+
+Use the same H100 and BF16 checkpoint throughout each study. The following commands reproduce the 1B and 8B searches respectively. Set `W=experiments/warp_factory` and use local checkpoint paths for `LLAMA1B` and `LLAMA8B`.
+
+```sh
+python tests/script/warp_length_check.py
+na run python "$W/inst_length_tune.py" --model "$LLAMA1B" --rounds 5 --steps 16 \
+    --max-regions 3 --confirm 11 --output .agentlog/kv/1b.json.gz
+na run python "$W/inst_length_tune.py" --model "$LLAMA8B" --rounds 4 --steps 8 \
+    --max-regions 2 --confirm 9 --output .agentlog/kv/8b.json.gz
+na run python tests/script/warp_length_check.py --model "$LLAMA1B"
+na run python app/python/warp_factory/generate.py --model "$LLAMA1B" \
+    --kv-policy .agentlog/kv/1b.json.gz --chat --timings "Explain the tides."
+```
+
+The [layout catalog](../../experiments/warp_factory/inst-length-approaches.json) sets heads per CTA (`y`), position groups per head (`z`), positions per group (`t`), split count and merge warp count. Each group uses 16 lanes. Each CTA consumes tiles of `z*t` positions at a stride of `splits*z*t`. The tuner skips layouts that exceed the head dimension's shared memory budget. Use `--layouts` to restrict the search. The `uniform` control always runs.
+
+For a workload-specific policy, pass e.g. `--lengths 224 1024 4096 8192 --weights 7 2 1 1`. Weights specify relative importance of each length's latency ratio to the control. The default gives equal importance to all sampled lengths. The tuner precomputes a shared causal prefix, restores the first sampled token and interleaves layouts. Events cover only subsequent EOS-aware decode. Each repetition must reproduce its own continuation. The first decode step also checks first-layer attention and final logits against the control on identical KV. Relative mean absolute error must stay below 0.001 and 0.025 respectively.
+
+The [optimizer](../../experiments/warp_factory/inst_length_tune.py) uses dynamic programming to propose a flexible layout, same-thread-count kernel regions and independently shaped graph regions. It retimes the compiled schedules on a second seed with extra boundary-crossing requests. Extra probes participate in correctness checks and carry no timing weight. In order of increasing deployment complexity, a candidate needs at least a 0.2% improvement over the incumbent. The saved report includes raw samples, the catalog, policy, weights and numerical checks. Pass it directly to the app with `--kv-policy`, use a single layout name, or let `auto` load the matching H100 result. In Python, `GenerationSession(..., kv_policy=[[1, "parallel"], [2049, "long64"]])` requests graph regions. For in-kernel selection pass `kv_policy={"dispatch": "kernel", "regions": [[1, "slim16"], [513, "slim32"]]}`. The start is the one-based length including the new KV row, independent of the requested output count.
+
 ## Paired decoder benchmarks
 
 Use the same local Hugging Face snapshot, prefix-cache directory, token seed, active batch, context and physical GPU for both measurements. The 1B adapter uses the original head-64 VM schedule in `app/python/llama32_1b/sched.py`. The 8B adapter uses `app/python/llama3/sched.py`. Both run the native physical eight-row tile for each active batch size.
