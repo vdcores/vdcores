@@ -10,22 +10,32 @@ Transformers prefill writes directly into the KV allocation in chunks of up to 2
 
 Batch one, greedy BF16, same local weights and integer prompt IDs on a single H100 80 GB. Each row gives median elapsed milliseconds per subsequent token over seven requests after one warmup. The first output and all prefill are excluded. There are 64 timed steps, no HTTP and no text decoding. vLLM 0.35.0 used Torch 2.14.0, FlashAttention 3, async scheduling, prefix caching and full CUDA graph capture for decode. Its engine-core timestamps span outputs 1 through 65. WarpFactory used Torch 2.14.1, its EOS-aware graph with a reserved stop ID, and wall time from a synchronized first output through retrieval of the other 64 IDs. These measurements include different engine overheads and do not isolate kernel efficiency. [Benchmark](../../tests/script/warp_generation_vllm.py) · [H100 samples and IDs](../../experiments/warp_factory/results/inst-generation-vllm-h100.json.gz) · [Reproduction](../workflows/warp-inst-validation.md#comparing-batch-one-decode-with-vllm-and-testing-mixed-connections)
 
-| Prompt tokens | 1B vLLM | 1B WarpFactory | 8B vLLM | 8B WarpFactory |
-|---:|---:|---:|---:|---:|
-| 224 | 1.601 | 0.838 | 6.397 | 4.414 |
-| 1,024 | 1.515 | 0.857 | 6.431 | 4.471 |
-| 4,096 | 1.497 | 0.924 | 6.582 | 4.633 |
-| 8,192 | 1.476 | 0.999 | 6.765 | 4.833 |
-| 16,384 | 1.576 | 1.156 | 7.138 | 5.214 |
-| 32,768 | 1.777 | 1.471 | 7.896 | 6.056 |
-| 65,536 | 2.150 | 2.082 | 9.156 | 7.623 |
-| 130,944 | 2.894 | 3.286 | 12.047 | 10.797 |
+The long-context study reran all three 1B configurations on the same GPU. Times are ms/token. The 8B columns retain the earlier comparison. [Long-context samples, traces, and reference checks](../../experiments/warp_factory/results/inst-long-study-h100.json.gz) · [Selected policy, holdout and connection samples](../../experiments/warp_factory/results/inst-long-1b-h100.json.gz)
 
-The recorded final 65-token sequences matched at 15 of 16 points. On 1B at 32,768, the engines agreed on the first ID and diverged on the second. At that point vLLM also produced different warmup and final sequences. Each engine followed its own greedy output. The 8B full-window prefill completed after a PyTorch allocator retry.
+| Prompt tokens | 1B previous | 1B selected | 1B vLLM | 8B WarpFactory | 8B vLLM |
+|---:|---:|---:|---:|---:|---:|
+| 224 | 0.8357 | 0.8245 | 1.4479 | 4.414 | 6.397 |
+| 1,024 | 0.8573 | 0.8519 | 1.4623 | 4.471 | 6.431 |
+| 4,096 | 0.9230 | 0.8939 | 1.4972 | 4.633 | 6.582 |
+| 8,192 | 0.9948 | 0.9479 | 1.5456 | 4.833 | 6.765 |
+| 16,384 | 1.1544 | 1.0413 | 1.6471 | 5.214 | 7.138 |
+| 32,768 | 1.4662 | 1.2186 | 1.7714 | 6.056 | 7.896 |
+| 65,536 | 2.0827 | 1.5965 | 2.1460 | 7.623 | 9.156 |
+| 130,944 | 3.3000 | 2.3227 | 2.8978 | 10.797 | 12.047 |
 
-The length search varies attention geometry. The attention handoffs and sampler connection are independent compiler decisions. On 1B each of the three replay bodies has 99 launches and 81 PDL edges. PDL lets attention load prior KV while waiting for QKV and lets the output projection preload weights while waiting for the merge. A CUDA dependency orders the split states before merge. Normalization fuses with QKV and gate/up, and down-projection splits reduce through cluster shared memory. On 8B each replay has 259 launches and 33 PDL edges, one per layer for RMSNorm to gate/up plus one for the next embedding. The attention handoffs use CUDA ordering. The feedback paths are detailed below.
+All eight recorded final 65-token sequences matched between the selected 1B decoder and vLLM. At 32,768 vLLM's warmup differed from its final sequence, and the previous decoder followed a different continuation. Separate Transformers checks agreed on 15/16 top choices at 24,576, 32,768, 65,536 and 131,069. The second choice at 32,768 differed. The short suite retained one mismatch at 512. Each engine generates greedily from its own outputs.
+
+### When CUDA ordering beats PDL
+
+A CUDA edge requires the previous grid to complete before the consumer executes. PDL permits earlier dispatch and requires an acquire before dependent reads. The compiler can choose separately for QKV → KV scan, scan → merge and merge → output projection. The first edge allows prior KV loads. The middle edge can hide dispatch latency with an immediate acquire. The third allows weight loads. The sampler still uses last-arrival gathering on 1B. Each of its four deployed bodies has 99 launches and 97 PDL edges.
+
+On the optimized 1B schedule at 130,944, regular CUDA ordering on all three attention edges measured 2.3611 ms/token. PDL on both outer edges measured 2.3314. Adding PDL on the split-to-merge edge gave 2.3267. The last change reduced mean relative latency by 0.32% over nine lengths. The larger gain came from staging KV. The median sum of split-kernel durations over 16 layers fell from 2,769 to 1,812 µs on instrumented replays. Overlapping kernel intervals include waiting and cannot be added to obtain token time.
+
+On 8B at 8,192 with 16,384 capacity, CUDA around attention gave 4.7418 ms/token. PDL on only QKV → scan cost 4.9337, while PDL on only merge → output took 4.7152. Separate CUPTI traces measured 132 µs of QKV/scan overlap, yet the summed kernel durations increased by about 295 µs. Optimize elapsed time even when the trace shows successful overlap. The precise source of the extra work or stalls remains unmeasured. The full-window 8B policy is unchanged. See `outer8` and `trace8-*` in the study.
 
 The experimental `queue` connection combines the split and merge instructions into one macro per layer. Workers claim active KV splits. The last publisher for each KV group releases one successor per query head into four global ready FIFOs. Other workers can steal the merges. The kernel reads the cursor on each replay, masks the appended row, and resets counters when the last worker retires. On 1B the output projection can still preload through PDL, and the sampler still gathers through last arrival. [Compiler](../../experiments/warp_factory/inst_generation.py) · [Ready queue](../../experiments/warp_factory/inst_ready_attention.cuh)
+
+The earlier synchronous-layout baseline used the following connection timings. On the staged 1B layout at 130,944 the four-bank queue reached 4.2331 ms/token versus 2.3253 for PDL on the two outer edges, with identical tokens, final logits and appended KV.
 
 | 8,192 prompt tokens | CUDA around attention | PDL around attention | Sharded queue |
 |---|---:|---:|---:|
@@ -41,15 +51,20 @@ The [input-variant catalog](../../experiments/warp_factory/inst-length-approache
 | Model and active KV positions | Layout | Warps per KV CTA | Tile positions | KV splits | Maximum KV CTAs | Merge warps per head |
 |---|---|---:|---:|---:|---:|---:|
 | 1B through 2,048 | parallel | 16 | 64 | 16 | 128 | 4 |
-| 1B from 2,049 through 32,768 | long64 | 4 | 32 | 64 | 512 | 8 |
-| 1B from 32,769 | long128 | 4 | 32 | 128 | 1,024 | 8 |
+| 1B from 2,049 through 4,096 | ring64 | 4 | 32 | 64 | 512 | 8 |
+| 1B from 4,097 through 12,288 | vecPipe64 | 4 | 32 | 64 | 512 | 8 |
+| 1B from 12,289 | vecWide160 | 4 | 32 | 160 | 1,280 | 16 |
 | 8B all lengths | long64 | 4 | 32 | 64 | 512 | 8 |
 
 These are full-window layouts. Smaller capacities drop unreachable regions and cap splits. Capacities through 256 retain the static reference geometry. At most four or eight live splits can use an unrolled single-warp merge. Inactive slots start with the softmax identity on reset.
 
-The 1B EOS graph chains three conditional loops. The GPU checks the device cursor, request limit and EOS before entering each body and after each token. Calls with a known exact count submit intersections of the requested range with the compiled regions. Steps share KV, recurrent tensors, weight packets and connections. Each body has its own attention partials. This costs extra graph setup once per session. The alternative in-kernel dispatch uses one body and shared scratch across regions, which requires equal thread counts and a grid sized for the largest region. On a switch to wider tiles, it reads only the live prefix until all reused slots have been overwritten. [Graph construction](../../experiments/warp_factory/inst_replay.cuh) · [Session dispatch](../../experiments/warp_factory/inst_generation.py)
+The three longer 1B layouts use eight lanes per head with an eight-element BF16 vector per lane. `ring64` uses three shared tiles. `vecPipe64` and `vecWide160` use two. The compiler issues asynchronous copies of future KV tiles while QK, online softmax and PV consume the current tile. The appended position is excluded from these copies and produced locally after the QKV acquire. The same staging actions run inside the optional queue.
 
-| Prompt tokens | 1B uniform | 1B selected | 8B uniform | 8B selected |
+The 1B EOS graph chains four conditional loops. The GPU checks the device cursor, request limit and EOS before entering each body and after each token. Calls with a known exact count submit intersections of the requested range with the compiled regions. Steps share KV, recurrent tensors, weight packets and connections. Each body has its own attention partials. This costs extra graph setup once per session. The alternative in-kernel dispatch uses one body and shared scratch across regions, which requires equal lane widths, equal thread counts and a grid sized for the largest region. On a switch to wider tiles, it reads only the live prefix until all reused slots have been overwritten. [Graph construction](../../experiments/warp_factory/inst_replay.cuh) · [Session dispatch](../../experiments/warp_factory/inst_generation.py)
+
+The previous table of uniform versus length-specific baselines is retained below for the original synchronous layouts. The staged search used the previous 1B policy as its incumbent. It reduced mean relative holdout latency by 13.46% across eleven equally weighted prompts from 2,048 through 130,944. All 15 holdout and transition probes agreed on the first decode ID. Maximum relative logit error was 0.0182.
+
+| Prompt tokens | 1B uniform | 1B previous | 8B uniform | 8B selected |
 |---:|---:|---:|---:|---:|
 | 32 | 0.8191 | 0.8218 | 4.3182 | 4.2799 |
 | 224 | 0.8182 | 0.8210 | 4.3120 | 4.2904 |

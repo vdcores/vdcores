@@ -13,13 +13,18 @@ def load_policy(path, model, *, auto=False):
     path = Path(path)
     with (gzip.open if path.suffix == ".gz" else open)(path, "rt") as stream:
         result = json.load(stream)
-    if result.get("model") != model or result.get("catalog") != CATALOG:
+    if "selection" not in result:
+        raise ValueError("KV profile needs a completed holdout comparison")
+    policy = result["selection"]["policy"]
+    saved = {name: spec for group in result.get("catalog", []) for name, spec in group["variants"].items()}
+    regions = policy["regions"] if isinstance(policy, dict) else policy
+    names = [regions] if isinstance(regions, str) else [name for _, name in regions]
+    # Adding a search arm must not invalidate measurements of unchanged arms.
+    if result.get("model") != model or any(n not in LAYOUTS or saved.get(n) != LAYOUTS[n] for n in names):
         if auto:
             return "uniform"
         raise ValueError("KV profile has a different model or layout catalog")
-    if "selection" not in result:
-        raise ValueError("KV profile needs a completed holdout comparison")
-    return result["selection"]["policy"]
+    return policy
 
 
 def qualified(row, name):
@@ -29,33 +34,48 @@ def qualified(row, name):
 
 def layout(name, dim):
     spec = LAYOUTS[name]
+    x, stages = spec.get("x", 16), spec.get("stages", 1)
     y, z, t, splits, warps = (spec[k] for k in ("y", "z", "t", "splits", "merge_warps"))
-    if any(type(v) is not int or v <= 0 for v in (y, z, t, splits, warps)):
+    if any(type(v) is not int or v <= 0 for v in (x, y, z, t, splits, warps, stages)):
         raise ValueError("KV layout dimensions must be positive integers")
-    if 4 % y or y*z % 2 or y*z > 64 or warps > 32 or splits % warps:
+    if x not in (8, 16) or dim//x > 8 or stages not in (1, 2, 3, 4):
+        raise ValueError("Unsupported KV vector width or pipeline depth")
+    if 4 % y or x*y*z % 32 or x*y*z > 1024 or warps > 32 or splits % warps:
         raise ValueError("Invalid head grouping, CTA size or merge fan-in")
-    if max(4*z*t*dim, 4*z*y*(dim+2)) > 48*1024:
+    if stages * max(4*z*t*dim, 4*z*y*(dim+2)) > 48*1024:
         raise ValueError(f"{name} exceeds the static shared memory budget for head dimension {dim}")
-    return dict(name=name, x=16, **spec)
+    return {"name": name, "x": x, **spec}
+
+
+def block_shape(spec):
+    return spec.get("x", 16), spec["y"] * spec["z"]
+
+
+def resolve_policy(model, capacity, policy):
+    """Resolve a measured policy before compiling its attention connections."""
+    if policy == "auto":
+        if (model["heads"], model["kv_heads"]) != (32, 8) or capacity <= 256:
+            return "auto"
+        size = {(64, 16): "1b", (128, 32): "8b"}.get((model["head_dim"], model["layers"]))
+        filename = "inst-long-1b-h100.json.gz" if size == "1b" else f"inst-length-{size}-h100.json.gz"
+        path = HERE / "results" / filename
+        return load_policy(path, model, auto=True) if size and path.exists() else "uniform"
+    if isinstance(policy, Path) or (isinstance(policy, str) and policy.endswith((".json", ".json.gz"))):
+        return load_policy(policy, model)
+    return policy
 
 
 def compile_regions(model, capacity, policy):
     """Regions start at an inclusive, one-based active length (including the append)."""
-    supported = (model["heads"], model["kv_heads"]) == (32, 8)
+    policy = resolve_policy(model, capacity, policy)
     if policy == "auto":
-        if not supported or capacity <= 256:
-            return "kernel", []
-        size = {(64, 16): "1b", (128, 32): "8b"}.get((model["head_dim"], model["layers"]))
-        path = HERE / "results" / f"inst-length-{size}-h100.json.gz"
-        policy = load_policy(path, model, auto=True) if size and path.exists() else "uniform"
-    elif isinstance(policy, Path) or (isinstance(policy, str) and policy.endswith((".json", ".json.gz"))):
-        policy = load_policy(policy, model)
+        return "kernel", []
     dispatch = "graph"
     if isinstance(policy, dict):
         dispatch, policy = policy.get("dispatch"), policy.get("regions")
     if dispatch not in ("graph", "kernel"):
         raise ValueError("Expected graph or kernel KV dispatch")
-    if not supported:
+    if (model["heads"], model["kv_heads"]) != (32, 8):
         raise ValueError("The KV layout catalog needs 32 query heads and 8 KV heads")
     if isinstance(policy, str):
         policy = [[1, policy]]
@@ -76,8 +96,8 @@ def compile_regions(model, capacity, policy):
         r = layout(name, model["head_dim"])
         if regions:
             p = regions[-1]
-            if dispatch == "kernel" and p["y"] * p["z"] != r["y"] * r["z"]:
-                raise ValueError("A single captured block needs equal thread counts across KV regions")
+            if dispatch == "kernel" and block_shape(p) != block_shape(r):
+                raise ValueError("A shared block needs equal lane widths and thread counts across KV regions")
             if p["name"] == name:
                 continue
         regions.append(dict(start=start, **r))
@@ -92,7 +112,7 @@ def compile_regions(model, capacity, policy):
     return dispatch, regions
 
 
-def propose(screen, weights, max_regions, dispatch):
+def propose(screen, weights, max_regions, dispatch, guard=None):
     """Minimize weighted relative latency over compatible contiguous length ranges.
 
     Each DP state ends in a particular layout with a given count of regions.
@@ -101,13 +121,13 @@ def propose(screen, weights, max_regions, dispatch):
     """
     lengths = sorted(screen)
     names = list(screen[lengths[0]]["median_ms"])
-    threads = {n: LAYOUTS[n]["y"] * LAYOUTS[n]["z"] for n in names}
+    threads = {n: block_shape(LAYOUTS[n]) for n in names}
     states = {}
     for length in lengths:
         row = screen[length]["median_ms"]
         updated = {}
         for name in names:
-            if not qualified(screen[length], name):
+            if not qualified(screen[length], name) or (guard and not qualified(guard[length], name)):
                 continue
             cost = weights[length] * row[name] / row["uniform"]
             if not states:
@@ -121,6 +141,8 @@ def propose(screen, weights, max_regions, dispatch):
                     continue
                 updated[key] = subtotal+cost, path if prev == name else path + [[length+1, name]]
         states = updated
-    single = min(v for (n, _), v in states.items() if n == 1)
+        if not states:
+            return {}
+    single = min((v for (n, _), v in states.items() if n == 1), default=None)
     best = min(states.values(), key=lambda v: (v[0], len(v[1])))
-    return dict(flexible=single[1], regional=best[1])
+    return dict(flexible=single[1], regional=best[1]) if single else dict(regional=best[1])

@@ -9,8 +9,10 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from warp_generation_check import GenerationSession, prompt
+from inst_generation import ATTENTION_PDL
 from inst_evolve import save
-from inst_length_tune import rewind
+from inst_length_tune import rewind, select_connections
+from inst_tune import read_json
 
 
 @torch.inference_mode()
@@ -19,9 +21,10 @@ def main(args):
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
     sessions = {link: GenerationSession(model, args.capacity, attention_link=link, token_link=args.token_link,
+                                        kv_policy=args.kv_policy,
                                         replay_block=1, eos_token_ids=[128002])
-                for link in ("cuda", "pdl", "queue")}
-    control = sessions["cuda"]
+                for link in args.links}
+    control = next(iter(sessions.values()))
     report = dict(checkpoint=args.model.name, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                   capacity=args.capacity, steps=args.steps, rounds=args.rounds,
                   token_link=control.plan["generation"]["token_link"],
@@ -29,7 +32,11 @@ def main(args):
     for name, s in sessions.items():
         assert s.plan["generation"]["kv_regions"] == report["kv_regions"]
         assert s.plan["generation"]["token_link"] == report["token_link"]
-        report["schedules"][name] = dict(edges=s.program.captured_edges, launches=len(s.program.calls))
+        report["schedules"][name] = dict(edges=s.program.captured_edges, launches=len(s.program.calls),
+                                         bodies=[p.captured_edges for _, p, _ in s._bodies])
+    if {"pdl", "pdl_merge"} <= sessions.keys():
+        for (_, p, _), (_, m, _) in zip(sessions["pdl"]._bodies, sessions["pdl_merge"]._bodies, strict=True):
+            assert m.captured_edges["pdl"] - p.captured_edges["pdl"] == control.plan["model"]["layers"]
     print(report, flush=True)
     events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(2))
     names = list(sessions)
@@ -64,6 +71,10 @@ def main(args):
         print(length, median, flush=True)
         report["results"][length] = dict(median_ms=median, samples=samples, exact=True)
         save(args.output, report)
+    if args.policy_output:
+        tuned = select_connections(read_json(Path(args.kv_policy)), report)
+        print(tuned["connection_selection"], flush=True)
+        save(args.policy_output, tuned)
 
 
 if __name__ == "__main__":
@@ -71,11 +82,20 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--token-link", default="auto")
+    parser.add_argument("--kv-policy", default="auto")
+    parser.add_argument("--policy-output", type=Path,
+                        help="Save the input layout profile with a measured connection. First link is the incumbent.")
+    parser.add_argument("--links", nargs="+", choices=(*ATTENTION_PDL, "queue"),
+                        default=["cuda", "pdl", "queue"])
     parser.add_argument("--capacity", type=int, default=16384)
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--rounds", type=int, default=9)
     parser.add_argument("--lengths", type=int, nargs="+", default=[224, 512, 1024, 2032, 4096, 8192, 16352, 32])
     args = parser.parse_args()
+    if args.policy_output and not Path(args.kv_policy).is_file():
+        parser.error("Connection selection requires a measured --kv-policy file")
+    if len(args.links) != len(set(args.links)) or len(args.lengths) != len(set(args.lengths)):
+        parser.error("Use distinct links and prompt lengths")
     if min(*args.lengths, args.steps, args.rounds) < 1 or max(args.lengths)+args.steps > args.capacity:
         parser.error("Expected positive measurements within KV capacity")
     main(args)

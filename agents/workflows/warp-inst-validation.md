@@ -43,7 +43,7 @@ na run python tests/script/warp_generation_attention.py --model "$SNAPSHOT" \
 
 Check the reported GPU UUID, checkpoint, token counts and prompt digests before comparing medians. The first output finishes prefill. vLLM reports the elapsed engine-core time between the first and last output. WarpFactory synchronizes after prefill and measures host time through retrieval of the remaining IDs. The separate WarpFactory CUDA-event field excludes host retrieval. Each engine uses its own cache and greedy outputs. Keep output token lists to identify diverging continuations.
 
-The attention test interleaves three plans with the same dense schedule and sampler connection. It copies the control prefix, reseeds every replay, compares IDs, final logits and appended KV bit for bit, and measures CUDA events over subsequent decode. The 2,032-token case crosses the 1B switch within the request. Use `--attention-link cuda`, `pdl` or `queue` on the demo with an independent `--token-link` setting. The queue uses one layout per graph body. Use graph dispatch when combining it with multiple KV layouts. Run `na run python experiments/warp_factory/inst_ready_check.py --output .agentlog/ready.json` for the fixed-extent queue regressions.
+The attention test interleaves the requested plans with the same dense schedule and sampler connection. It copies the control prefix, reseeds every replay, compares IDs, final logits and appended KV bit for bit, and measures CUDA events over subsequent decode. The 2,032-token case crosses the 1B switch within the request. Use `--attention-link` on the demo independently of `--token-link`. The test accepts `--links cuda pdl_kv pdl_out pdl pdl_merge queue`. These choose ordinary CUDA around attention, PDL only before the scan, PDL only after merge, PDL on both outer edges, PDL on all three edges, or a sharded queue for scan and merge. Other dense connections remain independent. The queue uses one layout per graph body. Use graph dispatch when combining it with multiple KV layouts. Run `na run python experiments/warp_factory/inst_ready_check.py --output .agentlog/ready.json` for the fixed-extent queue regressions.
 
 ### Tuning attention across live KV lengths
 
@@ -60,11 +60,46 @@ na run python app/python/warp_factory/generate.py --model "$LLAMA1B" \
     --kv-policy .agentlog/kv/1b.json.gz --chat --timings "Explain the tides."
 ```
 
-The [layout catalog](../../experiments/warp_factory/inst-length-approaches.json) sets heads per CTA (`y`), position groups per head (`z`), positions per group (`t`), split count and merge warp count. Each group uses 16 lanes. Each CTA consumes tiles of `z*t` positions at a stride of `splits*z*t`. The tuner skips layouts that exceed the head dimension's shared memory budget. Use `--layouts` to restrict the search. The `uniform` control always runs.
+The [layout catalog](../../experiments/warp_factory/inst-length-approaches.json) sets heads per CTA (`y`), position groups per head (`z`), positions per group (`t`), split count and merge warp count. Each group uses `x` lanes, defaulting to 16. D64 can also use eight lanes per head. The stage count selects synchronous loads or a ring of two to four shared tiles. Each CTA consumes tiles of `z*t` positions at a stride of `splits*z*t`. The tuner skips layouts that exceed the head dimension's shared memory budget. Use `--layouts` to restrict the search. The `uniform` control always runs.
 
 For a workload-specific policy, pass e.g. `--lengths 224 1024 4096 8192 --weights 7 2 1 1`. Weights specify relative importance of each length's latency ratio to the control. The default gives equal importance to all sampled lengths. The tuner precomputes a shared causal prefix, restores the first sampled token and interleaves layouts. Events cover only subsequent EOS-aware decode. Each repetition must reproduce its own continuation. The first decode step also checks first-layer attention and final logits against the control on identical KV. Relative mean absolute error must stay below 0.001 and 0.025 respectively.
 
 The [optimizer](../../experiments/warp_factory/inst_length_tune.py) uses dynamic programming to propose a flexible layout, same-thread-count kernel regions and independently shaped graph regions. It retimes the compiled schedules on a second seed with extra boundary-crossing requests. Extra probes participate in correctness checks and carry no timing weight. In order of increasing deployment complexity, a candidate needs at least a 0.2% improvement over the incumbent. The saved report includes raw samples, the catalog, policy, weights and numerical checks. Pass it directly to the app with `--kv-policy`, use a single layout name, or let `auto` load the matching H100 result. In Python, `GenerationSession(..., kv_policy=[[1, "parallel"], [2049, "long64"]])` requests graph regions. For in-kernel selection pass `kv_policy={"dispatch": "kernel", "regions": [[1, "slim16"], [513, "slim32"]]}`. The start is the one-based length including the new KV row, independent of the requested output count.
+
+### Refine a long-context policy
+
+Profile a live decoder separately from latency measurements. `inst_length_profile.py` labels actual graph launches with CUPTI. Interpret overlapping intervals using the total span and per-edge overlap. The kernel durations include time waiting for PDL. Set `LLAMA1B` to the local snapshot. The following reproduces the final 1B search. The catalog also contains variants from the earlier sweeps.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/kv
+mkdir -p "$D"
+OLD=$W/results/inst-length-1b-h100.json.gz
+na run python "$W/inst_length_profile.py" --model "$LLAMA1B" --kv-policy "$OLD" \
+    --output "$D/before.json"
+na run python "$W/inst_length_tune.py" --model "$LLAMA1B" --refine-from "$OLD" \
+    --lengths 2048 4096 8192 12288 16384 24576 32768 49152 65536 98304 130944 \
+    --layouts vecDeep96 vecPipe160 ring64 ring128 parallel long64 long128 vecPipe64 \
+        vecPipe128 vecDeep128 pipe128 vecPipe144 vecPipe176 vecPipe192 vecPipe224 \
+        vecWide160 vecWide192 ring112 ring144 ring160 \
+    --rounds 5 --confirm 11 --steps 16 --max-regions 3 --output "$D/layouts.json"
+na run python tests/script/warp_generation_attention.py --model "$LLAMA1B" \
+    --kv-policy "$D/layouts.json" --capacity 131072 --links pdl pdl_merge cuda \
+    --lengths 224 2040 4096 8192 12280 16384 32768 65536 130944 \
+    --output "$D/links.json" --policy-output "$D/selected.json.gz"
+na run python tests/script/warp_generation_attention.py --model "$LLAMA1B" \
+    --kv-policy "$D/layouts.json" --capacity 131072 --links pdl pdl_kv pdl_out queue \
+    --lengths 2040 4080 8192 12280 32768 65536 130944 --output "$D/outer.json"
+na run python "$W/inst_length_profile.py" --model "$LLAMA1B" \
+    --kv-policy "$D/selected.json.gz" --output "$D/after.json"
+na run python tests/script/warp_length_check.py --model "$LLAMA1B" --check-staging
+na run python tests/script/warp_generation_check.py --model "$LLAMA1B" --extended \
+    --rounds 3 --verify-lengths 24576 32768 65536 131069 --output "$D/hf.json"
+```
+
+`--refine-from` retains the old graph layout through the shortest measured prompt. The region limit applies to the suffix. A second seed checks individual arms against the deployed decoder. The third verifies and times the combined candidates against the incumbent. The connection test takes the first link as incumbent and applies the 0.2% margin to mean latency ratios across measured lengths. `--policy-output` records that selection with the measured layouts. Pass the file back to `--refine-from` for another iteration or to `--kv-policy` for the app and the WarpFactory side of the vLLM benchmark. Explicit `--attention-link` overrides the measured connection.
+
+The [study archive](../../experiments/warp_factory/results/inst-long-study-h100.json.gz) includes the synchronous baseline, first screen, failed holdout (`refine`), supplementary connection runs, traces, HF checks and engine comparison. The [deployed profile](../../experiments/warp_factory/results/inst-long-1b-h100.json.gz) holds the final search and connection samples. To isolate the 8B effect, use the attention benchmark with capacity 16384, lengths 224 4096 8192 16352 and `--links cuda pdl_kv pdl_out`. Trace each setting with the same capacity and `--attention-link`.
 
 ## Paired decoder benchmarks
 

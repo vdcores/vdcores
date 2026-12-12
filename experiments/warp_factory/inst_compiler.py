@@ -750,6 +750,16 @@ def compile_program(
         for mi, entry in enumerate(body):
             idx = len(macros)
             deps = sorted({writers[n] for n in entry["inputs"] if n in writers})
+            # A chunk/merge cut can be internal to a single cover candidate.
+            # A positive measured dispatch credit opts into a wait-only PDL
+            # prologue here. No partial state may be read before acquire.
+            if (allow_pdl and sm >= 90 and strategy in ("auto", "pdl")
+                    and entry["kind"] == "attn_merge" and deps == [idx-1]
+                    and macros[-1]["kind"] == "attn_chunk"
+                    and graph.schedule.get("pdl_credit_us", {}).get("attn_merge", 0.) > 0
+                    and not any(e["consumer"] in indices and e["mapping"] == "whole_grid"
+                                for e in graph.explicit)):
+                programmatic.append((idx-1, idx))
             entry.update(
                 id=idx,
                 incoming=[

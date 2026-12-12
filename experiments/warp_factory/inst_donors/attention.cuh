@@ -56,6 +56,50 @@ template<int Q,int K,int D,int S,int X,int Y,int Z,int T,int Chunks=(S+Z*T-1)/(Z
             if constexpr(ReadV) reinterpret_cast<uint4*>(sm.kv.v)[i]=(Full || pos<length)?reinterpret_cast<const uint4*>(vals)[off]:make_uint4(0,0,0,0);
         }
     }
+    // FlashInfer decode.cuh KV staging, adapted to linear KV and a fused
+    // append. Commit K and V together. The producer never reads the row
+    // owned by rope_kv, including before the QKV grid dependency resolves.
+    __device__ void stage_async(Storage& sm,const BF* keys,const BF* vals,int first) {
+        using namespace flashinfer::cp_async;
+        if(first+tile<length) {
+#pragma unroll
+            for(int i=tid*8;i<tile*D;i+=X*Y*Z*8) {
+                size_t off=base+size_t(first)*D+i;
+                load<128,PrefetchMode::kPrefetch>(sm.kv.k+i,keys+off);
+                load<128,PrefetchMode::kPrefetch>(sm.kv.v+i,vals+off);
+            }
+        } else {
+#pragma unroll
+            for(int i=tid*8;i<tile*D;i+=X*Y*Z*8) {
+                int pos=first+i/D;
+                if(pos==length-1) continue;
+                bool valid=pos<length;
+                size_t off=valid?base+size_t(first)*D+i:0;
+                pred_load<128,PrefetchMode::kPrefetch,SharedMemFillMode::kFillZero>(sm.kv.k+i,keys+off,valid);
+                pred_load<128,PrefetchMode::kPrefetch,SharedMemFillMode::kFillZero>(sm.kv.v+i,vals+off,valid);
+            }
+        }
+        commit_group();
+    }
+    // Maintain Stages-1 groups in issue order. Empty groups at the tail
+    // keep wait_group's immediate count valid even on a one-tile split.
+    template<int Stages,int Stride>
+    __device__ void prime(Storage* sm,const BF* keys,const BF* vals,int first) {
+#pragma unroll
+        for(int s=0;s<Stages-1;++s) {
+            if(first+s*Stride<length) stage_async(sm[s],keys,vals,first+s*Stride);
+            else flashinfer::cp_async::commit_group();
+        }
+    }
+    template<int Stages,int Stride>
+    __device__ void advance(Storage* sm,const BF* keys,const BF* vals,int first,int slot) {
+        flashinfer::cp_async::wait_group<Stages-2>();
+        // Acquire the current tile and retire all previous-slot readers.
+        __syncthreads();
+        int next=first+(Stages-1)*Stride;
+        if(next<length) stage_async(sm[(slot+Stages-1)%Stages],keys,vals,next);
+        else if constexpr(Stages>2) flashinfer::cp_async::commit_group();
+    }
     __device__ void rope_kv(Storage& sm,const BF* joined,const BF* c,const BF* s,BF* k,BF* v,int first) {
         if(first<=length-1 && length-1<first+tile) {
             const BF* raw=joined+(size_t(b)*(Q+2*K)+Q+kv)*D;

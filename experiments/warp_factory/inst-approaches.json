@@ -51,14 +51,16 @@
   },
   {
     "id": "connection",
-    "roles": ["dense/down", "dense/gateup", "dense/qkv", "norm"],
+    "roles": ["dense/down", "dense/gateup", "dense/qkv", "norm", "attn_merge"],
     "signal": "Programmatic edges expose measurable overlap or have no overlapping intervals on the trace.",
     "approach": "Reprice programmatic dependencies against ordinary CUDA graph edges for each consumer geometry.",
-    "tradeoff": "An early consumer may preload immutable input. Co-residency can slow the producer or extend time waiting for dependent data.",
+    "tradeoff": "An early consumer can preload immutable inputs or hide dispatch latency even with an immediate acquire. Co-residency can slow the producer or extend time waiting for dependent data.",
     "variants": {
       "cuda": {"pdl_credit_us": {"*": -20}},
       "gate-cuda": {"pdl_credit_us": {"$gateup": -20}},
       "qkv-cuda": {"pdl_credit_us": {"$qkv": -20}},
+      "merge-pdl": {"pdl_credit_us": {"attn_merge": 1}},
+      "merge-cuda": {"pdl_credit_us": {"attn_merge": -1}},
       "norm-cuda": {"pdl_credit_us": {"norm": -20}}
     }
   },

@@ -47,7 +47,10 @@ def attention_code(m, model, batch, context):
         + f",{a.get('producer_sm_residues', 0)}"
     )
     if live:
-        params += f",{c},{a['merge_warps']}"
+        stages = a["kv_regions"][0].get("stages", 1) if a.get("kv_regions") else 1
+        if stages * max(4*z*t*d, 4*z*y*(d+2)) + 8 > 48*1024:
+            raise ValueError("KV staging and queue state exceed the CTA shared memory budget")
+        params += f",{c},{a['merge_warps']},{stages}"
     nargs = 14 if live else 13
     source = f"""
 using Impl=wf_ready::QueuedAttention<{params}>;

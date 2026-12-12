@@ -13,7 +13,8 @@ from transformers import AutoModelForCausalLM
 from inst_evolve import save
 from inst_fixture import errors
 from inst_generation import GenerationSession, compile_generation
-from inst_length import CATALOG, LAYOUTS, layout, propose, qualified
+from inst_ir import model_shape
+from inst_length import CATALOG, LAYOUTS, compile_regions, layout, load_policy, propose, qualified
 
 
 def variant(control, policy):
@@ -23,7 +24,8 @@ def variant(control, policy):
     are private. Rewind the cursor and reseed before every measured run.
     """
     session = copy.copy(control)
-    session.plan = plan = compile_generation(control.model.config.to_dict(), control.capacity, kv_policy=policy)
+    session.plan = plan = compile_generation(control.model.config.to_dict(), control.capacity, kv_policy=policy,
+                                             attention_link=control.plan["generation"]["attention_link"])
     session._neutral = []
     session.program = session._variant_program(plan)
     session._capture(1, [128002])
@@ -40,7 +42,8 @@ def rewind(session, length, token):
 
 
 def measure(sessions, lengths, steps, rounds, seed):
-    control = sessions["uniform"]
+    baseline = next(iter(sessions))
+    control = sessions[baseline]
     rng = random.Random(seed)
     events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
     names = list(sessions)
@@ -59,10 +62,10 @@ def measure(sessions, lengths, steps, rounds, seed):
         for name, session in sessions.items():
             rewind(session, length, first)
             token = session.decode(1).item()
-            merge = next(m for m in session.plan["macros"] if m["kind"] == "attn_merge")
-            attention = session.program.buffers[merge["outputs"][0]]
+            merge = next(m for m in session.plan["macros"] if m["kind"] in ("attn_merge", "ready_group"))
+            attention = session.program.buffers[merge["outputs"][-1]]
             logits = session.program.outputs["logits"]
-            if name == "uniform":
+            if name == baseline:
                 reference = logits.clone()
                 first_attention = attention.clone()
             error = errors(logits, reference)[0]
@@ -71,6 +74,9 @@ def measure(sessions, lengths, steps, rounds, seed):
             if not math.isfinite(error + attention_mae[name]):
                 raise AssertionError(f"Nonfinite output from {name} after {length} tokens")
             relative_mae[name] = error
+        if not rounds:
+            results[length] = dict(relative_mae=relative_mae, attention_mae=attention_mae, top1=top1)
+            continue
         expected = {}
         samples = {k: [] for k in sessions}
         for iteration in range(rounds + 1):
@@ -105,13 +111,36 @@ def proposals(screen, weights, max_regions):
     return candidates
 
 
+def refine_suffix(incumbent, screen, weights, max_regions, guard=None):
+    """Preserve the incumbent through the shortest prompt and search the remaining live positions."""
+    if isinstance(incumbent, dict):
+        if incumbent["dispatch"] != "graph":
+            raise ValueError("Refining a suffix requires a graph policy or one layout")
+        old = incumbent["regions"]
+    else:
+        old = [[1, incumbent]] if isinstance(incumbent, str) else incumbent
+    start = min(screen)+1
+    prefix = [r for r in old if r[0] < start]
+    candidates = {"incumbent": incumbent}
+    for name, regions in propose(screen, weights, max_regions, "graph", guard).items():
+        suffix = [[start, regions[0][1]], *regions[1:]]
+        if prefix[-1][1] == suffix[0][1]:
+            suffix.pop(0)
+        policy = dict(dispatch="graph", regions=prefix+suffix)
+        if isinstance(incumbent, dict) and "attention_link" in incumbent:
+            policy["attention_link"] = incumbent["attention_link"]
+        if policy not in candidates.values():
+            candidates[name] = policy
+    return candidates
+
+
 def select(holdout, weights, candidates):
     scores = {}
-    winner = "uniform"
+    winner = baseline = next(iter(candidates))
     for name in candidates:
         if not all(qualified(row, name) for row in holdout.values()):
             continue
-        scores[name] = sum(w * holdout[n]["median_ms"][name] / holdout[n]["median_ms"]["uniform"]
+        scores[name] = sum(w * holdout[n]["median_ms"][name] / holdout[n]["median_ms"][baseline]
                            for n, w in weights.items()) / sum(weights.values())
         # Prefer the simpler deployment when the held-out margin is tiny.
         if scores[name] < scores[winner] * 0.998:
@@ -119,12 +148,41 @@ def select(holdout, weights, candidates):
     return dict(scores=scores, winner=winner, policy=candidates[winner])
 
 
+def select_connections(profile, comparison):
+    """Apply a measured connection to a complete layout policy, with the first arm as incumbent."""
+    for key in ("checkpoint", "gpu", "capacity"):
+        if profile[key] != comparison[key]:
+            raise ValueError(f"Mismatch in connection benchmark {key}")
+    policy = profile["selection"]["policy"]
+    _, regions = compile_regions(profile["model"], profile["capacity"], policy)
+    if comparison["kv_regions"] != regions:
+        raise ValueError("Connection benchmark used different layout regions")
+    rows = comparison["results"].values()
+    if not rows or not all(r["exact"] for r in rows):
+        raise ValueError("Connection selection requires identical replay results")
+    names = comparison["schedules"]
+    baseline = next(iter(names))
+    ratios = {name: statistics.mean(r["median_ms"][name]/r["median_ms"][baseline] for r in rows)
+              for name in names}
+    selected = min(ratios, key=ratios.get)
+    if ratios[selected] >= 0.998:
+        selected = baseline
+    if not isinstance(policy, dict):
+        policy = dict(dispatch="graph", regions=[[1, policy]] if isinstance(policy, str) else policy)
+    return dict(profile, connection_comparison=comparison,
+                connection_selection=dict(scores=ratios, winner=selected),
+                selection=dict(profile["selection"], policy=dict(policy, attention_link=selected)))
+
+
 @torch.inference_mode()
 def main(args):
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
-    control = GenerationSession(model, args.max_context, kv_policy="uniform", replay_block=1, eos_token_ids=[128002])
+    incumbent = load_policy(args.refine_from, model_shape(model.config.to_dict())) if args.refine_from else None
+    link = incumbent.get("attention_link", "auto") if isinstance(incumbent, dict) else "auto"
+    control = GenerationSession(model, args.max_context, kv_policy="uniform", replay_block=1,
+                                eos_token_ids=[128002], attention_link=link)
     lengths = [n for n in args.lengths if n+args.steps <= control.capacity]
     if not lengths or len(set(lengths)) != len(lengths) or min(lengths) < 1:
         raise ValueError("Expected distinct positive prompt lengths within the requested KV capacity")
@@ -150,14 +208,21 @@ def main(args):
                   regions={k: s.plan["generation"]["kv_regions"] for k, s in sessions.items()})
     report.update(catalog=CATALOG, weights=weights, max_regions=args.max_regions)
     screen = measure(sessions, lengths, args.steps, args.rounds, args.seed)
-    candidates = proposals(screen, weights, args.max_regions)
+    if args.refine_from:
+        # A candidate close to the uniform control can still disagree with
+        # the deployed policy. Screen both before spending a third seed on
+        # the complete compiled decoder, including boundary crossings.
+        guard = measure({"incumbent": variant(control, incumbent), **sessions},
+                        lengths, args.steps, 0, args.seed+1)
+        report.update(guard=guard)
+        candidates = refine_suffix(incumbent, screen, weights, args.max_regions, guard)
+    else:
+        candidates = proposals(screen, weights, args.max_regions)
     report.update(screen=screen, candidates=candidates)
     save(args.output, report)
     print("Comparing", candidates, flush=True)
-    sessions = {"uniform": control}
-    for name, policy in candidates.items():
-        if name != "uniform":
-            sessions[name] = variant(control, policy)
+    sessions = {name: control if policy == "uniform" else variant(control, policy)
+                for name, policy in candidates.items()}
     # Include transitions inside a single graph submission on an independent
     # prefix. Keep extra probes outside the workload histogram.
     checks = set(lengths)
@@ -165,7 +230,8 @@ def main(args):
         if isinstance(policy, dict):
             for start, _ in policy["regions"][1:]:
                 checks.add(max(1, start-1-args.steps//2))
-    holdout = measure(sessions, checks, args.steps, args.confirm, args.seed+1)
+    report["holdout_seed"] = args.seed + (2 if args.refine_from else 1)
+    holdout = measure(sessions, checks, args.steps, args.confirm, report["holdout_seed"])
     selection = select(holdout, weights, candidates)
     report.update(holdout=holdout, selection=selection)
     save(args.output, report)
@@ -177,6 +243,8 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layouts", nargs="+", choices=LAYOUTS)
+    parser.add_argument("--refine-from", type=Path,
+                        help="Keep this profile through the shortest prompt and tune up to --max-regions after it")
     parser.add_argument("--max-context", type=int)
     parser.add_argument("--lengths", type=int, nargs="+",
                         default=[32, 128, 224, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384, 32768, 65536, 131056])

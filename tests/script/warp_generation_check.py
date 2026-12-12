@@ -236,6 +236,10 @@ def main(args):
     stops = check_eos(model)
     timings = paired(model, args.rounds)
     long = extended(model) if args.extended else []
+    if args.verify_lengths:
+        session = GenerationSession(model, replay_block=1)
+        for n in args.verify_lengths:
+            long.append(numerical(session, n, min(4, session.capacity-n+1)))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(dict(checkpoint=args.model.name, gpu=torch.cuda.get_device_name(),
                                            torch=torch.__version__, numerical=records, fixed_continuation=continuation,
@@ -247,5 +251,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--extended", action="store_true", help="Check a long prompt and a 1,025-token continuation")
+    parser.add_argument("--verify-lengths", nargs="+", type=int,
+                        help="Additional HF comparisons on the deployed full-capacity decoder")
     parser.add_argument("--rounds", type=int, default=41)
     main(parser.parse_args())

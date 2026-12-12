@@ -45,7 +45,7 @@ def warp_engine(args, report):
 
     checkpoint = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa").eval()
-    s = GenerationSession(checkpoint, args.capacity, eos_token_ids=[128002])
+    s = GenerationSession(checkpoint, args.capacity, kv_policy=args.kv_policy, eos_token_ids=[128002])
     report.update(plan=s.plan["generation"], graph_edges=s.program.captured_edges,
                   bodies=[dict(end=end, launches=len(p.calls), edges=p.captured_edges)
                           for end, p, _ in s._bodies])
@@ -101,6 +101,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--engine", required=True, choices=("warp", "vllm"))
+    parser.add_argument("--kv-policy", default="auto", help="WarpFactory layout or measured policy file")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--lengths", type=int, nargs="+", default=[224, 1024, 4096, 8192, 16384, 32768, 65536, 130944])
     parser.add_argument("--capacity", type=int, default=131072)

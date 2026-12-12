@@ -3,13 +3,14 @@
 import argparse
 import gc
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from transformers import AutoModelForCausalLM
 
 from warp_generation_check import GenerationSession, numerical, prompt
-from inst_length import compile_regions, propose
-from inst_length_tune import select
+from inst_length import HERE, LAYOUTS, compile_regions, load_policy, propose
+from inst_length_tune import refine_suffix, rewind, select, select_connections, variant
 from inst_partition_check import MODEL
 
 
@@ -26,23 +27,75 @@ def check_compiler():
     assert paths["flexible"] == [[1, "long64"]]
     assert paths["regional"] == [[1, "pairs"], [8193, "long64"]]
     assert propose(screen, mix, 2, "kernel")["regional"] == [[1, "pairs"], [8193, "uniform"]]
+    incumbent = dict(dispatch="graph", regions=[[1, "uniform"], [257, "pairs"]])
+    guard = {n: fixture(row["median_ms"]) for n, row in screen.items()}
+    guard[8192]["relative_mae"]["long64"] = 0.026
+    refined = refine_suffix(incumbent, screen, mix, 2, guard)
+    assert refined["regional"]["regions"] == [[1, "uniform"], [225, "pairs"], [8193, "uniform"]]
+    assert refined["incumbent"] == incumbent
+    guard[8192]["relative_mae"] = dict.fromkeys(long["median_ms"], 0.026)
+    assert refine_suffix(incumbent, screen, mix, 2, guard) == {"incumbent": incumbent}
+    meta = dict(checkpoint="test", gpu="test", capacity=8193)
+    comparison = dict(meta, schedules={"pdl": {}, "pdl_merge": {}}, kv_regions=compile_regions(MODEL, 8193, incumbent)[1],
+                      results={128: dict(exact=True, median_ms=dict(pdl=1., pdl_merge=0.999))})
+    profile = dict(meta, model=MODEL, selection=dict(policy=incumbent))
+    assert select_connections(profile, comparison)["connection_selection"]["winner"] == "pdl"
+    comparison["results"][128]["median_ms"]["pdl_merge"] = 0.99
+    assert select_connections(profile, comparison)["selection"]["policy"]["attention_link"] == "pdl_merge"
     assert propose(screen, {224: 8., 8192: 1.}, 1, "graph")["flexible"] == [[1, "pairs"]]
     long["relative_mae"]["long64"] = 1.
     assert propose(screen, mix, 2, "graph")["regional"][-1] == [8193, "uniform"]
     arm = fixture(dict(uniform=1., flexible=0.9, graph=0.8999))
     assert select({1: arm}, {1: 1.}, arm["median_ms"])["winner"] == "flexible"
     assert compile_regions(MODEL, 256, "auto")[1] == []
+    old = load_policy(HERE / "results/inst-length-1b-h100.json.gz", MODEL)
+    assert old["regions"][-1][1] == "long128"
+    assert compile_regions(MODEL, 131072, "auto")[1][-1]["stages"] > 1
+    try:
+        compile_regions(MODEL, 4096, dict(dispatch="kernel", regions=[[1, "slim64"], [257, "vecPipe64"]]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Captured block accepted different subgroup widths")
     mode, regions = compile_regions(MODEL, 8193, paths["regional"])
     assert mode == "graph" and len(regions) == 2
     assert len(compile_regions(MODEL, 8192, paths["regional"])[1]) == 1
     for invalid in [[], [[2, "pairs"]], [[1, "pairs"], [1, "uniform"]], [[1, "unknown"]],
-                    dict(dispatch="kernel", regions=paths["regional"]), "wide"]:
+                    dict(dispatch="kernel", regions=paths["regional"]), "wide", "vecPipe64", "pipeDeep"]:
         try:
             compile_regions(dict(MODEL, head_dim=128), 131072, invalid)
         except ValueError:
             continue
         raise AssertionError(invalid)
     print("KV selection, workload weighting, numerical gates and region validation passed", flush=True)
+
+
+@torch.inference_mode()
+def check_staging(model):
+    """Isolate KV movement from changes in reduction order, including stale append data."""
+    control = GenerationSession(model, kv_policy="vec64", attention_link="pdl_merge", replay_block=1)
+    arms = [control, *(variant(control, n) for n in ("vecPipe64", "ring64", "ringFar64"))]
+    sync = dict(LAYOUTS["vecWide160"], stages=1)
+    with patch.dict(LAYOUTS, sync=sync):
+        wide = [variant(control, n) for n in ("sync", "vecWide160")]
+    ids = prompt(control.capacity).cuda()
+    control.reset(ids)
+    # Descending positions preserve the shared causal prefix. Cross the
+    # tile, split, ring wrap and last-position boundaries with stale KV.
+    for start in (control.capacity-3, 32767, 12287, 6143, 4095, 2047, 31, 0):
+        for group in (arms, wide):
+            for i, session in enumerate(group):
+                for tensor in session.cache.values():
+                    tensor[:, :, start:start+3].fill_(float("nan"))
+                rewind(session, start, ids[start:start+1])
+                tokens = session.decode(3, copy=True)
+                logits = session.program.outputs["logits"]
+                cache = torch.stack([t[:, :, start:start+3] for t in session.cache.values()])
+                if i == 0:
+                    expected = (tokens, logits.clone(), cache)
+                else:
+                    torch.testing.assert_close((tokens, logits, cache), expected, atol=0, rtol=0)
+    print("Synchronous and staged logits, IDs and appended KV agree bitwise", flush=True)
 
 
 @torch.inference_mode()
@@ -83,15 +136,24 @@ def check_replay(model, policy):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--check-staging", action="store_true", help="Check 1B KV staging through capacity")
     args = parser.parse_args()
     check_compiler()
     if args.model:
         checkpoint = AutoModelForCausalLM.from_pretrained(
             args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
         ).eval()
+        supports_vec8 = checkpoint.config.hidden_size == 2048
+        if args.check_staging and not supports_vec8:
+            parser.error("--check-staging requires the 1B checkpoint")
+        if args.check_staging:
+            check_staging(checkpoint)
         check_replay(checkpoint, [[1, "parallel"], [257, "long64"], [1025, "uniform"]])
         check_replay(checkpoint, dict(dispatch="kernel", regions=[[1, "pairs"], [257, "parallel"],
                                                                   [1025, "compact"]]))
+        if supports_vec8:
+            check_replay(checkpoint, dict(dispatch="kernel", regions=[[1, "vecPipe64"], [257, "ring64"],
+                                                                      [1025, "ringFar64"]]))
         gc.collect()
         with torch.inference_mode():
             default = GenerationSession(checkpoint, eos_token_ids=[128002])

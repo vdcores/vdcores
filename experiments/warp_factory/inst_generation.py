@@ -12,12 +12,16 @@ import torch
 from transformers.cache_utils import Cache, DynamicLayer
 
 from inst_compiler import compile_llama
-from inst_ir import value
-from inst_length import compile_regions
+from inst_ir import model_shape, value
+from inst_length import compile_regions, resolve_policy
 from inst_runtime import CompiledProgram, macro_provider
 from inst_donors import lower
 
-ATTENTION_LINKS = ("auto", "cuda", "pdl", "queue")
+# PDL on QKV -> KV scan, scan -> merge, merge -> projection, respectively.
+ATTENTION_PDL = {"cuda": (False, False, False), "pdl_kv": (True, False, False),
+                 "pdl_out": (False, False, True), "pdl": (True, False, True),
+                 "pdl_merge": (True, True, True)}
+ATTENTION_LINKS = ("auto", *ATTENTION_PDL, "queue")
 TOKEN_LINKS = ("auto", "cuda", "pdl", "pdl_prefetch", "atomic")
 
 
@@ -78,12 +82,12 @@ def _attention_schedule(config, attention_link):
         schedule["ready_queue"] = dict(cut="chunk", banks=4, workers=132, home_bank="sm",
                                        producer_sm_residues=1, cost_us=0.1)
     else:
-        # Only the QKV -> prior-KV preload and the merge -> output weight
-        # preload have independent work. The chunk -> merge edge stays CUDA.
+        # The two outer edges have independent preloads. Separately probe
+        # early dispatch with an immediate acquire on the split-state edge.
         width = config["hidden_size"]
-        credit = 1.5 if attention_link == "pdl" else -1.
+        edges = zip(("attn_chunk", "attn_merge", f"{width}x{width}"), ATTENTION_PDL[attention_link])
         schedule.setdefault("pdl_credit_us", {}).update(
-            {"attn_chunk": credit, f"{width}x{width}": credit})
+            {key: 1.5 if enabled else -1. for key, enabled in edges})
     return {"workloads": [dict(signature=signature(ir), sm=90, schedule=schedule)]}
 
 
@@ -96,6 +100,9 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
             or config.get("attention_bias") or config.get("mlp_bias")
             or rope.get("rope_type", rope.get("type", "default")) not in ("default", "llama3", "linear")):
         raise ValueError("Generation requires bias-free Llama SiLU projections and static rotary frequencies")
+    kv_policy = resolve_policy(model_shape(config), capacity, kv_policy)
+    if attention_link == "auto" and isinstance(kv_policy, dict):
+        attention_link = kv_policy.get("attention_link", "auto")
     plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link))
     plan["generation"] = {"schedule_context": plan["context"], "capacity": capacity,
                           "position": "decode.position", "history": "decode.history"}

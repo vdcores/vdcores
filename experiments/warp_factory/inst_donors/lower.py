@@ -70,8 +70,25 @@ def ordered_attention(inst, code, positions, vector_width, ticket, count):
     return wrap(inst, code, "a.tid", ticket, count, input_reg=inputs[inst["op"]], checkpoint=checkpoint)
 
 
-def generation_chunk(macro, capacity, part, tile, splits, early_cache):
+def tile_actions(macro, storage):
+    actions = {"attn_qk": f"a.qk({storage});", "attn_online": "a.online(first);", "attn_pv": f"a.pv({storage});"}
+    return [actions[i["op"]] for i in macro["insts"] if i["op"] in actions]
+
+
+def generation_chunk(macro, capacity, part, tile, splits, early_cache, stages):
     lines = [f"int first={part}*A::tile;"]
+    if stages > 1:
+        stride = splits * tile
+        lines.append(f"if(first<=pos) a.prime<{stages},{stride}>(sm,p3,p4,first);")
+        if early_cache:
+            lines.append("cudaGridDependencySynchronize();")
+        lines.extend(["if(first>pos) return;", "a.rope_q(p0,p1,p2);", "int slot=0;",
+                      f"for(; first<=pos; first+={stride}, slot=(slot+1)%{stages}) {{",
+                      "a.rope_kv(sm[slot],p0,p1,p2,p5,p6,first);",
+                      f"a.advance<{stages},{stride}>(sm,p3,p4,first,slot);"])
+        lines.extend(tile_actions(macro, "sm[slot]"))
+        lines.extend(["}", "__syncthreads();", "a.merge_z(sm[0]);", "if(!a.z) a.publish(p7,p8);"])
+        return lines
     stage = ("if(first+A::tile<=pos) a.stage<false,true,true,true>(sm,p3,p4,first); "
              "else if(first<=pos) a.stage<true>(sm,p3,p4,first);")
     if early_cache:
@@ -85,8 +102,7 @@ def generation_chunk(macro, capacity, part, tile, splits, early_cache):
     elif splits*tile < capacity:
         lines.append(f"if(first!={part}*A::tile) {{{stage}}}")
     lines.extend(["a.rope_kv(sm,p0,p1,p2,p5,p6,first);", "__syncthreads();"])
-    actions = {"attn_qk": "a.qk(sm);", "attn_online": "a.online(first);", "attn_pv": "a.pv(sm);"}
-    lines.extend(actions[i["op"]] for i in macro["insts"] if i["op"] in actions)
+    lines.extend(tile_actions(macro, "sm"))
     lines.append("__syncthreads();")
     if splits*tile < capacity:
         lines.append("}")
@@ -114,7 +130,8 @@ def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
         lines.append(f"using A{i}=Attention<{q},{kv},{dim},{capacity},{x},{y},{z},{t},{stride}>;")
     # A block takes exactly one path. Overlay the KV and reduction scratch
     # even when different paths have different physical tile shapes.
-    fields = " ".join(f"A{i}::Storage s{i};" for i in range(len(regions)))
+    fields = " ".join(f"A{i}::Storage s{i}" + (f"[{r['stages']}];" if r.get("stages", 1) > 1 else ";")
+                      for i, r in enumerate(regions))
     lines.append(f"__shared__ union Scratch {{ {fields} }} scratch;")
     for i, r in enumerate(regions):
         y, z, t = (r[n] for n in "yzt")
@@ -130,7 +147,7 @@ def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
             lines.extend(["int yz=threadIdx.y+blockDim.y*threadIdx.z;",
                           f"A a(group,part,0,pos+1,yz%{y},yz/{y});"])
         end = regions[i+1]["start"]-1 if i+1 < len(regions) else capacity
-        lines.extend(generation_chunk(macro, end, "part", z*t, r["splits"], early_cache))
+        lines.extend(generation_chunk(macro, end, "part", z*t, r["splits"], early_cache, r.get("stages", 1)))
         lines.append("}")
     return shape, lines
 
@@ -273,7 +290,7 @@ def emit(macro, model, batch, context):
                  f"p6[off]=rotate<{D}>(raw+h*{D},p1,p2,d);p7[off]=raw[(h+{K})*{D}+d];}}"]
     elif k.startswith("attn"):
         X,Y,Z,T=(int(attrs.get(n,v)) for n,v in zip("xyzt",(16,4,4,16)))
-        if X not in (16,32) or Y<=0 or Q//K%Y or Z<=0 or T<=0 or X*Y*Z>1024:
+        if X not in (8,16,32) or D//X>8 or Y<=0 or Q//K%Y or Z<=0 or T<=0 or X*Y*Z>1024:
             raise ValueError(f"Bad attention geometry {(X,Y,Z,T)}")
         if max(4*Z*T*D,4*Z*Y*(D+2)) + (4*X*Y*Z if order else 0)>48*1024 or X*Y*Z%32:
             raise ValueError("Attention needs whole warps and at most 48 KiB of static CTA scratch")

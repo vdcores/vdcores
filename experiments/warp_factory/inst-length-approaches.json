@@ -46,5 +46,69 @@
       "long64":   {"y":4, "z":2, "t":16, "splits":64,  "merge_warps":8},
       "long128":  {"y":4, "z":2, "t":16, "splits":128, "merge_warps":8}
     }
+  },
+  {
+    "id": "live-kv-pipeline",
+    "category": "Load schedule",
+    "roles": ["attn_chunk", "attn_merge"],
+    "signal": "Split scan time grows faster than the state merge as the active prefix grows. Each CTA makes many trips through the same KV loop.",
+    "approach": "Compare synchronous staging with FlashInfer cp.async KV loads into alternating shared tiles. Move tile i+1 during the QK, online softmax and PV actions of tile i. Vary lanes per head, tile depth and independent splits.",
+    "tradeoff": "Eight lanes consume a 16-byte BF16 vector for head dimension 64 and change the dot reduction order. Extra stages spend shared memory to hide memory latency. Extra splits spend merge bandwidth.",
+    "variants": {
+      "long192":   {"y":4, "z":2, "t":16, "splits":192, "merge_warps":8},
+      "pipe64":    {"y":4, "z":2, "t":16, "splits":64,  "merge_warps":8, "stages":2},
+      "pipe128":   {"y":4, "z":2, "t":16, "splits":128, "merge_warps":8, "stages":2},
+      "pipe192":   {"y":4, "z":2, "t":16, "splits":192, "merge_warps":8, "stages":2},
+      "pipeDeep":  {"y":4, "z":4, "t":16, "splits":64,  "merge_warps":8, "stages":2},
+      "pipeSlim":  {"y":4, "z":4, "t":8,  "splits":64,  "merge_warps":8, "stages":2},
+      "vec64":     {"x":8, "y":4, "z":4, "t":8,  "splits":64,  "merge_warps":8},
+      "vec128":    {"x":8, "y":4, "z":4, "t":8,  "splits":128, "merge_warps":8},
+      "vecPipe64": {"x":8, "y":4, "z":4, "t":8,  "splits":64,  "merge_warps":8, "stages":2},
+      "vecPipe128":{"x":8, "y":4, "z":4, "t":8,  "splits":128, "merge_warps":8, "stages":2},
+      "vecDeep64": {"x":8, "y":4, "z":4, "t":16, "splits":64,  "merge_warps":8, "stages":2},
+      "vecDeep128":{"x":8, "y":4, "z":4, "t":16, "splits":128, "merge_warps":8, "stages":2},
+      "vecTiny":   {"x":8, "y":4, "z":2, "t":16, "splits":128, "merge_warps":8, "stages":2}
+    }
+  },
+  {
+    "id": "live-kv-lookahead",
+    "category": "Load schedule",
+    "roles": ["attn_chunk", "attn_merge"],
+    "signal": "Double buffering and a full BF16 vector per lane beat synchronous loads on long KV scans.",
+    "approach": "Vary the number of outstanding cp.async groups, split count and the depth of each 128-thread tile with the same online state instructions.",
+    "tradeoff": "More pending tiles can overlap longer memory latency. They reduce CTA residency and require a longer prologue. Deeper tiles amortize the issue and wait operations over more positions.",
+    "variants": {
+      "vecPipe32": {"x":8, "y":4, "z":4, "t":8,  "splits":32,  "merge_warps":4, "stages":2},
+      "vecPipe96": {"x":8, "y":4, "z":4, "t":8,  "splits":96,  "merge_warps":8, "stages":2},
+      "vecPipe160":{"x":8, "y":4, "z":4, "t":8,  "splits":160, "merge_warps":8, "stages":2},
+      "vecDeep96": {"x":8, "y":4, "z":4, "t":16, "splits":96,  "merge_warps":8, "stages":2},
+      "vecMid96":  {"x":8, "y":4, "z":4, "t":12, "splits":96,  "merge_warps":8, "stages":2},
+      "vecMid128": {"x":8, "y":4, "z":4, "t":12, "splits":128, "merge_warps":8, "stages":2},
+      "ring64":    {"x":8, "y":4, "z":4, "t":8,  "splits":64,  "merge_warps":8, "stages":3},
+      "ring96":    {"x":8, "y":4, "z":4, "t":8,  "splits":96,  "merge_warps":8, "stages":3},
+      "ring128":   {"x":8, "y":4, "z":4, "t":8,  "splits":128, "merge_warps":8, "stages":3},
+      "ringMid64": {"x":8, "y":4, "z":4, "t":12, "splits":64,  "merge_warps":8, "stages":3},
+      "ringFar64": {"x":8, "y":4, "z":4, "t":8,  "splits":64,  "merge_warps":8, "stages":4},
+      "ringFar96": {"x":8, "y":4, "z":4, "t":8,  "splits":96,  "merge_warps":8, "stages":4}
+    }
+  },
+  {
+    "id": "live-kv-waves",
+    "category": "Input variants",
+    "roles": ["attn_chunk", "attn_merge"],
+    "signal": "The best two-stage layout at the largest live length is at the high end of the split sweep. The three-stage layout needs fewer CTAs.",
+    "approach": "Sample around eight through fourteen CTAs per SM on the 132-SM target. Also try a wider merge for the larger split counts.",
+    "tradeoff": "A partial final wave can extend the tail. A wider merge shortens the per-warp loop and lengthens the final warp reduction.",
+    "variants": {
+      "vecPipe144":{"x":8, "y":4, "z":4, "t":8, "splits":144, "merge_warps":8,  "stages":2},
+      "vecPipe176":{"x":8, "y":4, "z":4, "t":8, "splits":176, "merge_warps":8,  "stages":2},
+      "vecPipe192":{"x":8, "y":4, "z":4, "t":8, "splits":192, "merge_warps":8,  "stages":2},
+      "vecPipe224":{"x":8, "y":4, "z":4, "t":8, "splits":224, "merge_warps":8,  "stages":2},
+      "vecWide160":{"x":8, "y":4, "z":4, "t":8, "splits":160, "merge_warps":16, "stages":2},
+      "vecWide192":{"x":8, "y":4, "z":4, "t":8, "splits":192, "merge_warps":16, "stages":2},
+      "ring112":   {"x":8, "y":4, "z":4, "t":8, "splits":112, "merge_warps":8,  "stages":3},
+      "ring144":   {"x":8, "y":4, "z":4, "t":8, "splits":144, "merge_warps":8,  "stages":3},
+      "ring160":   {"x":8, "y":4, "z":4, "t":8, "splits":160, "merge_warps":8,  "stages":3}
+    }
   }
 ]
