@@ -42,6 +42,52 @@ def rewind(session, length, token):
     session.program.seed_cycle()
 
 
+def forced_errors(sessions, length, first, expected):
+    """Replay common IDs outside the timer to isolate reassociation drift.
+
+    Keep each decoder's own appended state. Replacing a sampled token also
+    requires reseeding the sampler-to-embedding shortcut.
+    """
+    baseline = next(iter(sessions))
+    ids = expected[baseline]
+    result = {}
+    for name, session in sessions.items():
+        rewind(session, length, first)
+        outputs = []
+        for i in range(len(ids)):
+            if i:
+                session.tokens.copy_(ids[i - 1 : i])
+                session.program.seed_cycle()
+            session.decode(1)
+            outputs.append(session.program.outputs["logits"].clone())
+        logits = torch.cat(outputs).reshape(len(ids), -1)
+        cache = torch.stack(
+            [
+                session.cache[f"{kind}.{i}"][:, :, length : length + len(ids)]
+                for i in range(session.plan["model"]["layers"])
+                for kind in ("k", "v")
+            ]
+        )
+        if name == baseline:
+            reference, saved = logits, cache
+            torch.testing.assert_close(logits.argmax(1), ids, rtol=0, atol=0)
+        torch.testing.assert_close(cache[:2], saved[:2], rtol=0, atol=0)
+        drift, kv = errors(logits, reference), errors(cache, saved)
+        if not all(math.isfinite(v) for v in (*drift, *kv)):
+            raise AssertionError("Non-finite reassociated state")
+        result[name] = dict(
+            max_logits=max(drift),
+            max_kv=max(kv),
+            top1_equal=int((logits.argmax(1) == ids).sum().item()),
+            tokens_equal=int((expected[name] == ids).sum().item()),
+            steps=len(ids),
+            bitwise=torch.equal(logits, reference)
+            and torch.equal(cache, saved)
+            and torch.equal(expected[name], ids),
+        )
+    return result
+
+
 def measure(sessions, lengths, steps, rounds, seed, *, exact=False, prefix=None, check_cache=False):
     baseline = next(iter(sessions))
     control = sessions[baseline]
@@ -128,6 +174,8 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False, prefix=None,
         print(length, {k: round(v, 4) for k, v in medians.items()}, flush=True)
         results[length] = dict(samples=samples, median_ms=medians, relative_mae=relative_mae,
                                attention_mae=attention_mae, top1=top1)
+        if check_cache and not exact:
+            results[length]["forced"] = forced_errors(sessions, length, first, expected)
     return results
 
 

@@ -16,9 +16,19 @@ from inst_donors.streams import contracts, max_depth
 from inst_evolve import digest, save
 from inst_generation import compile_generation, macro_provider
 from inst_ir import model_shape
-from inst_length import CATALOG, compile_regions, load_policy
+from inst_length import CATALOG, compile_regions, load_policy, qualified
 from inst_length_tune import measure, variant
 from inst_population import access_costs, progress, propose, scores, specialists
+from inst_reduction_policy import (
+    accuracy,
+    champion_policy,
+    safe,
+    scope_choice,
+    scope_regions,
+    scoped_policy,
+    shortest_path,
+)
+from inst_reduction_search import domain, program_for, propose_graphs
 from inst_resource_tune import RESULTS, compiled, model_sessions
 from inst_resources import Device, predict
 from transformers import AutoModelForCausalLM
@@ -29,7 +39,10 @@ def read(path):
         return json.load(f)
 
 
-def reference(shape):
+def reference(shape, transform=False):
+    if transform:
+        size = {64: "1b", 128: "8b"}[shape["head_dim"]]
+        return load_policy(RESULTS / f"inst-range-{size}-h100.json.gz", shape)
     tag = {64: "inst-resources-1b-h100", 128: "inst-length-8b-h100"}[shape["head_dim"]]
     p = load_policy(RESULTS / (tag + ".json.gz"), shape)
     return dict(dispatch="graph", regions=[[1, p]]) if isinstance(p, str) else p
@@ -65,7 +78,9 @@ def points(capacity, steps):
     return sorted({n for n in grid if 0 < n <= capacity - steps})
 
 
-def domains(shape, capacity, base, lengths, steps):
+def domains(shape, capacity, base, lengths, steps, transform=False):
+    if transform:
+        return [domain(shape, capacity, base, lengths)]
     _, regions = compile_regions(shape, capacity, base)
     groups = []
     for i, r in enumerate(regions):
@@ -144,7 +159,7 @@ def precompile(control, policies, workers):
         list(pool.map(build, policies))
 
 
-def trials(control, site, candidates, report, prefix, lengths, rounds, seed, workers):
+def trials(control, site, candidates, report, prefix, lengths, rounds, seed, workers, *, forced=False):
     policies = {k: arm(report["control"], site, d["schedule"]) for k, d in candidates.items()}
     precompile(control, policies.values(), workers)
     sessions = {"incumbent": control}
@@ -158,9 +173,9 @@ def trials(control, site, candidates, report, prefix, lengths, rounds, seed, wor
         report["steps"],
         rounds,
         seed,
-        exact=True,
+        exact=not report.get("transform"),
         prefix=prefix,
-        check_cache=True,
+        check_cache=forced or not report.get("transform"),
     )
     return rows
 
@@ -187,6 +202,10 @@ def evolve(control, report, sites, args, target):
                 new, restart = batch["candidates"], batch["restart"]
                 if not pending:
                     state.pop("reprofile")
+            elif args.transform:
+                new, restart = propose_graphs(
+                    site, report["model"]["head_dim"], state, device, seed, args.width
+                )
             else:
                 new, restart = propose(
                     program.graph,
@@ -226,6 +245,10 @@ def evolve(control, report, sites, args, target):
                 args.jobs,
             )
             for v in new.values():
+                if args.transform:
+                    program = program_for(site, args.capacity, report["model"]["head_dim"], v["schedule"])
+                    costs = contracts(program)
+                    blocks, steps = [program.blocks, 32], [min(5, program.steps), 1]
                 plans = predict(
                     program.graph,
                     access_costs(costs, v["schedule"]),
@@ -284,29 +307,18 @@ def segments(site, state, penalty=0.004, margin=0.001):
         raise ValueError("Remeasure the population before dispatch")
     finals = {int(n): v for n, v in final["measurements"].items()}
     prior = scores(state["history"])
-    paths = {}
+    costs = {}
     for n in sorted(finals):
         row = finals[n]["median_ms"]
-        next_paths = {}
+        costs[n] = {}
         for name, time in row.items():
             ratio = time / row["incumbent"]
-            if name != "incumbent" and ratio > 1.003:
+            if name in state.get("excluded", {}).get(str(n), []):
                 continue
-            loss = 0.75 * ratio + 0.25 * prior[n].get(name, ratio) + margin * (name != "incumbent")
-            value, path = min(
-                ((v + penalty * (k != name), p) for k, (v, p) in paths.items()),
-                default=(0, []),
-            )
-            next_paths[name] = value + loss, [*path, (n, name)]
-        paths = next_paths
-    _, path = min(paths.values())
-    result = []
-    for i, (n, name) in enumerate(path):
-        if result and result[-1][1] == name:
-            continue
-        start = site["left"] if not i else (path[i - 1][0] + n + 1) // 2
-        result.append((start, name))
-    return result
+            if name != "incumbent" and (ratio > 1.003 or not qualified(finals[n], name)):
+                continue
+            costs[n][name] = 0.75 * ratio + 0.25 * prior[n].get(name, ratio) + margin * (name != "incumbent")
+    return shortest_path(costs, site["left"], penalty)
 
 
 def dispatch(base, sites, states, decisions):
@@ -353,6 +365,81 @@ def compare(trials, challenger, baseline):
     }
 
 
+def feedback(control, report, site, state, args):
+    """Turn failed validations into training cases for the next dispatch.
+
+    Retest runners-up on the same causal prefixes. A numerical miss removes
+    that arithmetic from the nearest measured interval. New prompts still
+    have to approve the complete dispatch with the original thresholds.
+    """
+    failed = [v for v in report.get("previous", []) if not safe(v["accuracy"]["candidate"])]
+    if not failed:
+        return
+    board = scores(state["history"])
+
+    def benefit(k):
+        return sum(max(0.0, 1.0 - row.get(k, 1.0)) for row in board.values())
+
+    candidates = {}
+    tried = set()
+    for k in sorted(state["candidates"], key=benefit, reverse=True):
+        v = state["candidates"][k]
+        spec = digest(v["schedule"]["reduction"])
+        if spec in tried:
+            continue
+        candidates[k] = v
+        tried.add(spec)
+        if len(candidates) == 4:
+            break
+    if not state["finals"].get("feedback"):
+        state.setdefault("remeasurements", []).append(state["finals"])
+    evidence = state.setdefault("feedback", [])
+    lengths = site["lengths"]
+    excluded = state.setdefault("excluded", {})
+    for old in failed:
+        failed_stats = old["accuracy"]["candidate"]
+        check_ids = failed_stats["top1_equal"] < 0.99 * failed_stats["steps"]
+        for seed, trial in zip(old["validation_seeds"], old["holdouts"], strict=True):
+            tested = {k for batch in evidence if batch["seed"] == seed for k in batch["arms"]}
+            arms = {k: v for k, v in candidates.items() if k not in tested}
+            if not arms:
+                continue
+            points = sorted(int(n) for n in trial if int(n) <= args.capacity - args.steps)
+            prefix = Prefix(control, [*points, args.capacity - 1], args.steps, seed)
+            print("Retest rejected prompt", seed, list(arms), flush=True)
+            rows = trials(control, site, arms, report, prefix, points, 3, seed, args.jobs, forced=True)
+            evidence.append(dict(seed=seed, arms=list(arms), measurements=rows))
+            for n, row in rows.items():
+                bucket = str(min(lengths, key=lambda j: (abs(n - j), -j)))
+                for k in arms:
+                    a = row["forced"][k]
+                    if (
+                        not qualified(row, k)
+                        or a["max_logits"] >= 0.025
+                        or a["max_kv"] >= 0.1
+                        or (check_ids and a["top1_equal"] != a["steps"])
+                    ):
+                        if k not in excluded.setdefault(bucket, []):
+                            excluded[bucket].append(k)
+            save(args.output, report)
+    finalists = {}
+    for n in lengths:
+        rows = [b["measurements"].get(n, b["measurements"].get(str(n))) for b in evidence]
+        values = {k: [] for k in ["incumbent", *candidates]}
+        for row in rows:
+            for k in values:
+                if k in row["samples"]:
+                    values[k].extend(row["samples"][k])
+        finalists[n] = dict(
+            median_ms={k: statistics.median(v) for k, v in values.items()},
+            **{
+                f: {k: max(r[f][k] for r in rows if k in r[f]) for k in values}
+                for f in ("relative_mae", "attention_mae")
+            },
+        )
+    state["finals"] = dict(rounds=len(state["history"]), measurements=finalists, feedback=True)
+
+
 def decision(holdouts, sites, lengths, base, candidate, champion):
     """Keep the validated winner on a tie or a small, unconfirmed gain."""
     ratios = compare(holdouts, "candidate", "incumbent")
@@ -374,6 +461,9 @@ def decision(holdouts, sites, lengths, base, candidate, champion):
         fields["champion_ratios"] = compare(holdouts, "candidate", "champion")
         average, peak = stats(fields["champion_ratios"])
         win = win and average < 0.998 and peak <= 1.01
+    if "forced" in next(iter(holdouts[0].values())):
+        a = accuracy(holdouts, "candidate")
+        win = win and safe(a)
     fallback = "champion" if champion != base else "incumbent"
     fields["selection"] = dict(
         winner="candidate" if win else fallback,
@@ -384,17 +474,73 @@ def decision(holdouts, sites, lengths, base, candidate, champion):
     return fields
 
 
+def scope_search(control, report, args):
+    """Protect a prefix of the model when early rounding errors amplify."""
+    indices = [i for i, p in enumerate(report.get("previous", [])) if "scope" not in p]
+    if not indices:
+        raise ValueError("Layer search needs a completed dispatch comparison")
+    source = min(indices, key=lambda i: report["previous"][i]["selection"]["objective"])
+    old = report["previous"][source]
+    depth = report["model"]["layers"]
+    cuts = [depth * k // 8 for k in (1, 2, 3, 4, 5, 6)]
+    sessions = {"incumbent": control}
+    for count in cuts:
+        sessions[str(count)] = variant(control, scoped_policy(report, source, count))
+    samples = []
+    lengths = report["search"][0]["lengths"]
+    for seed, trial in zip(old["validation_seeds"], old["holdouts"], strict=True):
+        # Include the previously observed worst case as well as the timing grid.
+        bad = [
+            int(n)
+            for n, r in trial.items()
+            if int(n) <= args.capacity - args.steps
+            and (
+                r["forced"]["candidate"]["max_logits"] >= 0.0125
+                or r["forced"]["candidate"]["top1_equal"] != args.steps
+            )
+        ]
+        points = sorted(set(lengths + bad))
+        prefix = Prefix(control, [*points, args.capacity - 1], args.steps, seed)
+        rows = measure(sessions, points, args.steps, args.repeats, seed, prefix=prefix, check_cache=True)
+        samples.append(rows)
+        print("Layer cuts", {k: accuracy(samples, k) for k in sessions}, flush=True)
+    layers = scope_choice(samples, lengths)
+    report["scope"] = dict(source=source, layers=layers, samples=samples)
+    print("Preserving original order in first", layers, "layers", flush=True)
+    return old["decisions"], scoped_policy(report, source, layers)
+
+
 def validate(control, report, sites, args, target):
-    decisions = [segments(site, state) for site, state in zip(sites, report["sites"], strict=True)]
     base = report["control"]
-    candidate = dispatch(base, sites, report["sites"], decisions)
+    if args.scope_regions:
+        index = next(
+            (
+                i
+                for i in reversed(range(len(report.get("previous", []))))
+                if "samples" in report["previous"][i].get("scope", {})
+            ),
+            None,
+        )
+        if index is None:
+            raise ValueError("First run --scope-layers on this search")
+        scope = report["scope"] = scope_regions(report, index)
+        decisions = report["previous"][scope["source"]]["decisions"]
+        candidate = scoped_policy(report, scope["source"], scope["layers"])
+        print("Layer cuts by active length", scope["layers"], flush=True)
+    elif args.scope_layers:
+        decisions, candidate = scope_search(control, report, args)
+    else:
+        if args.transform:
+            feedback(control, report, sites[0], report["sites"][0], args)
+        decisions = [segments(site, state) for site, state in zip(sites, report["sites"], strict=True)]
+        candidate = dispatch(base, sites, report["sites"], decisions)
     print("Dispatch", decisions, flush=True)
     report.update(decisions=decisions, candidate=candidate)
     sessions = {"incumbent": control, "candidate": variant(control, candidate)}
-    champion = report["previous"][-1]["selection"]["policy"] if report.get("previous") else base
+    champion = champion_policy(report)
     if champion != base and champion != candidate:
         sessions["champion"] = variant(control, champion)
-    if report["model"]["head_dim"] == 64:
+    if report["model"]["head_dim"] == 64 and not args.transform:
         # The previous experimental best also changes a projection. Keep
         # the deployed auto policy in the comparison as an independent arm.
         deployed = load_policy(RESULTS / "inst-frontiers-1b-h100.json.gz", report["model"])
@@ -420,7 +566,7 @@ def validate(control, report, sites, args, target):
             args.steps,
             args.confirm,
             seed,
-            exact=True,
+            exact=not args.transform,
             prefix=prefix,
             check_cache=True,
         )
@@ -432,7 +578,7 @@ def validate(control, report, sites, args, target):
                     1,
                     args.confirm,
                     seed + 50000,
-                    exact=True,
+                    exact=not args.transform,
                     prefix=prefix,
                     check_cache=True,
                 )
@@ -440,7 +586,13 @@ def validate(control, report, sites, args, target):
         holdouts.append(rows)
         report.update(holdouts=holdouts, validation_seeds=seeds)
         save(args.output, report)
-    report.update(exact=True, **decision(holdouts, sites, lengths, base, candidate, champion))
+    report.update(**decision(holdouts, sites, lengths, base, candidate, champion))
+    report["exact"] = True
+    if args.transform:
+        report["accuracy"] = {k: accuracy(holdouts, k) for k in sessions}
+        winner = report["selection"]["winner"]
+        report["exact"] = report["accuracy"][winner if winner in sessions else "candidate"]["bitwise"]
+        print("Accuracy", report["accuracy"], flush=True)
     objective, worst = report["selection"]["objective"], report["selection"]["worst"]
     print(
         "Selection",
@@ -464,9 +616,13 @@ def advance(report):
         "ratios",
         "exact",
         "validation_seeds",
+        "accuracy",
         "deployed_ratios",
         "champion_ratios",
         "long_replay",
+        "scope",
+        "fp64",
+        "exploratory_replay",
     )
     previous = {k: report.pop(k) for k in keys if k in report}
     if "selection" in previous:
@@ -490,10 +646,10 @@ def run(args):
         attn_implementation="sdpa",
     ).eval()
     shape = model_shape(model.config.to_dict())
-    base = reference(shape)
+    base = reference(shape, args.transform)
     props = torch.cuda.get_device_properties(0)
     dev = Device(sms=props.multi_processor_count, shared=props.shared_memory_per_multiprocessor)
-    sites = domains(shape, args.capacity, base, points(args.capacity, args.steps), args.steps)
+    sites = domains(shape, args.capacity, base, points(args.capacity, args.steps), args.steps, args.transform)
     config = dict(
         checkpoint=args.model.name,
         model=shape,
@@ -514,8 +670,20 @@ def run(args):
             for s in sites
         ],
     )
+    if args.transform:
+        config["transform"] = True
     if args.resume:
         report = read(args.output)
+        if args.replay_feedback:
+            replay = read(args.replay_feedback)
+            if (
+                "sweep" not in report.get("scope", {})
+                or replay["policy"] != digest(report["candidate"])
+                or replay["steps"] <= args.steps
+                or replay["accuracy"] != accuracy([replay["measurements"]], "selected")
+            ):
+                raise ValueError("Expected a longer replay of the latest layer-region candidate")
+            report["long_replay"] = replay
         counts = [len(s["history"]) for s in report["sites"]]
         if args.extend:
             args.rounds = max(counts) + args.extend
@@ -523,7 +691,9 @@ def run(args):
             args.rounds = max(max(counts), report.get("budget", {}).get("rounds", 0))
         if args.validate_only and any(n != args.rounds for n in counts):
             raise ValueError("Complete all requested rounds before validation")
-        if any(report[k] != v for k, v in config.items()):
+        if bool(report.get("transform")) != args.transform or any(
+            report.get(k) != v for k, v in config.items()
+        ):
             raise ValueError("Checkpoint has incompatible settings")
         if any(len(s["history"]) > args.rounds for s in report["sites"]):
             raise ValueError("Use the same or a larger total round budget")
@@ -531,8 +701,8 @@ def run(args):
         report = dict(**config, sites=[dict(candidates={}, history=[]) for _ in sites])
         if args.reprofile:
             source = read(args.reprofile)
-            for k in ("model", "search", "capacity", "steps"):
-                if source[k] != report[k]:
+            for k in ("model", "search", "capacity", "steps", "transform"):
+                if source.get(k) != report.get(k):
                     raise ValueError("Incompatible reprofile input")
             report["reprofile_source"] = digest(source)
             for old, site in zip(source["sites"], report["sites"], strict=True):
@@ -540,10 +710,11 @@ def run(args):
                     dict(
                         restart=epoch["restart"],
                         candidates={
-                            k: dict(
-                                schedule=old["candidates"][k]["schedule"],
-                                origin=old["candidates"][k]["origin"],
-                            )
+                            k: {
+                                key: v
+                                for key, v in old["candidates"][k].items()
+                                if key in ("schedule", "origin", "recipe", "instructions")
+                            }
                             for k in epoch["new"]
                         },
                     )
@@ -591,6 +762,19 @@ def main():
     p.add_argument("--confirm", type=int, default=11)
     p.add_argument("--trials", type=int, default=2)
     p.add_argument("--resume", action="store_true")
+    p.add_argument(
+        "--transform", action="store_true", help="Rewrite reduction graphs and profile new placements"
+    )
+    p.add_argument(
+        "--replay-feedback", type=Path, help="Incorporate a longer replay of the last region proposal"
+    )
+    layer_mode = p.add_mutually_exclusive_group()
+    layer_mode.add_argument("--scope-regions", action="store_true", help="Use saved layer profiles by length")
+    layer_mode.add_argument(
+        "--scope-layers",
+        action="store_true",
+        help="Profile restricted applications of a saved transformation",
+    )
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--search-only", action="store_true")
     mode.add_argument("--validate-only", action="store_true")
@@ -615,6 +799,10 @@ def main():
         p.error("--extend needs --resume and an active search")
     if args.reprofile and args.resume:
         p.error("Reprofile into a new report or resume an existing one")
+    if args.replay_feedback and not args.scope_regions:
+        p.error("Long replay feedback needs --scope-regions")
+    if (args.scope_layers or args.scope_regions) and not (args.transform and args.validate_only):
+        p.error("Layer search needs --transform --resume --validate-only")
     if args.validate_only and not args.resume:
         p.error("Validation needs --resume")
     if args.output.exists() and not args.resume:

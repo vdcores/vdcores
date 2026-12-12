@@ -317,13 +317,42 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
     return launch(program, plan, 8 * splits, f"{x},{heads},{warps}", lines)
 
 
+def fold_state(width, dst, count, stride, index, outputs, moments, dim):
+    """Two passes over FP32 state. All weights use the same maximum.
+
+    The state has an unnormalized numerator, max in base two, and mass.
+    Clamp the difference when a whole stripe is empty, as in state.cuh.
+    """
+    return f"""
+        {dst}.d=0.f;
+        #pragma unroll
+        for(int u=0;u<{count};++u) {{
+            int i={index}+u*{stride};
+            {dst}.m=max({dst}.m,{moments}[2*i]);
+        }}
+        #pragma unroll
+        for(int u=0;u<{count};++u) {{
+            int i={index}+u*{stride};
+            float scale=flashinfer::math::ptx_exp2(max({moments}[2*i]-{dst}.m,-flashinfer::math::inf));
+            flashinfer::vec_t<float,{width}> x;
+            x.load({outputs}+i*{dim}+lane*{width});
+            {dst}.d+={moments}[2*i+1]*scale;
+            #pragma unroll
+            for(int k=0;k<{width};++k) {dst}.o[k]+=x[k]*scale;
+        }}
+    """
+
+
 def gather(program, plan, splits, stripes):
     owner = dict(plan["ops"])
     dim, _, z, depth = program.geometry
-    start = len(program.graph) - stripes - 3
+    levels = program.frontiers or (stripes,)
+    rows = sum(levels)
+    start = len(program.graph) - rows - 3
     width = dim // 32
-    final = owner[start + stripes]
-    if any(owner[i] != final for i in (start + stripes + 1, start + stripes + 2)):
+    root = start + rows
+    final = owner[root]
+    if any(owner[i] != final for i in (root + 1, root + 2)):
         raise ValueError("Final output needs a contiguous register chain")
     warps = plan["threads"] // 32
     lines = [
@@ -331,7 +360,7 @@ def gather(program, plan, splits, stripes):
         f"""
         [[maybe_unused]] int pos=*p9, lane=threadIdx.x, warp=threadIdx.y, head=blockIdx.x;
         flashinfer::state_t<{width}> st;
-        __shared__ float o[{stripes}][{dim}], md[{stripes}][2];
+        __shared__ float o[{rows}][{dim}], md[{rows}][2];
     """,
     ]
     for n in (4, 8):
@@ -343,7 +372,13 @@ def gather(program, plan, splits, stripes):
                 }}
                 return;
             }}""")
-    if all(owner[start + j] == j for j in range(stripes)) and final == 0 and warps == stripes:
+    if (
+        not program.rescale
+        and len(levels) == 1
+        and all(owner[start + j] == j for j in range(stripes))
+        and final == 0
+        and warps == stripes
+    ):
         lines[1] = lines[1].split("__shared__")[0]
         lines.append(f"""merge_stripes<{splits},{dim},{splits},{stripes}>(st,p7,p8,head);
             if(!warp) normalize<1,32,{dim},32,false>(st,p10,head);""")
@@ -351,16 +386,18 @@ def gather(program, plan, splits, stripes):
         return launch(program, plan, 32, f"32,{warps}", lines)
     tasks = [[j for j in range(stripes) if owner[start + j] == w] for w in range(warps)]
     for k in range(max(map(len, tasks))):
-        rows = [(w, js[k]) for w, js in enumerate(tasks) if k < len(js)]
+        batch = [(w, js[k]) for w, js in enumerate(tasks) if k < len(js)]
         idx = (
             "warp"
-            if len(rows) == warps and all(w == j for w, j in rows)
-            else ":".join([f"warp=={w}?{j}" for w, j in rows] + ["-1"])
+            if len(batch) == warps and all(w == j for w, j in batch)
+            else ":".join([f"warp=={w}?{j}" for w, j in batch] + ["-1"])
         )
-        lines.append(f"""{{
-            int j={idx};
-            if(j>=0) {{
-                flashinfer::state_t<{width}> v;
+        if program.rescale:
+            gather_code = fold_state(
+                width, "v", splits // stripes, stripes, f"head*{splits}+j", "p7", "p8", dim
+            )
+        else:
+            gather_code = f"""
                 #pragma unroll
                 for(int r=0;r<{splits};r+={stripes}) {{
                     int i=head*{splits}+r+j;
@@ -368,21 +405,57 @@ def gather(program, plan, splits, stripes):
                     x.load(p7+i*{dim}+lane*{width});
                     v.merge(x,p8[2*i],p8[2*i+1]);
                 }}
+            """
+        lines.append(f"""{{
+            int j={idx};
+            if(j>=0) {{
+                flashinfer::state_t<{width}> v;
+                {gather_code}
                 v.o.store(o[j]+lane*{width});
                 if(!lane) {{md[j][0]=v.m;md[j][1]=v.d;}}
             }}
         }}""")
-    lines.append(f"""__syncthreads();
-        if(warp=={final}) {{
-            st.o.load(o[0]+lane*{width}); st.m=md[0][0]; st.d=md[0][1];
+    # Each level owns distinct scratch so early writes cannot clobber
+    # another warp's inputs. Owners may run several independent folds.
+    offset = 0
+    for n, next_n in zip(levels[:-1], levels[1:], strict=True):
+        lines.append("__syncthreads();")
+        fan = n // next_n
+        for j in range(next_n):
+            dst = offset + n + j
+            op = start + dst
+            src = offset + j * fan
+            if program.graph[op].inputs != tuple(range(start + src, start + src + fan)):
+                raise ValueError("Reduction operands differ from their bound frontier")
+            lines.append(f"""if(warp=={owner[op]}) {{
+                flashinfer::state_t<{width}> u;
+                u.o.load(o[{src}]+lane*{width}); u.m=md[{src}][0]; u.d=md[{src}][1];
+                #pragma unroll
+                for(int j={src + 1};j<{src + fan};++j) {{
+                    flashinfer::vec_t<float,{width}> v; v.load(o[j]+lane*{width});
+                    u.merge(v,md[j][0],md[j][1]);
+                }}
+                u.o.store(o[{dst}]+lane*{width});
+                if(!lane) {{md[{dst}][0]=u.m;md[{dst}][1]=u.d;}}
+            }}""")
+        offset += n
+    if program.rescale:
+        root_code = fold_state(width, "st", levels[-1], 1, offset, "(&o[0][0])", "(&md[0][0])", dim)
+    else:
+        root_code = f"""
+            st.o.load(o[{offset}]+lane*{width}); st.m=md[{offset}][0]; st.d=md[{offset}][1];
             #pragma unroll
-            for(int j=1;j<{stripes};++j) {{
+            for(int j={offset + 1};j<{rows};++j) {{
                 flashinfer::vec_t<float,{width}> v; v.load(o[j]+lane*{width});
                 st.merge(v,md[j][0],md[j][1]);
             }}
+        """
+    lines.append(f"""__syncthreads();
+        if(warp=={final}) {{
+            {root_code}
             normalize<1,32,{dim},32,false>(st,p10,head);
         }}""")
-    plan.update(shared_bytes=stripes * (dim + 2) * 4)
+    plan.update(shared_bytes=rows * (dim + 2) * 4)
     return launch(program, plan, 32, f"32,{warps}", lines)
 
 
@@ -396,7 +469,7 @@ def lower(program, layout, choice):
     ):
         raise ValueError("Unknown or invalid stream implementation")
     a, b = layout["macros"]
-    cut = len(program.graph) - program.extent[2] - 3
+    cut = len(program.graph) - sum(program.frontiers or (program.extent[2],)) - 3
     if [i for i, _ in a["ops"]] != list(range(cut)) or [i for i, _ in b["ops"]] != list(
         range(cut, len(program.graph))
     ):
@@ -417,7 +490,7 @@ def lower(program, layout, choice):
         if choice.get("local_async")
         else ["transaction completion", "slot retirement", "CTA reduction"]
     )
-    b["sync"] = ["CTA reduction"]
+    b["sync"] = ["CTA reduction"] * (len(program.frontiers) or 1)
     resources = contracts(program)
     for edge in layout["edges"]:
         src = edge["src"]
@@ -549,9 +622,34 @@ def contracts(program, bulk=True):
                 space="shared" if bulk else "register",
             )
         )
+    for index in range(len(v), len(program.graph) - 2):
+        n = len(program.graph[index].inputs)
+        shared = bulk and index < len(program.graph) - 3
+        v.append(
+            V(
+                (partial,) * n,
+                partial,
+                (("fp32", 7 * n), ("sfu", 4 * n)),
+                24 * n,
+                24,
+                shared=partial_bytes if shared else 0,
+                space="shared" if shared else "register",
+            )
+        )
     v += [
-        V((partial,) * stripes, partial, (("fp32", 7 * stripes), ("sfu", 4 * stripes)), 24 * stripes, 24),
         V((partial,), f"bf16[{dim // 32}]", (("sfu", 4), ("fp32", 3)), 19, 6),
         V((f"bf16[{dim // 32}]",), "", (("ldst", 1),), 8, 2, space="global", traffic=2 * dim),
     ]
+    if program.rescale:
+        # Intermediate levels keep the paired FlashInfer fold. Only the
+        # leaves and final combine use independent rescaling.
+        first = len(v) - 3 - sum(program.frontiers)
+        for i in [*range(first, first + stripes), len(v) - 3]:
+            n = splits // stripes if i < first + stripes else program.frontiers[-1]
+            v[i] = replace(
+                v[i],
+                service=(("fp32", (dim // 32 + 2) * n), ("sfu", n), ("ldst", 3 * n)),
+                registers=24 + 2 * n,
+                latency=(340 if i < first + stripes else 32) + 8 * n,
+            )
     return v

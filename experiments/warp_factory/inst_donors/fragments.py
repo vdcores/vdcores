@@ -260,12 +260,12 @@ def vector_program(capacity, region, dim):
     from inst_donors.streams import lower
 
     x, y, z, t, splits, stripes = (region[k] for k in ("x", "y", "z", "t", "splits", "merge_warps"))
-    if (dim, x, y, z, t) == (64, 8, 4, 4, 8):
+    if (dim, x, y, z, t) == (64, 8, 4, 4, 8) and not region.get("radix") and not region.get("rescale"):
         return gqa(capacity, splits, stripes)
-    if (dim, x, y, z, t) not in ((128, 16, 4, 2, 16), (64, 16, 4, 8, 8)):
-        raise ValueError("Unsupported vector fragment geometry")
-    if min(capacity, splits, stripes) < 1 or splits % stripes:
-        raise ValueError("Invalid state reduction geometry")
+    from inst_reduction import Reduction
+
+    reduction = Reduction(z, t, splits, stripes, region.get("radix", 0), region.get("rescale", False))
+    reduction.bind(region, dim, capacity)
     span = z * t * splits
     p = Program(
         ["BF*"] * 7 + ["float*", "float*", "const int*", "BF*"],
@@ -273,6 +273,8 @@ def vector_program(capacity, region, dim):
         steps=(capacity + span - 1) // span,
         extent=(capacity, splits, stripes),
         geometry=(dim, x, z, t),
+        frontiers=reduction.levels(),
+        rescale=reduction.rescale,
         specialize=lower,
     )
     width = dim // x
@@ -288,10 +290,24 @@ def vector_program(capacity, region, dim):
     total = p.add("state.reduce", parts, "float", (width + 2) * (x * y // 32), None, cadence="last")
     done = p.add("state.write", [total], "float", 0, None, cadence="last")
     pieces = [
-        p.add("state.gather", [], "float", dim // 32 + 2, None, grid_after=(done,), blocks=32)
+        p.add(
+            "state.gather.rescale" if p.rescale else "state.gather",
+            [],
+            "float",
+            dim // 32 + 2,
+            None,
+            grid_after=(done,),
+            blocks=32,
+        )
         for _ in range(stripes)
     ]
-    agg = p.add("state.merge", pieces, "float", dim // 32 + 2, None, blocks=32)
+    root = len(p.graph) + sum(p.frontiers[1:])
+
+    def merge(operands):
+        name = "state.merge.rescale" if p.rescale and len(p.graph) == root else "state.merge"
+        return p.add(name, operands, "float", dim // 32 + 2, None, blocks=32)
+
+    agg = reduction.fold(pieces, merge)
     norm = p.add("state.normalize", [agg], "BF", dim // 32, None, blocks=32)
     p.add("write", [norm], "BF", 0, None, blocks=32)
     return p
@@ -336,7 +352,16 @@ def bind(ir, capacity, region):
 def install(plan, binding, region):
     """Splice by SSA outputs. Only the two external handoffs survive the splice."""
     program, sites = binding
-    schedule = region["mapping"]
+    prefix = region["mapping"].get("prefix")
+    original = {}
+    count = 0
+    if prefix:
+        count = prefix["layers"]
+        if type(count) is not int or not 0 < count < len(sites):
+            raise ValueError("Layer cut must be inside the decoder")
+        original = prefix["region"]
+        if "mapping" in original:
+            reference = vector_program(plan["context"], original, plan["model"]["head_dim"])
     old = plan["macros"]
     owner = {v: i for i, m in enumerate(old) for op in m["insts"] for v in op["outputs"]}
     spans = {}
@@ -350,37 +375,40 @@ def install(plan, binding, region):
             raise ValueError("The surrounding decoder needs a different external fragment ABI")
         spans[a] = b, inputs, outputs, partials
     expanded, translated, replaced = [], {}, set()
+    protected = set(sorted(spans)[:count])
     i = 0
     while i < len(old):
         m = old[i]
         start = len(expanded)
-        if i in spans:
+        if i in spans and (i not in protected or "mapping" in original):
+            selected, body = (original, reference) if i in protected else (region, program)
+            mapping = selected["mapping"]
             end, inputs, outputs, partials = spans[i]
             if old[end]["attrs"].get("out_layout", "row") != "row":
                 raise ValueError("Expected a row-major interface to the following consumer")
             scratch = f"$fragments.{start}"
             ports = [*inputs, *outputs[:2], *partials, "decode.position", outputs[-1]]
             groups, size, layout = stages(
-                program,
-                schedule,
+                body,
+                mapping,
                 ports,
                 scratch,
                 acquire=m["attrs"].get("acquire", False),
                 trigger=old[end]["attrs"].get("trigger", False),
             )
             for name in partials:
-                plan["values"][name]["shape"][2] = region["splits"]
+                plan["values"][name]["shape"][2] = selected["splits"]
             if size:
                 plan["values"][scratch] = value([size // 4], "i32")
             for j, group in enumerate(groups):
                 group["state_inputs"] = group["ports"]
                 if j:
-                    group["incoming"] = [{"source": start + j - 1, "transport": schedule["links"][j - 1]}]
+                    group["incoming"] = [{"source": start + j - 1, "transport": mapping["links"][j - 1]}]
             groups[0]["inputs"] = inputs
             groups[-1]["outputs"] = outputs
             groups[-1]["partials"] = partials
             groups[-1]["attrs"]["neutral_partials"] = True
-            plan["fragment_layout"] = layout
+            plan["prefix_layout" if i in protected else "fragment_layout"] = layout
             replaced.update(range(i, end + 1))
         else:
             end, groups = i, [m]

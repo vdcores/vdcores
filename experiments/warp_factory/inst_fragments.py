@@ -23,6 +23,8 @@ class Program:
     extent: tuple = ()
     specialize: object = None
     geometry: tuple = ()
+    frontiers: tuple = ()
+    rescale: bool = False
 
     def add(
         self,

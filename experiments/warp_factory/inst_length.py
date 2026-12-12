@@ -129,6 +129,12 @@ def compile_regions(model, capacity, policy):
             if rem or y < 1 or (model["heads"]//model["kv_heads"]) % y:
                 raise ValueError("Consumer warps must own whole head groups")
             r["y"] = y
+        mapping = r.get("mapping", {})
+        if "reduction" in mapping:
+            from inst_reduction import Reduction
+            if dispatch != "graph" or "execution" not in mapping:
+                raise ValueError("A rewritten reduction needs its own vectorized graph body")
+            r = Reduction(**mapping["reduction"]).bind(r, model["head_dim"], capacity)
         if regions:
             p = regions[-1]
             if dispatch == "kernel" and block_shape(p) != block_shape(r):

@@ -90,6 +90,44 @@ Read `evidence` for the loop graph and consumer cycles, `trials` for the signal 
 
 [Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
 
+### Rewrite reductions and profile their placements
+
+Use the full 131,072-position cache on an H100. Set `SNAPSHOT` to the local BF16 checkpoint and `tag` to `1b` or `8b`. Keep the default `inst-range` archives in place as the controls. The following resumes the transformed population, adds two epochs, and validates the new winner. For a cold start omit the copy, use a new output path and replace `--resume --extend 2` with `--rounds 7`.
+
+```bash
+W=experiments/warp_factory
+D=.agentlog/transform
+mkdir -p "$D"
+report=$D/$tag.json.gz
+if [ ! -e "$report" ]; then cp "$W/results/inst-reduction-$tag-h100.json.gz" "$report"; fi
+python "$W/inst_reduction_check.py"
+tune=(python "$W/inst_range_tune.py" --model "$SNAPSHOT" --transform --width 8
+      --jobs 6 --repeats 3 --confirm 9 --output "$report")
+na run "${tune[@]}" --resume --extend 2 --validate-every 2
+python "$W/inst_range_check.py" --report "$report"
+```
+
+When a changed order misses the accuracy gate, rerun `na run "${tune[@]}" --resume --validate-only` to profile alternative reductions on failed prompts. To restrict the transformation to later layers, append `--scope-layers` to that command. After that sweep, repeat with `--scope-regions` in its place to choose the layer cut by context length. Each pass validates the assembled decoder on fresh prompts. For a compiler change, use `--reprofile "$report"` and a separate output file without `--resume` to keep the graphs and discard timings.
+
+```sh
+na run python "$W/inst_reduction_check.py" --report "$report" --output "$D/$tag-fp64.json"
+na run python "$W/inst_range_check.py" --report "$report" --model "$SNAPSHOT" \
+    --candidate -1 --output "$D/$tag-long.json"
+```
+
+Repeat `--scope-regions` after a failed four-step validation to shrink the transformation near a numerical miss or delay an expensive new switch. Feed the saved long replay back with `--scope-regions --replay-feedback "$D/$tag-long.json"` alongside `--transform --resume --validate-only`. The next search backs off failed depths or bisects between measured passing and failing depths. For a final check without another search, run `python "$W/inst_range_check.py" --report "$report" --include-replay "$D/$tag-long.json" --output "$D/$tag-checked.json.gz"`. A failed long check vetoes a short-trial win in that output.
+
+The replay command times 32 decode steps and checks common-token logits, appended state and free-running IDs. Omit `--candidate` to replay the selection, including fallback. Use `--candidate 0` for the first proposal. Adding `--export "$D/experimental.json.gz"` to a candidate check writes a profile for `generate.py --kv-policy` that bypasses the selection gate and can change output. Keep experimental exports separate from deployed profiles.
+
+In the checked-in 1B archive, candidate 6 passes the accuracy screens and falls short of the promotion margin. To try that six-layer experiment explicitly, choose a new export path and run the following commands.
+
+```sh
+python "$W/inst_range_check.py" --report "$W/results/inst-reduction-1b-h100.json.gz" \
+    --candidate 6 --export "$D/six.json.gz"
+na run python app/python/warp_factory/generate.py --model "$LLAMA1B" \
+    --kv-policy "$D/six.json.gz" --timings --ignore-eos -N 33 - < prompt.txt
+```
+
 ### Continue the search over the full KV window
 
 Use a separate file for each model. The H100 archives include all measured placements, compiled footprints, timing samples and the selected policy. Set `LLAMA1B` and `LLAMA8B` to the matching local BF16 snapshot directories. This example continues each search for four epochs, with a validation every two epochs.

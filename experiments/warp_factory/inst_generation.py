@@ -169,6 +169,10 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
         regions = regions[:1]
     if binding is not None:
         install(plan, binding, active[0])
+        # Layers outside a rewrite may still use an ordinary donor layout.
+        prefix = active[0]["mapping"].get("prefix")
+        if prefix:
+            regions = [prefix["region"]]
     for m in plan["macros"]:
         k, attrs = m["kind"], m["attrs"]
         if k in ("attn_chunk", "attn_merge", "ready_group"):
@@ -298,10 +302,15 @@ class GenerationSession:
         # Unwritten slots start neutral. Region transitions that shrink the
         # active prefix use an exact merge until all reused slots are live.
         neutral = [m for m in plan["macros"] if m["attrs"].get("neutral_partials")]
-        if neutral:
+        # Layer-scoped rewrites can have different numbers of live splits.
+        batches = {}
+        for m in neutral:
+            names = m.get("partials", m["inputs"])[:2]
+            key = tuple(tuple(plan["values"][n]["shape"]) for n in names)
+            batches.setdefault(key, []).append(names)
+        for batch in batches.values():
             buffers = []
-            for operand in (0, 1):
-                names = [m.get("partials", m["inputs"])[operand] for m in neutral]
+            for names in zip(*batch, strict=True):
                 shape = plan["values"][names[0]]["shape"]
                 storage = torch.empty((len(names), *shape), device=self.device, dtype=torch.float32)
                 buffers.append(storage)

@@ -44,6 +44,25 @@ The earlier synchronous-layout baseline used the following connection timings. O
 
 This separate connection test uses CUDA events, 16,384 KV capacity, 32 steps, two warmups and nine shuffled rounds. The queue reduced launches to 83 and 227 respectively. PDL won on 1B and CUDA on 8B at all eight measured prefixes. IDs, final logits and appended KV matched bit for bit within each model across all three connections. The queue remains an explicit option. [Connection benchmark](../../tests/script/warp_generation_attention.py)
 
+### Transforming warp reductions
+
+[Reduction](../../experiments/warp_factory/inst_reduction.py) specifies the independent scan states, tile depth, split count, number of independent gathers, tree fan-in and FP32 fold. Changing four gathers to eight creates four more instructions. Their operands and costs are rebuilt before allocating physical warps. [Graph search](../../experiments/warp_factory/inst_reduction_search.py) transfers placement choices between graphs, then refines ownership with the ordinary population search on matching graphs. It mixes estimates of occupancy waves and steady-state work with novel geometries and measured winners. The current vector binding retains the head lane layout and two grids. Equal stripe lengths and uniform fan-in within each level are required.
+
+[Layer and length selection](../../experiments/warp_factory/inst_reduction_policy.py) can preserve an early layer prefix, narrow a failing rewrite and move expensive switches to existing boundaries. Each layer group gets partial buffers sized for its own split count. Exposure to FP32 rounding grows across layers and decode steps. Test the same input IDs before comparing free-running continuations. A standalone FP64 check cannot establish decoder equivalence.
+
+The H100 [1B](../../experiments/warp_factory/results/inst-reduction-1b-h100.json.gz) and [8B](../../experiments/warp_factory/results/inst-reduction-8b-h100.json.gz) archives contain 56 and 40 measured placements respectively across 46 and 32 reduction specifications. Both tested 4, 8, 16 and 32 independent gathers and intermediate fan-ins of 2, 4 and 8. Controls are the deployed full-window policies below. Gains are reductions in full decoder ms/token, excluding prefill. Each grid mean weights 23 lengths equally. Four-step holdouts include transitions and intermediate lengths. The separate 32-step tests use a different length grid and fresh prompts.
+
+| Candidate | Four-step grid mean | 16,384 cached | 65,536 cached | 131,068 cached | Worst relative logit MAE over 32-step tests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1B, all layers above 11,263 cached | 0.60% | 1.78% | 1.22% | 1.11% | 2.85% |
+| 1B, last six layers from 12,288 cached | 0.17% | 0.59% | 0.51% | 0.41% | 2.31% |
+| 1B, last eight layers for 14,336–40,959 cached, six elsewhere from 12,288 | 0.26% | 0.80% | 0.54% | 0.42% | 2.91% |
+| 8B, final length-dependent layer selection | 0.31% | 0.28% | 0.33% | 0.34% | 3.55% |
+
+The fastest 1B dispatch used 80 splits instead of 160, with 16 independent gathers and a common maximum. The 8B proposals used 48 or 64 splits and 16 gathers. Both retained PDL between the grids. Alternatives passed isolated BF16 versus FP64 checks on the tested states. The six-layer 1B proposal passed both accuracy checks and missed the 0.20% mean speed threshold. Its four-step runs matched 424 of 426 teacher-forced choices and 420 free-running tokens. The last 1B proposal matched all 544 free-running tokens in its long replay while exceeding the logit bound. The 8B proposal matched 571 of 576 teacher-forced choices and 495 free-running tokens. Both archives retain the prior policy in `selection.policy`.
+
+[Reproduce or extend the search](../workflows/warp-inst-validation.md#rewrite-reductions-and-profile-their-placements). Promotion requires a mean latency ratio below 0.998 and no measured multi-step regression above 1%. For changed arithmetic, first-step attention relative MAE must be below 0.1%, per-step logit relative MAE below 2.5%, per-layer appended K/V relative MAE below 10%, and teacher-forced top-1 agreement at least 99%. The first layer's new K/V rows must match exactly. These are screening criteria for this experiment. They do not establish language quality.
+
 ### Resource search across the full KV window
 
 The default 131,072-position cache uses the [1B](../../experiments/warp_factory/results/inst-range-1b-h100.json.gz) and [8B](../../experiments/warp_factory/results/inst-range-8b-h100.json.gz) reports with automatic attention connections. Smaller capacities and explicit link experiments retain the earlier policies. A conditional decode request that fits one region reuses that body's WHILE graph. A request crossing a switch uses the full graph. Neither path needs a graph for each output length.

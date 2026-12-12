@@ -27,6 +27,15 @@ from inst_range_tune import (
     reference,
     segments,
 )
+from inst_reduction_policy import (
+    accuracy,
+    champion_policy,
+    safe,
+    scope_choice,
+    scope_regions,
+    scoped_policy,
+)
+from inst_reduction_search import program_for, propose_graphs
 from inst_resource_tune import model_sessions
 from inst_resources import Device, folded
 from transformers import AutoModelForCausalLM
@@ -101,18 +110,53 @@ def checks():
     assert select(0.95, 0.95) == "champ"
     assert select(1.011, 0.99) == "champ"
     assert select(0.95, 0.97) == "new"
+    numerical = dict(qualified=True, max_logits=0.01, max_kv=0.01, top1_equal=99, steps=100)
+    assert safe(numerical)
+    assert not safe(dict(numerical, max_logits=0.025))
+    assert not safe(dict(numerical, top1_equal=98))
+    assert not safe(dict(numerical, max_kv=0.1))
+
+    def row(bad=False):
+        names = ["4", "8"]
+        exact = dict(bitwise=True, max_logits=0.0, max_kv=0.0, top1_equal=4, tokens_equal=4, steps=4)
+        return dict(
+            median_ms={"incumbent": 1, "4": 0.95, "8": 0.97},
+            relative_mae=dict.fromkeys(names, 0.0),
+            attention_mae=dict.fromkeys(names, 0.0),
+            forced={"4": dict(exact, max_logits=0.03 if bad else 0.0), "8": exact},
+        )
+
+    # Prompt-specific counterexamples enter the accuracy guard only. Reloaded
+    # JSON keys are strings even if the live training grid used integers.
+    assert scope_choice([{1: row(), 3: row()}, {"1": row()}], [1]) == 4
+    assert scope_choice([{1: row(), 3: row(True)}, {"1": row()}], [1]) == 8
+    old, trial = dict(name="base"), dict(name="changed")
+    selection = dict(winner="candidate", policy=trial)
+    rejected = dict(policy=digest(trial), accuracy=dict(numerical, max_logits=0.03))
+    apply_replay(selection, trial, old, dict(rejected, policy=digest(old)))
+    assert selection["policy"] == trial
+    apply_replay(selection, trial, old, rejected)
+    assert selection == dict(winner="incumbent", policy=old)
     print("Restart, novelty, independent winners and ownership checks passed")
 
 
 def audit(path):
     report = read(path)
     shape, cap = report["model"], report["capacity"]
-    base = reference(shape)
+    transform = report.get("transform", False)
+    base = reference(shape, transform)
     steps = report["steps"]
-    sites = domains(shape, cap, base, points(cap, steps), steps)
+    sites = domains(shape, cap, base, points(cap, steps), steps, transform)
     selected = load_policy(path, shape)
-    if "long_replay" in report:
-        assert report["long_replay"]["exact"] and report["long_replay"]["policy"] == digest(selected)
+    for field in ("long_replay", "exploratory_replay"):
+        if field not in report:
+            continue
+        replay = report[field]
+        assert replay["policy"] == digest(policy_for(report, replay.get("candidate_index")))
+        if transform:
+            assert replay["accuracy"] == accuracy([replay["measurements"]], "selected")
+        else:
+            assert replay["exact"]
     decisions = []
     for site, state in zip(sites, report["sites"], strict=True):
         tried = [k for epoch in state["history"] for k in epoch["new"]]
@@ -120,35 +164,56 @@ def audit(path):
         program = vector_program(cap, site["region"], shape["head_dim"])
         # A completed archive must also support another search epoch.
         span = site["region"]["splits"] * site["region"]["z"] * site["region"]["t"]
-        upcoming, _ = propose(
-            program.graph,
-            contracts(program),
-            [program.blocks, 32],
-            [min(5, max(site["lengths"]) // span + 1), 1],
-            max_depth(program),
-            Device(**report["device"]),
-            state,
-            report["seed"] + len(state["history"]) * 100 + len(decisions),
-            report["budget"]["width"],
-        )
+        seed = report["seed"] + len(state["history"]) * 100 + len(decisions)
+        if transform:
+            upcoming, _ = propose_graphs(
+                site, shape["head_dim"], state, Device(**report["device"]), seed, report["budget"]["width"]
+            )
+        else:
+            upcoming, _ = propose(
+                program.graph,
+                contracts(program),
+                [program.blocks, 32],
+                [min(5, max(site["lengths"]) // span + 1), 1],
+                max_depth(program),
+                Device(**report["device"]),
+                state,
+                seed,
+                report["budget"]["width"],
+            )
         assert upcoming and not set(upcoming).intersection(tried)
         for new in upcoming.values():
+            if transform:
+                program = program_for(site, cap, shape["head_dim"], new["schedule"])
             stages(program, new["schedule"], [], None)
         for k, v in state["candidates"].items():
             d = v["schedule"]
+            if transform:
+                program = program_for(site, cap, shape["head_dim"], d)
+                assert len(program.graph) == v["instructions"]
             assert digest(d)[:12] == k
             _, _, plan = stages(program, d, [], None)
             for actual, g in zip(v["compiled"], plan["macros"], strict=True):
                 assert actual["threads"] == g["threads"]
                 assert actual["shared"] >= g["shared_bytes"]
         decisions.append(segments(site, state))
-    assert dispatch(base, sites, report["sites"], decisions) == report["candidate"]
-    assert report["exact"] and "1" in report["ratios"] and str(cap - 1) in report["ratios"]
+    if "scope" in report:
+        scope = report["scope"]
+        if "sweep" in scope:
+            assert scope_regions(report, scope["sweep"]) == scope
+        else:
+            assert scope_choice(scope["samples"], sites[0]["lengths"]) == scope["layers"]
+        assert scoped_policy(report, scope["source"], scope["layers"]) == report["candidate"]
+    else:
+        assert dispatch(base, sites, report["sites"], decisions) == report["candidate"]
+    assert (report["exact"] or transform) and "1" in report["ratios"] and str(cap - 1) in report["ratios"]
     trials = [{int(n): row for n, row in trial.items()} for trial in report["holdouts"]]
     assert len(trials) == len(set(report["validation_seeds"]))
     lengths = [n for n in trials[0] if n <= cap - steps]
-    champion = report["previous"][-1]["selection"]["policy"] if report.get("previous") else base
+    champion = champion_policy(report)
     verified = decision(trials, sites, lengths, base, report["candidate"], champion)
+    if transform and "long_replay" in report:
+        apply_replay(verified["selection"], report["candidate"], base, report["long_replay"])
     assert verified["selection"] == report["selection"]
     assert all(
         {str(n): v for n, v in ratios.items()} == report[key]
@@ -156,10 +221,23 @@ def audit(path):
         if key != "selection"
     )
     arm = "candidate" if selected == report["candidate"] else verified["selection"]["winner"]
+    if transform:
+        assert report["accuracy"][arm] == accuracy(trials, arm)
+        assert report["exact"] == report["accuracy"][arm]["bitwise"]
     relative = compare(trials, arm, "incumbent")
     mean = statistics.mean(relative[n] for s in sites for n in s["lengths"])
     print(f"Selected {arm}, mean reduction {1 - mean:.2%}, worst change {max(relative.values()) - 1:+.2%}")
-    _, regions = compile_regions(shape, cap, selected)
+    count = check_positions(shape, cap, selected)
+    if selected != report["candidate"]:
+        assert check_positions(shape, cap, report["candidate"]) == count
+    print(
+        shape["layers"], "layers,", count, "positions,", len(report["ratios"]), "measured lengths", flush=True
+    )
+    return report
+
+
+def check_positions(shape, cap, policy):
+    _, regions = compile_regions(shape, cap, policy)
     ends = [r["start"] - 1 for r in regions[1:]] + [cap]
     assert regions[0]["start"] == 1 and ends == sorted(set(ends))
     # Check every legal cursor including the exclusive endpoints. A
@@ -174,20 +252,41 @@ def audit(path):
             if end < cap:
                 assert GenerationSession._decode_loop(session, start, end + 1) == -1
         count = end
-    print(
-        shape["layers"],
-        "layers,",
-        count,
-        "positions,",
-        len(report["ratios"]),
-        "measured lengths",
-        flush=True,
-    )
-    return report
+    return count
+
+
+def apply_replay(selection, candidate, control, replay):
+    """A failed long check vetoes promotion of the same short-trial policy."""
+    if (
+        replay["policy"] == digest(candidate)
+        and selection["policy"] == candidate
+        and not safe(replay["accuracy"])
+    ):
+        selection.update(winner="incumbent", policy=control)
+
+
+def include_replay(report, replay):
+    if (
+        not report.get("transform")
+        or replay["policy"] != digest(report["candidate"])
+        or replay["steps"] <= report["steps"]
+        or accuracy([replay["measurements"]], "selected") != replay["accuracy"]
+    ):
+        raise ValueError("Expected a longer replay of the current transformed candidate")
+    report["long_replay"] = dict(replay, candidate_index=-1)
+    apply_replay(report["selection"], report["candidate"], report["control"], replay)
+    winner = report["selection"]["winner"]
+    report["exact"] = report["accuracy"][winner if winner in report["accuracy"] else "candidate"]["bitwise"]
+
+
+def policy_for(report, index):
+    if index is None:
+        return report["selection"]["policy"]
+    return [*report.get("previous", []), report][index]["candidate"]
 
 
 @torch.inference_mode()
-def longer(report, path, output):
+def longer(report, path, output, index):
     model = AutoModelForCausalLM.from_pretrained(
         path, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
@@ -195,9 +294,10 @@ def longer(report, path, output):
         raise ValueError("Wrong model")
     cap = report["capacity"]
     old = model_sessions(model, cap, report["control"])
-    policy = report["selection"]["policy"]
+    policy = policy_for(report, index)
     sessions = {"incumbent": old, "selected": variant(old, policy)}
-    if report["model"]["head_dim"] == 64:
+    transform = report.get("transform", False)
+    if report["model"]["head_dim"] == 64 and not transform:
         sessions["deployed"] = model_sessions(
             model,
             cap,
@@ -223,13 +323,17 @@ def longer(report, path, output):
     }
     lengths.update(end - steps // 2 for end, _, _ in sessions["selected"]._bodies[:-1])
     lengths = sorted(n for n in lengths if 0 < n <= cap - steps)
-    seed = report["seed"] + 2000000
-    rows = measure(sessions, lengths, steps, 7, seed, exact=True, check_cache=True)
+    seed = report["seed"] + 2000000 + sum("long_replay" in v for v in report.get("previous", []))
+    rows = measure(sessions, lengths, steps, 7, seed, exact=not transform, check_cache=True)
     ratios = [row["median_ms"]["selected"] / row["median_ms"]["incumbent"] for row in rows.values()]
-    save(
-        output,
-        dict(seed=seed, steps=steps, measurements=rows, exact=True, policy=digest(policy)),
+    result = dict(
+        seed=seed, steps=steps, measurements=rows, exact=True, policy=digest(policy), candidate_index=index
     )
+    if transform:
+        result["accuracy"] = accuracy([rows], "selected")
+        result["exact"] = result["accuracy"]["bitwise"]
+        print("Accuracy", result["accuracy"])
+    save(output, result)
     print("Mean ratio", statistics.mean(ratios))
 
 
@@ -238,11 +342,45 @@ if __name__ == "__main__":
     parser.add_argument("--report", type=Path)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--candidate", type=int, help="Replay an experimental dispatch (0 first, -1 latest)")
+    parser.add_argument(
+        "--include-replay", type=Path, help="Recheck promotion with saved candidate replay data"
+    )
+    parser.add_argument("--export", type=Path, help="Write an explicitly experimental KV profile")
     args = parser.parse_args()
+    if args.export and (args.candidate is None or args.export.exists()):
+        parser.error("Export needs --candidate and a new output file")
+    if args.candidate is not None and not args.report:
+        parser.error("Choose a --report to inspect")
+    if args.include_replay and (
+        not args.report or args.model or args.export or not args.output or args.output.exists()
+    ):
+        parser.error(
+            "Attach a replay to --report with a new --output, separately from measurement and export"
+        )
     checks()
     if args.report:
         report = audit(args.report)
+    if args.include_replay:
+        include_replay(report, read(args.include_replay))
+        save(args.output, report)
+        print("After long replay", report["selection"]["winner"])
+    if args.export:
+        policy = policy_for(report, args.candidate)
+        save(
+            args.export,
+            dict(
+                model=report["model"],
+                capacity=report["capacity"],
+                catalog=report["catalog"],
+                experimental=True,
+                source=digest(report),
+                candidate_index=args.candidate,
+                selection=dict(policy=policy),
+            ),
+        )
+        print("Experimental profile. This bypasses validation and can change generated tokens.")
     if args.model:
         if not args.report or not args.output or args.output == args.report:
             parser.error("Replay needs --report and a separate --output")
-        longer(report, args.model, args.output)
+        longer(report, args.model, args.output, args.candidate)
