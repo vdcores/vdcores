@@ -9,18 +9,19 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "experiments/warp_factory"))
-from inst_generation import GenerationSession, TOKEN_LINKS
+from inst_generation import ATTENTION_LINKS, GenerationSession, TOKEN_LINKS
 
 
 class TextGenerator:
     """Load once, then run requests of different lengths on the same session."""
 
-    def __init__(self, model, *, max_context=None, token_link="auto", kv_policy="auto"):
+    def __init__(self, model, *, max_context=None, token_link="auto", kv_policy="auto", attention_link="auto"):
         self.tokenizer = AutoTokenizer.from_pretrained(model)
         self.model_name = model
         self.max_context = max_context
         self.token_link = token_link
         self.kv_policy = kv_policy
+        self.attention_link = attention_link
         self.session = None
 
     def _prepare(self):
@@ -32,7 +33,7 @@ class TextGenerator:
         eos.add(self.tokenizer.eos_token_id)
         eos.discard(None)
         self.session = GenerationSession(model, self.max_context, eos_token_ids=eos, token_link=self.token_link,
-                                         kv_policy=self.kv_policy)
+                                         kv_policy=self.kv_policy, attention_link=self.attention_link)
         self.has_eos = bool(eos)
 
     def generate(self, prompt, *, max_new_tokens=None, ignore_eos=False, chat=False, timings=False):
@@ -100,6 +101,8 @@ def main():
     parser.add_argument("--max-context", type=int, help="KV positions to reserve (default: model context window)")
     parser.add_argument("--kv-policy", default="auto",
                         help="Live KV layout name, a tuned JSON profile or auto for the measured H100 schedule")
+    parser.add_argument("--attention-link", choices=ATTENTION_LINKS, default="auto",
+                        help="Select the attention handoffs independently of the sampler and dense connections")
     parser.add_argument("--token-link", choices=TOKEN_LINKS, default="auto",
                         help="Sampler to next embedding connection. Atomic requires a standalone embedding (1B).")
     parser.add_argument("-N", "--max-new-tokens", type=int,
@@ -114,7 +117,7 @@ def main():
         parser.error("--max-context must be positive")
     text = sys.stdin.read() if args.prompt == "-" else args.prompt
     generator = TextGenerator(args.model, max_context=args.max_context, token_link=args.token_link,
-                              kv_policy=args.kv_policy)
+                              kv_policy=args.kv_policy, attention_link=args.attention_link)
     try:
         print(generator.generate(text, max_new_tokens=args.max_new_tokens, ignore_eos=args.ignore_eos,
                                  chat=args.chat, timings=args.timings))

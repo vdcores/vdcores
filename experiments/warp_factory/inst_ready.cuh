@@ -30,9 +30,9 @@ struct Queues {
         }
         return -1;
     }
-    __device__ int claim_root() {
+    __device__ int claim_root(int active) {
         unsigned ticket = Atomic(seed).fetch_add(1, cuda::memory_order_relaxed);
-        if (ticket >= Roots * Tasks) return -1;
+        if (ticket >= Roots * active) return -1;
         return int(ticket % Roots) * Tasks + int(ticket / Roots);
     }
     // The compiler can assign a home FIFO and producer preference by physical SM.
@@ -40,7 +40,7 @@ struct Queues {
     // A worker that publishes new work returns here, guaranteeing progress
     // even when only one CTA is resident and no other worker is polling.
     template<bool HomeBySM, int ProducerSMs>
-    __device__ int next() {
+    __device__ int next(int active=Tasks) {
         static_assert(ProducerSMs >= 0 && ProducerSMs <= Banks);
         unsigned sm = 0;
         if constexpr (HomeBySM || ProducerSMs > 0) {
@@ -49,7 +49,7 @@ struct Queues {
         int bank = (HomeBySM ? sm : blockIdx.x) % Banks;
         bool prefer_root = ProducerSMs > 0 && sm % Banks < ProducerSMs;
         if (prefer_root) {
-            int root = claim_root();
+            int root = claim_root(active);
             if (root >= 0) return root;
         }
 #pragma unroll
@@ -60,7 +60,7 @@ struct Queues {
                 if(t>=0) return (s+Roots-1)*Tasks+t;
             }
         }
-        return prefer_root ? -1 : claim_root();
+        return prefer_root ? -1 : claim_root(active);
     }
 };
 

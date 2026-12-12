@@ -6,6 +6,34 @@ The text app captures once at the first request and keeps the decoder, graph exe
 
 Transformers prefill writes directly into the KV allocation in chunks of up to 2,048 tokens. The greedy reduction records the output ID, advances the device cursor and preloads the next rotary row. The app counts the first sampled token as part of prefill. It divides decode GPU time by subsequent output tokens actually produced and ends the timer before host readback. [Replay implementation](../../experiments/warp_factory/inst_replay.cuh) · [CUDA conditional graph nodes](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html#conditional-graph-nodes)
 
+### Comparison with vLLM and mixed connections
+
+Batch one, greedy BF16, same local weights and integer prompt IDs on a single H100 80 GB. Each row gives median elapsed milliseconds per subsequent token over seven requests after one warmup. The first output and all prefill are excluded. There are 64 timed steps, no HTTP and no text decoding. vLLM 0.35.0 used Torch 2.14.0, FlashAttention 3, async scheduling, prefix caching and full CUDA graph capture for decode. Its engine-core timestamps span outputs 1 through 65. WarpFactory used Torch 2.14.1, its EOS-aware graph with a reserved stop ID, and wall time from a synchronized first output through retrieval of the other 64 IDs. These measurements include different engine overheads and do not isolate kernel efficiency. [Benchmark](../../tests/script/warp_generation_vllm.py) · [H100 samples and IDs](../../experiments/warp_factory/results/inst-generation-vllm-h100.json.gz) · [Reproduction](../workflows/warp-inst-validation.md#comparing-batch-one-decode-with-vllm-and-testing-mixed-connections)
+
+| Prompt tokens | 1B vLLM | 1B WarpFactory | 8B vLLM | 8B WarpFactory |
+|---:|---:|---:|---:|---:|
+| 224 | 1.601 | 0.838 | 6.397 | 4.414 |
+| 1,024 | 1.515 | 0.857 | 6.431 | 4.471 |
+| 4,096 | 1.497 | 0.924 | 6.582 | 4.633 |
+| 8,192 | 1.476 | 0.999 | 6.765 | 4.833 |
+| 16,384 | 1.576 | 1.156 | 7.138 | 5.214 |
+| 32,768 | 1.777 | 1.471 | 7.896 | 6.056 |
+| 65,536 | 2.150 | 2.082 | 9.156 | 7.623 |
+| 130,944 | 2.894 | 3.286 | 12.047 | 10.797 |
+
+The recorded final 65-token sequences matched at 15 of 16 points. On 1B at 32,768, the engines agreed on the first ID and diverged on the second. At that point vLLM also produced different warmup and final sequences. Each engine followed its own greedy output. The 8B full-window prefill completed after a PyTorch allocator retry.
+
+The length search varies attention geometry. The attention handoffs and sampler connection are independent compiler decisions. On 1B each of the three replay bodies has 99 launches and 81 PDL edges. PDL lets attention load prior KV while waiting for QKV and lets the output projection preload weights while waiting for the merge. A CUDA dependency orders the split states before merge. Normalization fuses with QKV and gate/up, and down-projection splits reduce through cluster shared memory. On 8B each replay has 259 launches and 33 PDL edges, one per layer for RMSNorm to gate/up plus one for the next embedding. The attention handoffs use CUDA ordering. The feedback paths are detailed below.
+
+The experimental `queue` connection combines the split and merge instructions into one macro per layer. Workers claim active KV splits. The last publisher for each KV group releases one successor per query head into four global ready FIFOs. Other workers can steal the merges. The kernel reads the cursor on each replay, masks the appended row, and resets counters when the last worker retires. On 1B the output projection can still preload through PDL, and the sampler still gathers through last arrival. [Compiler](../../experiments/warp_factory/inst_generation.py) · [Ready queue](../../experiments/warp_factory/inst_ready_attention.cuh)
+
+| 8,192 prompt tokens | CUDA around attention | PDL around attention | Sharded queue |
+|---|---:|---:|---:|
+| 1B ms/token | 1.025 | 0.981 | 1.580 |
+| 8B ms/token | 4.749 | 4.915 | 5.903 |
+
+This separate connection test uses CUDA events, 16,384 KV capacity, 32 steps, two warmups and nine shuffled rounds. The queue reduced launches to 83 and 227 respectively. PDL won on 1B and CUDA on 8B at all eight measured prefixes. IDs, final logits and appended KV matched bit for bit within each model across all three connections. The queue remains an explicit option. [Connection benchmark](../../tests/script/warp_generation_attention.py)
+
 ### Live KV length as a compiler input
 
 The [input-variant catalog](../../experiments/warp_factory/inst-length-approaches.json) targets the FlashInfer-derived KV stage, QK, online softmax, PV and state merge instructions. The [compiler](../../experiments/warp_factory/inst_length.py) distinguishes capacity, which fixes the allocation and row stride, from active length, which is the GPU cursor plus one. The selected H100 layouts group four query heads per KV head. CUDA chooses physical SMs. Each CTA owns a split and walks the remaining tiles at a stride of splits times tile length. Several warps can reduce disjoint stripes of the partial states and combine them in shared memory. [Attention lowering](../../experiments/warp_factory/inst_donors/lower.py) · [State merge](../../experiments/warp_factory/inst_donors/attention.cuh)

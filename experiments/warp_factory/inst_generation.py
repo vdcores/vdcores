@@ -17,6 +17,7 @@ from inst_length import compile_regions
 from inst_runtime import CompiledProgram, macro_provider
 from inst_donors import lower
 
+ATTENTION_LINKS = ("auto", "cuda", "pdl", "queue")
 TOKEN_LINKS = ("auto", "cuda", "pdl", "pdl_prefetch", "atomic")
 
 
@@ -62,7 +63,31 @@ def _connect_tokens(plan, token_link):
             first["early_loads"] = [dict(consumer=qkv["id"], bytes=512 * 1024, chunk=16384, workers=0)]
 
 
-def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto"):
+def _attention_schedule(config, attention_link):
+    """Explore only attention handoffs. Keep dense and token policies independent."""
+    if attention_link == "auto":
+        return None
+    if attention_link not in ATTENTION_LINKS:
+        raise ValueError(f"Unknown attention connection {attention_link}")
+    from inst_feedback import select, signature
+    from inst_ir import llama_program
+
+    ir = llama_program(config, 1, 256)
+    schedule = select(ir, None, 90)
+    if attention_link == "queue":
+        schedule["ready_queue"] = dict(cut="chunk", banks=4, workers=132, home_bank="sm",
+                                       producer_sm_residues=1, cost_us=0.1)
+    else:
+        # Only the QKV -> prior-KV preload and the merge -> output weight
+        # preload have independent work. The chunk -> merge edge stays CUDA.
+        width = config["hidden_size"]
+        credit = 1.5 if attention_link == "pdl" else -1.
+        schedule.setdefault("pdl_credit_us", {}).update(
+            {"attn_chunk": credit, f"{width}x{width}": credit})
+    return {"workloads": [dict(signature=signature(ir), sm=90, schedule=schedule)]}
+
+
+def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto", attention_link="auto"):
     """Reuse the calibrated contraction/connection choices with a live KV extent."""
     if type(capacity) is not int or not 1 <= capacity <= config["max_position_embeddings"]:
         raise ValueError("KV capacity exceeds the model's supported context")
@@ -71,7 +96,7 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto")
             or config.get("attention_bias") or config.get("mlp_bias")
             or rope.get("rope_type", rope.get("type", "default")) not in ("default", "llama3", "linear")):
         raise ValueError("Generation requires bias-free Llama SiLU projections and static rotary frequencies")
-    plan = compile_llama(config, 1, 256, sm=90)
+    plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link))
     plan["generation"] = {"schedule_context": plan["context"], "capacity": capacity,
                           "position": "decode.position", "history": "decode.history"}
     plan["context"] = capacity
@@ -90,14 +115,16 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto")
         values[name]["state_view"] = ["decode.rotary_row", index]
 
     dispatch, regions = compile_regions(plan["model"], capacity, kv_policy)
-    plan["generation"].update(kv_regions=regions, kv_dispatch=dispatch)
+    plan["generation"].update(kv_regions=regions, kv_dispatch=dispatch, attention_link=attention_link)
+    if attention_link == "queue" and not any(m["kind"] == "ready_group" for m in plan["macros"]):
+        raise ValueError("No compatible sharded attention queue for this program")
     if dispatch == "graph":
         # The first body owns the common program. Later bodies rebind just
         # the attention instructions and allocate private partial states.
         regions = regions[:1]
     for m in plan["macros"]:
         k, attrs = m["kind"], m["attrs"]
-        if k in ("attn_chunk", "attn_merge"):
+        if k in ("attn_chunk", "attn_merge", "ready_group"):
             if not attrs.get("fused_rope") or attrs.get("state_slices") or attrs.get("cluster_merge"):
                 raise ValueError("Generation needs fused rotary chunks and global state merge")
             if regions:
@@ -107,6 +134,16 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto")
             else:
                 tile = attrs["z"] * attrs["t"]
                 chunks = min(16, (capacity + tile - 1) // tile)
+            if k == "ready_group":
+                if len(regions) > 1 or [stage["kind"] for stage in m["stages"]] != ["attn_chunk", "attn_merge"]:
+                    raise ValueError("Queued attention requires one layout per graph body and a chunk/merge cut")
+                attrs["merge_warps"] = regions[0]["merge_warps"] if regions else 1
+                # The successor FIFO has one entry per query head.
+                chunks = max(attrs["y"], chunks)
+                for stage in m["stages"]:
+                    stage["attrs"].update({n: attrs[n] for n in "xyzt"})
+                for v in m["workspace_values"].values():
+                    v["shape"][2] = chunks
             attrs["generation_chunks"] = chunks
             m["state_inputs"] = ["decode.position"]
             if k == "attn_merge":
@@ -120,7 +157,7 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto")
             attrs["advance_decode"] = [dim, capacity]
             m["state_inputs"] = ["decode.position", "decode.rotary_table"]
             m["state_outputs"] = ["decode.position", "decode.history", "decode.rotary_row"]
-        elif k in ("rope", "attn_scores", "attn_values", "attn_row", "ready_group"):
+        elif k in ("rope", "attn_scores", "attn_values", "attn_row"):
             raise ValueError(f"Unsupported stateful generation cut {k}")
     if not plan["macros"][-1]["attrs"].get("advance_decode"):
         raise ValueError("A generation step must end with greedy token retirement")
@@ -161,7 +198,8 @@ class GenerationSession:
     """
 
     @torch.inference_mode()
-    def __init__(self, model, max_context=None, *, replay_block=8, eos_token_ids=(), token_link="auto", kv_policy="auto"):
+    def __init__(self, model, max_context=None, *, replay_block=8, eos_token_ids=(),
+                 token_link="auto", kv_policy="auto", attention_link="auto"):
         self.model = model
         self.device = model.model.embed_tokens.weight.device
         if self.device.type != "cuda" or model.dtype != torch.bfloat16:
@@ -180,7 +218,7 @@ class GenerationSession:
         self.max_context = max_context
         self.capacity = max_context
         self.plan = compile_generation(model.config.to_dict(), self.capacity, token_link=token_link,
-                                       kv_policy=kv_policy)
+                                       kv_policy=kv_policy, attention_link=attention_link)
         self.stream = torch.cuda.current_stream(self.device)
         self.next_position = None
         self.cache = {}
@@ -219,7 +257,7 @@ class GenerationSession:
             self._neutral.append(buffers)
 
     def _variant_program(self, plan):
-        """Specialize the two attention macros while retaining packed weights and recurrent state."""
+        """Specialize attention while retaining packed weights and recurrent state."""
         runner = copy.copy(self.program)
         runner.plan = plan
         runner.plan_sha = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -229,10 +267,16 @@ class GenerationSession:
         runner.calls = list(runner.calls)
         runner.macros = list(runner.macros)
         runner.libraries = dict(runner.libraries)
-        donors = [m for m in plan["macros"] if macro_provider(m) == "donor"]
-        lib = runner.libraries["donor"] = lower.compile_many(donors, plan["model"], 1, self.capacity)
+        if plan["generation"]["attention_link"] == "queue":
+            from inst_ready import Library
+
+            queued = [m for m in plan["macros"] if macro_provider(m) == "ready"]
+            lib = runner.libraries["ready"] = Library(queued, plan["model"], 1, self.capacity)
+        else:
+            donors = [m for m in plan["macros"] if macro_provider(m) == "donor"]
+            lib = runner.libraries["donor"] = lower.compile_many(donors, plan["model"], 1, self.capacity)
         for m, original in zip(plan["macros"], self.program.plan["macros"], strict=True):
-            if m["kind"] in ("attn_chunk", "attn_merge"):
+            if m["kind"] in ("attn_chunk", "attn_merge", "ready_group"):
                 index = runner.order.index(m["id"])
                 runner.macros[index] = m
                 runner.calls[index] = partial(lib.run, m, runner.buffers)
@@ -248,7 +292,8 @@ class GenerationSession:
             for region in generation["kv_regions"][1:]:
                 ends.append(region["start"] - 1)
                 plan = compile_generation(self.model.config.to_dict(), self.capacity,
-                                          token_link=generation["token_link"], kv_policy=region["name"])
+                                          token_link=generation["token_link"], kv_policy=region["name"],
+                                          attention_link=generation["attention_link"])
                 bodies.append(self._variant_program(plan))
         ends.append(self.capacity)
         self._clear_partials()

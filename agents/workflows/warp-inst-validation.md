@@ -23,6 +23,28 @@ The connection benchmark interleaves sessions with a shared BF16 prefix and chec
 
 To reuse the text app, import `TextGenerator` from `app.python.warp_factory.generate` and keep it alive across requests. For raw token IDs, construct `GenerationSession(model, eos_token_ids=...)` once. By default it reserves the model's context window. For a prompt of length P and N positive outputs, the session needs P + N − 1 KV positions. `first = session.prefill(prompt_ids)` yields one GPU token. Call `session.decode_until_eos()` for the rest, optionally passing a count to cap subsequent steps. Call `session.decode(N - 1)` for exact length. Token views share the session's GPU history until the next prompt. Clone them or pass `copy=True` to exact decoding when retaining tokens across prompts. [Generation interface](../../experiments/warp_factory/inst_generation.py)
 
+### Comparing batch-one decode with vLLM and testing mixed connections
+
+Use the same local BF16 checkpoint in both processes. Set `SNAPSHOT` to its directory and `VLLM_PYTHON` to a separate interpreter with vLLM 0.35.0. Keep the WarpFactory interpreter in the project environment. Run both processes sequentially in a single allocation. The example assumes the CUDA runtime library is under `$CONDA_PREFIX/lib` and system Python uses the system C compiler.
+
+```sh
+export SNAPSHOT VLLM_PYTHON
+na run bash -ec '
+  d=.agentlog/decode-comparison
+  CC=/usr/bin/gcc CXX=/usr/bin/g++ LIBRARY_PATH="$CONDA_PREFIX/lib" \
+    "$VLLM_PYTHON" tests/script/warp_generation_vllm.py --engine vllm \
+      --model "$SNAPSHOT" --output "$d/vllm.json"
+  python tests/script/warp_generation_vllm.py --engine warp \
+      --model "$SNAPSHOT" --output "$d/warp.json"
+'
+na run python tests/script/warp_generation_attention.py --model "$SNAPSHOT" \
+    --output .agentlog/decode-comparison/attention.json
+```
+
+Check the reported GPU UUID, checkpoint, token counts and prompt digests before comparing medians. The first output finishes prefill. vLLM reports the elapsed engine-core time between the first and last output. WarpFactory synchronizes after prefill and measures host time through retrieval of the remaining IDs. The separate WarpFactory CUDA-event field excludes host retrieval. Each engine uses its own cache and greedy outputs. Keep output token lists to identify diverging continuations.
+
+The attention test interleaves three plans with the same dense schedule and sampler connection. It copies the control prefix, reseeds every replay, compares IDs, final logits and appended KV bit for bit, and measures CUDA events over subsequent decode. The 2,032-token case crosses the 1B switch within the request. Use `--attention-link cuda`, `pdl` or `queue` on the demo with an independent `--token-link` setting. The queue uses one layout per graph body. Use graph dispatch when combining it with multiple KV layouts. Run `na run python experiments/warp_factory/inst_ready_check.py --output .agentlog/ready.json` for the fixed-extent queue regressions.
+
 ### Tuning attention across live KV lengths
 
 Use the same H100 and BF16 checkpoint throughout each study. The following commands reproduce the 1B and 8B searches respectively. Set `W=experiments/warp_factory` and use local checkpoint paths for `LLAMA1B` and `LLAMA8B`.

@@ -27,7 +27,10 @@ def attention_code(m, model, batch, context):
         raise ValueError("Invalid queue count or worker grid")
     x, y, z, t = [a[k] for k in ("x", "y", "z", "t")]
     h, k, d = [model[n] for n in ("heads", "kv_heads", "head_dim")]
-    c = (context + z * t - 1) // (z * t)
+    live = "generation_chunks" in a
+    c = a.get("generation_chunks", (context + z*t - 1) // (z*t))
+    if live and (batch != 1 or len(stages) != 2 or c < y or not 1 <= a["merge_warps"] <= y*z):
+        raise ValueError("Live attention needs a legal split and stripe mapping")
     tasks = batch * (h // y) * c
     three = len(stages) == 3
     flags = [
@@ -43,16 +46,19 @@ def attention_code(m, model, batch, context):
         + ",".join(str(f).lower() for f in flags)
         + f",{a.get('producer_sm_residues', 0)}"
     )
+    if live:
+        params += f",{c},{a['merge_warps']}"
+    nargs = 14 if live else 13
     source = f"""
 using Impl=wf_ready::QueuedAttention<{params}>;
 extern "C" size_t workspace() {{ return sizeof(Impl::State); }}
 __global__ void execute(BF* joined,BF* cosine,BF* sine,BF* keys,BF* vals,BF* nk,BF* nv,BF* output,
-    float* partial,float* md,float* prob,Impl::State* state,unsigned long long* trace) {{
+    float* partial,float* md,float* prob,Impl::State* state,unsigned long long* trace{",const int* cursor" if live else ""}) {{
     {"cudaTriggerProgrammaticLaunchCompletion();" if a.get("trigger") else ""}
-    Impl::run(joined,cosine,sine,keys,vals,nk,nv,output,partial,md,prob,state,trace);
+    Impl::run(joined,cosine,sine,keys,vals,nk,nv,output,partial,md,prob,state,trace{",cursor" if live else ""});
 }}
 extern "C" int launch(void** ptr,cudaStream_t stream) {{
-    void* args[13]; for(int i=0;i<13;++i) args[i]=ptr+i;
+    void* args[{nargs}]; for(int i=0;i<{nargs};++i) args[i]=ptr+i;
     return cudaLaunchKernel((const void*)execute,dim3({min(tasks, workers)}),dim3({x},{y},{z}),args,0,stream);
 }}"""
     n = batch * h * c
@@ -136,6 +142,8 @@ class Library:
         ):
             raise ValueError("Queued cache writes must alias their input caches")
         ptrs = [t.data_ptr() for t in tensors + scratch]
+        if "generation_chunks" in m["attrs"]:
+            ptrs.append(buffers["decode.position"].data_ptr())
         code = fn((ctypes.c_void_p * len(ptrs))(*ptrs), stream)
         if code:
             raise RuntimeError(f"CUDA error {code} launching queued macro stages")
