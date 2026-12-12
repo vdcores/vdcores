@@ -42,7 +42,7 @@ def rewind(session, length, token):
     session.program.seed_cycle()
 
 
-def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
+def measure(sessions, lengths, steps, rounds, seed, *, exact=False, prefix=None, check_cache=False):
     baseline = next(iter(sessions))
     control = sessions[baseline]
     rng = random.Random(seed)
@@ -51,9 +51,12 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
     results = {}
     # One real causal prefill supplies all shorter prefixes. Descending order
     # keeps appended rows outside every subsequent prefix.
-    ids = torch.randint(32, 10000, (max(lengths)+1,), generator=torch.Generator().manual_seed(seed))
-    ids[0] = 128000
-    control.reset(ids)
+    if prefix is None:
+        ids = torch.randint(32, 10000, (max(lengths)+1,), generator=torch.Generator().manual_seed(seed))
+        ids[0] = 128000
+        control.reset(ids)
+    else:
+        ids = prefix.restore(control, lengths, steps)
     # Different weight layouts may require private decoder sessions.
     # Copy the common causal prefix before the timed section in that case.
     for session in sessions.values():
@@ -95,6 +98,7 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
             continue
         expected = {}
         final = {}
+        cache = {}
         samples = {k: [] for k in sessions}
         for iteration in range(rounds + 1):
             rng.shuffle(names)
@@ -108,12 +112,16 @@ def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
                     expected[name] = tokens.clone()
                     if exact:
                         final[name] = s.program.outputs["logits"].clone()
+                        if check_cache:
+                            cache[name] = torch.stack([v[:, :, length:length+steps] for v in s.cache.values()])
                 else:
                     torch.testing.assert_close(tokens, expected[name])
                     samples[name].append(events[0].elapsed_time(events[1])/steps)
         if exact:
             for name in names:
                 torch.testing.assert_close(expected[name], expected[baseline])
+                if check_cache:
+                    torch.testing.assert_close(cache[name], cache[baseline], atol=0, rtol=0)
                 torch.testing.assert_close(final[name], final[baseline], atol=0, rtol=0,
                                            msg=lambda detail: f"{name} at length {length}: {detail}")
         medians = {k: statistics.median(v) for k, v in samples.items()}

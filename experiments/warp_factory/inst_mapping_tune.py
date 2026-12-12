@@ -44,7 +44,7 @@ def run(args):
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
     shape = model_shape(model.config.to_dict())
-    base = resolve_policy(shape, args.capacity, "auto")
+    base = resolve_policy(shape, args.capacity, "auto", use_range=False)
     if not isinstance(base, dict) or shape["head_dim"] != 64:
         raise ValueError("Select a profiled 1B decoder with a live length policy")
     control = GenerationSession(model, args.capacity, kv_policy=base, replay_block=1, eos_token_ids=[128002])

@@ -110,7 +110,8 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
             or config.get("attention_bias") or config.get("mlp_bias")
             or rope.get("rope_type", rope.get("type", "default")) not in ("default", "llama3", "linear")):
         raise ValueError("Generation requires bias-free Llama SiLU projections and static rotary frequencies")
-    kv_policy = resolve_policy(model_shape(config), capacity, kv_policy, worker_owned=attention_link == "queue")
+    kv_policy = resolve_policy(model_shape(config), capacity, kv_policy, worker_owned=attention_link == "queue",
+                               use_range=attention_link == "auto")
     if attention_link == "auto" and isinstance(kv_policy, dict):
         attention_link = kv_policy.get("attention_link", "auto")
     dispatch, regions = compile_regions(model_shape(config), capacity, kv_policy)
@@ -431,10 +432,27 @@ class GenerationSession:
             self._stop = torch.tensor([self._stop_limit, 0, *eos], dtype=torch.int32, device=self.device)
             build = library.build_decode_loop
             build.argtypes = [ptr, ptr, ctypes.c_int, ptr, ptr, ptr, ctypes.c_int, ctypes.POINTER(ptr)]
-            steps = (ptr * len(bodies))(*(b.graph.raw_cuda_graph() for b in bodies))
-            limits = (ctypes.c_int * len(ends))(*ends)
-            self._loop_exec = build_graph(build, [steps, limits, len(bodies), self.cursor.data_ptr(),
-                                                  self.tokens.data_ptr(), self._stop.data_ptr(), len(eos)])
+
+            def loop(sequence, boundaries):
+                steps = (ptr * len(sequence))(*(b.graph.raw_cuda_graph() for b in sequence))
+                limits = (ctypes.c_int * len(boundaries))(*boundaries)
+                return build_graph(build, [steps, limits, len(sequence), self.cursor.data_ptr(),
+                                           self.tokens.data_ptr(), self._stop.data_ptr(), len(eos)])
+
+            self._loop_exec = loop(bodies, ends)
+            # The host already knows the cursor and request cap. One reusable
+            # WHILE per distinct body avoids evaluating unrelated conditions
+            # without specializing a graph for every output length.
+            self._local_loops = {body: loop([body], [self.capacity]) for body in bundles} if len(bodies) > 1 else {}
+
+    def _decode_loop(self, start, limit):
+        if self._local_loops:
+            for end, body, _ in self._bodies:
+                if start < end:
+                    if limit <= end:
+                        return self._local_loops[body]
+                    break
+        return self._loop_exec
 
     def _clear_partials(self):
         for partial, moments in self._neutral:
@@ -522,15 +540,16 @@ class GenerationSession:
             count = self.max_context - start
         if type(count) is not int or not 0 <= count <= self.max_context-start:
             raise ValueError("EOS decode exceeds request capacity")
+        limit = start + count
+        loop = self._decode_loop(start, limit)
         with self._on_stream():
             if timing_events:
                 timing_events[0].record(self.stream)
             if count:
-                limit = start + count
                 if limit != self._stop_limit:
                     self._stop[:1].fill_(limit)
                     self._stop_limit = limit
-                rc = self._launch(self._loop_exec, self._loop_exec, 1, self._stream_ptr, 1)
+                rc = self._launch(loop, loop, 1, self._stream_ptr, 1)
                 if rc:
                     self.next_position = None
                     raise RuntimeError(f"Submitting conditional decode graph returned CUDA error {rc}")

@@ -22,6 +22,7 @@ class Program:
     actions: list = field(default_factory=list)
     extent: tuple = ()
     specialize: object = None
+    geometry: tuple = ()
 
     def add(
         self,
@@ -184,6 +185,8 @@ def stages(program, schedule, ports, scratch, *, acquire=False, trigger=False):
         [program.blocks * program.steps] + [a["blocks"] or 0 for a in program.actions]
     )
     codes = None
+    if "execution" not in schedule and any(a["code"] is None for a in program.actions):
+        raise ValueError("This lane geometry requires a vectorized execution plan")
     if "execution" in schedule:
         if program.specialize is None:
             raise ValueError("No specialized implementation for this binding")

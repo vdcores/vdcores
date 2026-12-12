@@ -55,9 +55,14 @@ def check_compiler():
     assert old["regions"][-1][1] == "long128"
     assert compile_regions(MODEL, 131072, "auto")[1][-1]["stages"] > 1
     control = resolve_policy(MODEL, 131072, "auto", worker_owned=True)
-    policy = resolve_policy(MODEL, 131072, "auto")
+    policy = resolve_policy(MODEL, 131072, "auto", use_range=False)
     assert policy["regions"] == control["regions"] and "composition" not in control
     assert compile_regions(MODEL, 131072, policy)[1][2]["placement"]["producer_warps"] == 1
+    assert resolve_policy(MODEL, 16384, "auto") == policy
+    for size, shape in (("1b", MODEL), ("8b", dict(MODEL, hidden=4096, intermediate=14336, layers=32, head_dim=128))):
+        selected = load_policy(HERE / f"results/inst-range-{size}-h100.json.gz", shape)
+        assert resolve_policy(shape, 131072, "auto") == selected
+        assert "region_mappings" in selected
     # Separate sites can choose different owners even when neither wins the whole sweep.
     rows = {1: fixture(dict(incumbent=1., a=.9, b=1.)), 2: fixture(dict(incumbent=1., a=1., b=.8))}
     sites = {1: [dict(key="x")], 2: [dict(key="y")]}

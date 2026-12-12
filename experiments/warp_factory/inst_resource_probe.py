@@ -22,7 +22,8 @@ def probe(session, program, index, steps, length, seed):
     runner.graph = None
     runner.calls = list(body.calls)
     buffers = dict(body.buffers)
-    counters = torch.zeros((len(target), program.blocks, 4, 8), dtype=torch.long, device="cuda")
+    _, x, z, _ = program.geometry
+    counters = torch.zeros((len(target), program.blocks, x * z // 8, 8), dtype=torch.long, device="cuda")
     for m, c in zip(loaded, counters, strict=True):
         buffers["timer", m["id"]] = c
         runner.calls[body.order.index(m["id"])] = partial(lib.run, m, buffers)

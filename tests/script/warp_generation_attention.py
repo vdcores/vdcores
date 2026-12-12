@@ -24,7 +24,7 @@ def main(args):
     ).eval()
     # Use the same feasible placement on every arm of a connection-only test.
     policy = resolve_policy(model_shape(model.config.to_dict()), args.capacity, args.kv_policy,
-                            worker_owned="queue" in args.links)
+                            worker_owned="queue" in args.links, use_range=False)
     sessions = {link: GenerationSession(model, args.capacity, attention_link=link, token_link=args.token_link,
                                         kv_policy=policy,
                                         replay_block=1, eos_token_ids=[128002])

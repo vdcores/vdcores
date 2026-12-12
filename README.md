@@ -71,6 +71,8 @@ print(generator.generate("Describe the Eiffel Tower.", chat=True, max_new_tokens
 
 The default `--token-link auto` selects how sampling prepares the next input. On 1B the last sampling block gathers the next embedding. On 8B a programmatic dependent launch (PDL) can prefetch the next layer-zero QKV weights during sampling. Use `--token-link cuda` for ordinary sequential replay. [H100 connection and length measurements](agents/knowledge/warp-factory.md)
 
+With the full 131,072-position cache, automatic KV scheduling uses the H100 search results for both models. The 1B decoder switches among five regions as the cache grows. The 8B decoder uses one placement throughout. Smaller cache allocations and explicit attention links retain their existing schedules. Pass a completed search report with `--kv-policy` to replay it. [Continue the profile and optimization loop](agents/workflows/warp-inst-validation.md#continue-the-search-over-the-full-kv-window)
+
 The decode timer starts after the full prompt has produced its first output token. The demo reports setup and prefill separately. The per-token number divides decode GPU time by the actual number of subsequent output tokens, including a decoded EOS. A request with zero decode steps has no per-token sample. Text goes to stdout and timing goes to stderr.
 
 ## Getting Started

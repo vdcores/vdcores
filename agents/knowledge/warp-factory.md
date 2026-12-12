@@ -31,7 +31,7 @@ A CUDA edge requires the previous grid to complete before the consumer executes.
 
 On the optimized 1B schedule at 130,944, regular CUDA ordering on all three attention edges measured 2.3611 ms/token. PDL on both outer edges measured 2.3314. Adding PDL on the split-to-merge edge gave 2.3267. The last change reduced mean relative latency by 0.32% over nine lengths. The larger gain came from staging KV. The median sum of split-kernel durations over 16 layers fell from 2,769 to 1,812 µs on instrumented replays. Overlapping kernel intervals include waiting and cannot be added to obtain token time.
 
-On 8B at 8,192 with 16,384 capacity, CUDA around attention gave 4.7418 ms/token. PDL on only QKV → scan cost 4.9337, while PDL on only merge → output took 4.7152. Separate CUPTI traces measured 132 µs of QKV/scan overlap, yet the summed kernel durations increased by about 295 µs. Optimize elapsed time even when the trace shows successful overlap. The precise source of the extra work or stalls remains unmeasured. The full-window 8B policy is unchanged. See `outer8` and `trace8-*` in the study.
+On 8B at 8,192 with 16,384 capacity, CUDA around attention gave 4.7418 ms/token. PDL on only QKV → scan cost 4.9337, while PDL on only merge → output took 4.7152. Separate CUPTI traces measured 132 µs of QKV/scan overlap, yet the summed kernel durations increased by about 295 µs. Optimize elapsed time even when the trace shows successful overlap. The precise source of the extra work or stalls remains unmeasured. That study kept the full-window 8B policy unchanged. See `outer8` and `trace8-*` in the study.
 
 The experimental `queue` connection combines the split and merge instructions into one macro per layer. Workers claim active KV splits. The last publisher for each KV group releases one successor per query head into four global ready FIFOs. Other workers can steal the merges. The kernel reads the cursor on each replay, masks the appended row, and resets counters when the last worker retires. On 1B the output projection can still preload through PDL, and the sampler still gathers through last arrival. [Compiler](../../experiments/warp_factory/inst_generation.py) · [Ready queue](../../experiments/warp_factory/inst_ready_attention.cuh)
 
@@ -43,6 +43,39 @@ The earlier synchronous-layout baseline used the following connection timings. O
 | 8B ms/token | 4.749 | 4.915 | 5.903 |
 
 This separate connection test uses CUDA events, 16,384 KV capacity, 32 steps, two warmups and nine shuffled rounds. The queue reduced launches to 83 and 227 respectively. PDL won on 1B and CUDA on 8B at all eight measured prefixes. IDs, final logits and appended KV matched bit for bit within each model across all three connections. The queue remains an explicit option. [Connection benchmark](../../tests/script/warp_generation_attention.py)
+
+### Resource search across the full KV window
+
+The default 131,072-position cache uses the [1B](../../experiments/warp_factory/results/inst-range-1b-h100.json.gz) and [8B](../../experiments/warp_factory/results/inst-range-8b-h100.json.gz) reports with automatic attention connections. Smaller capacities and explicit link experiments retain the earlier policies. A conditional decode request that fits one region reuses that body's WHILE graph. A request crossing a switch uses the full graph. Neither path needs a graph for each output length.
+
+[Population search](../../experiments/warp_factory/inst_population.py) works on dependency IDs, physical operands, widths, service times, latencies and estimated resources. The [tuner](../../experiments/warp_factory/inst_range_tune.py) corrects occupancy from compiled footprints, keeps the fastest placements per length and explores new combinations after a plateau. A shortest path over length minimizes measured relative latency with a cost for changing placements. This study keeps each region's original FP32 association, split count and external interfaces. It explores warp ownership, work sharing, slot count, waits and the CUDA or PDL handoff between the two grids. The result is specific to these bindings and the measured GPU.
+
+| Cached positions before the next step | Scan warps | Slots | Merge warps | Registers per scan thread |
+| --- | ---: | ---: | ---: | ---: |
+| 1B, 0–767 | Earlier parallel layout | | | |
+| 1B, 768–2,047 | 17 | 2 | 4 | 64 |
+| 1B, 2,048–12,287 | 6 | 3 | 8 | 72 |
+| 1B, 12,288–40,959 | 6 | 2 | 16 | 62 |
+| 1B, 40,960–131,071 | Earlier wide layout | | | |
+| 8B, 0–131,071 | 5 | 2 | 8 | 89 |
+
+The new placements all use PDL to the reduction. On 8B, warp 4 issues all four immutable views. Warps 0–3 each own one arithmetic chain. Warps 0 and 1 also publish the new cache row. Two 16 KiB slots plus completion state need 32,800 bytes. On 1B, requiring each slice to be read by its issuer made warp-local asynchronous waits legal in the two 8-lane geometries. The measured winners used shared transaction completion instead.
+
+The scheduler tried 150 placements across three 1B geometries and 40 on 8B. A restart found the 1B placement for 12,288–40,959 in epoch seven. Two more epochs after initial validation on each model failed to improve the saved winners enough for promotion. In the final reports, `champion` is the selected policy, `incumbent` the historical control, and `candidate` the rejected challenger. The earlier validations are under `previous`. [Continue tuning](../workflows/warp-inst-validation.md#continue-the-search-over-the-full-kv-window)
+
+| Prompt tokens | 1B control | 1B selected | 8B control | 8B selected |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.8233 | 0.8227 | 4.2985 | 4.2844 |
+| 1,024 | 0.8577 | 0.8437 | 4.3865 | 4.3669 |
+| 4,096 | 0.8844 | 0.8807 | 4.6104 | 4.5306 |
+| 8,192 | 0.9229 | 0.9243 | 4.8218 | 4.6978 |
+| 16,384 | 1.0418 | 1.0397 | 5.2731 | 5.0551 |
+| 65,536 | 1.5901 | 1.5898 | 7.9780 | 7.2091 |
+| 131,068 | 2.3079 | 2.3078 | 11.5343 | 10.0735 |
+
+Each entry is ms per subsequent token, batch-one BF16 on an H100 80 GB HBM3. The table averages two fresh-seed medians of eleven shuffled four-step runs. CUDA events exclude prompt prefill through the first output. The control uses the prior 1B resource policy extended to full capacity or the 8B long64 policy. The CPU dispatch audit covers all 131,072 cursor positions. GPU checks sample the target grid, unseen midpoints, transitions and the last legal one-step request. Tokens, first-step attention, first and last logits and appended KV matched the controls exactly.
+
+The mean of paired relative reductions across 25 targets was 0.35% on 1B, or 0.72% against the earlier app default. The winner improved 37 of 60 measured lengths against the resource control. The worst loss was 0.95% at 766, crossing the first switch. For 8B the mean reduction across 23 targets was 3.51% with wins at all 46 measured lengths. A third prompt with 32 steps and seven repeats averaged 0.24% lower latency at 16 lengths on 1B and 4.66% lower at 12 lengths on 8B against the same historical controls. The small 1B changes vary between trials.
 
 ### Resource scheduling on H100
 
@@ -57,7 +90,7 @@ This separate connection test uses CUDA events, 16,384 KV capacity, 32 steps, tw
 | 7,168 | 0.92279 | 0.91558 |
 | 8,192 | 0.92553 | 0.92346 |
 
-These are medians of three fresh-seed medians, each from 21 shuffled rounds of 16 BF16 batch-one decode steps, excluding prefill through the first output. The mean of the four median paired reductions was 0.53%. The independent replay measured 0.43%. At 8,320 tokens the difference was under 0.01%. Only the 8,448-position capacity was profiled. Reuse the report as an explicit `--kv-policy`. The default remains unchanged. [Workflow](../workflows/warp-inst-validation.md#schedule-by-hardware-resources-and-retest-decode)
+These are medians of three fresh-seed medians, each from 21 shuffled rounds of 16 BF16 batch-one decode steps, excluding prefill through the first output. The mean of the four median paired reductions was 0.53%. The independent replay measured 0.43%. At 8,320 tokens the difference was under 0.01%. Only the 8,448-position capacity was profiled. Reuse that earlier policy explicitly with `--kv-policy`. [Workflow](../workflows/warp-inst-validation.md#schedule-by-hardware-resources-and-retest-decode)
 
 ### Mapping instructions without donor boundaries
 

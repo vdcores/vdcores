@@ -90,6 +90,31 @@ Read `evidence` for the loop graph and consumer cycles, `trials` for the signal 
 
 [Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
 
+### Continue the search over the full KV window
+
+Use a separate file for each model. The H100 archives include all measured placements, compiled footprints, timing samples and the selected policy. Set `LLAMA1B` and `LLAMA8B` to the matching local BF16 snapshot directories. This example continues each search for four epochs, with a validation every two epochs.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/full-window
+mkdir -p "$D"
+for tag in 1b 8b; do
+    snapshot=$LLAMA1B
+    if [ "$tag" = 8b ]; then snapshot=$LLAMA8B; fi
+    report=$D/$tag.json.gz
+    if [ ! -e "$report" ]; then cp "$W/results/inst-range-$tag-h100.json.gz" "$report"; fi
+    python "$W/inst_range_check.py" --report "$report"
+    na run python "$W/inst_range_tune.py" --model "$snapshot" --output "$report" \
+        --resume --extend 4 --validate-every 2
+    na run python "$W/inst_range_check.py" --model "$snapshot" --report "$report" \
+        --output "$D/$tag-long.json"
+done
+```
+
+For a fresh search use a new output and `--rounds 8`. After changing lowering or the runtime, use a new output and `--reprofile old.json.gz` to measure the saved schedules again. Set a larger total round budget to add new proposals. For an interrupted run use `--resume` with the same settings and omit `--extend` to finish its outstanding budget. Separate measurement and validation with `--search-only` then `--resume --validate-only`. Use a completed report with `--kv-policy` to test it in the demo.
+
+Each epoch profiles a batch of new schedules and retests up to two previous winners. Inspect `sites[].history` for the seed, restart flag, origins of new candidates via their IDs, latency samples and aggregate score. The search retains per-length winners. For new rounds, it ranks proposal families by the fraction of lengths improved in earlier trials plus an upper confidence bonus for less-tested approaches. The original archived campaigns used a fixed priority for this portion of the budget. A gain below 0.05 percentage points or every third epoch opens the entire proposal pool to novelty selection. Fresh validation compares the joint dispatch against the historical control and, when different, the last validated policy. Promotion requires over 0.2% average relative improvement on the target grid and at most 1% regression at any checked multi-step length. The final one-step check is recorded separately. Previous validations stay in `previous`. A losing sweep keeps the previous winner and the measured population for the next epoch.
+
 ### Schedule by hardware resources and retest decode
 
 Use an H100 and the same local Llama 3.2 1B Instruct BF16 checkpoint for all arms. Set `LLAMA1B` to its path. The standalone compiler search tests 36 instructions across all 16 layers. It compares with the pinned historical policy even if the app default changes.
@@ -113,7 +138,7 @@ Keep `--lengths` within one input geometry. The other lengths in `--checks` guar
 
 ### Search directly over instruction placements
 
-Use a local BF16 Llama 3.2 1B snapshot. The search starts from the deployed length policy and varies the region containing both prompts. It times 16 decode steps after prefill with five shuffled trials per round, eleven for each final connection comparison and eleven for independent confirmation. The connection comparison fixes the best placement and flips one link at a time.
+Use a local BF16 Llama 3.2 1B snapshot. The search starts from the earlier frontier policy and varies the region containing both prompts. It times 16 decode steps after prefill with five shuffled trials per round, eleven for each final connection comparison and eleven for independent confirmation. The connection comparison fixes the best placement and flips one link at a time.
 
 ```sh
 W=experiments/warp_factory

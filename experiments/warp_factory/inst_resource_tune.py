@@ -42,7 +42,7 @@ def compiled(body):
         actual.append(
             {
                 "registers": r,
-                "shared": max(0, s - 1024),
+                "shared": max(0, s - 1024) + body.plan["fragment_layout"]["macros"][len(actual)].get("dynamic_bytes", 0),
                 "stack": stack,
                 "local": local,
                 "threads": m["attrs"]["threads"],

@@ -1,7 +1,7 @@
 """Vectorized lowerings for independent, isomorphic lane programs.
 
 The binding permits rematerializing an immutable query in each reader and
-coalescing consecutive 1 KiB transfers issued by one warp. A live KV row is
+coalescing consecutive transfers issued by one warp. A live KV row is
 produced separately and is never part of the bulk transaction.
 """
 
@@ -30,56 +30,91 @@ def launch(program, plan, grid, block, lines):
             attr.id=cudaLaunchAttributeProgrammaticStreamSerialization;
             attr.val.programmaticStreamSerializationAllowed=1;
             cfg.attrs=&attr; cfg.numAttrs=1;""")
+    if plan.get("shared_bytes", 0) > 48 * 1024:
+        dynamic = plan["dynamic_bytes"]
+        code.append(f"cfg.dynamicSmemBytes={dynamic};")
+        code.append("return cudaLaunchKernelExC(&cfg,(const void*)KERNEL,args); }")
+        code.append(
+            f'extern "C" int prepare_KERNEL() {{return cudaFuncSetAttribute(KERNEL,cudaFuncAttributeMaxDynamicSharedMemorySize,{dynamic});}}'
+        )
+        return "\n".join(code) + "\n"
     code.append("return cudaLaunchKernelExC(&cfg,(const void*)KERNEL,args); }")
     return "\n".join(code) + "\n"
 
 
-def transfers(owners):
+def transfers(owners, strips, depth):
     # Contiguous tensor subviews with the same issue warp can be transferred
     # with one instruction. Different owners submit independent transactions.
     for port in (3, 4):
-        for w, rows in groupby(range(4), key=lambda z: owners[2 * z + port - 3]):
+        for w, rows in groupby(range(strips), key=lambda z: owners[2 * z + port - 3]):
             rows = list(rows)
-            yield port, w, rows[0] * 8, len(rows) * 8
+            yield port, w, rows[0] * depth, len(rows) * depth
 
 
 def max_depth(program):
-    # Static allocation per CTA, including both generations of mbarriers.
+    # SM90 opt-in allocation, including both generations of mbarriers.
     size = sum(v.shared for v in contracts(program) if v.view >= 0)
-    return min(program.steps, (48 * 1024) // (size + 16))
+    return min(program.steps, (227 * 1024) // (size + 16))
 
 
 def scan(program, plan, capacity, splits, choice, *, profile=False):
     owner = dict(plan["ops"])
     slots = choice["slots"]
-    members = [owner[i] for i in range(11, 23, 3)]
+    dim, x, strips, depth = program.geometry
+    tile = strips * depth
+    heads = 32 // x
+    planes = 4 // heads
+    width = planes * strips
+    vector = dim // x
+    q = 2 * strips
+    chains = range(q + 3, q + 3 + width * 3, 3)
+    reduce = chains.stop
+    members = [owner[i] for i in chains]
     if (
-        sorted(members) != [0, 1, 2, 3]
-        or any(owner[i + j] != owner[i] for i in range(11, 23, 3) for j in (1, 2))
-        or owner[23] != owner[24]
-        or owner[8] not in members
-        or (choice.get("collective") and owner[23] not in members)
+        sorted(members) != list(range(width))
+        or any(owner[i + j] != owner[i] for i in chains for j in (1, 2))
+        or owner[reduce] != owner[reduce + 1]
+        or owner[q] not in members
+        or (choice.get("collective") and owner[reduce] not in members)
     ):
         raise ValueError("Incompatible lane layout for vector folding")
     if type(slots) is not int or not 1 <= slots <= max_depth(program):
-        raise ValueError("Invalid static transfer depth")
+        raise ValueError("Invalid transfer depth")
     warps = plan["threads"] // 32
-    z = (
+    index = (
         "warp"
-        if members == [0, 1, 2, 3]
+        if members == list(range(width))
         else "(" + ":".join([f"warp=={w}?{i}" for i, w in enumerate(members)] + ["0"]) + ")"
     )
-    copies = list(transfers(owner))
-    joined = all(w >= 4 for _, w, _, _ in copies) and all(
-        {w for p, w, *_ in copies if p == port} == {owner[port + 6]} for port in (3, 4)
+    copies = list(transfers(owner, strips, depth))
+    joined = all(w >= width for _, w, _, _ in copies) and all(
+        {w for p, w, *_ in copies if p == port} == {owner[q + port - 2]} for port in (3, 4)
     )
     wait = "cudaGridDependencySynchronize();" if plan["acquire"] else ""
     flat = choice.get("flat", False)
     part, kv, warp, y = (
-        ("blockIdx.y", "blockIdx.x", "(threadIdx.y/4)", "threadIdx.y%4")
+        ("blockIdx.y", "blockIdx.x", f"(threadIdx.y/{heads})", f"threadIdx.y%{heads}")
         if flat
         else ("blockIdx.x/8", "blockIdx.x%8", "threadIdx.z", "threadIdx.y")
     )
+    logical_y = y if planes == 1 else f"({y})+({index})%{planes}*{heads}"
+    z = index if planes == 1 else f"({index})/{planes}"
+    local = choice.get("local_async", False)
+    if local and (
+        planes != 1
+        or not choice.get("short")
+        or warps != width
+        or not 2 <= slots <= 8
+        or any(owner[2 * j + k] != members[j] for j in range(strips) for k in range(2))
+    ):
+        raise ValueError("Local asynchronous copies require a unique co-located reader for each view")
+    shared = slots * (tile * dim * 4 + (0 if local else 16))
+    scratch = "__shared__ A::Storage sm[slots];"
+    if shared > 48 * 1024:
+        plan["dynamic_bytes"] = slots * tile * dim * 4
+        scratch = (
+            "extern __shared__ __align__(16) char tiles[]; auto* sm=reinterpret_cast<A::Storage*>(tiles);"
+        )
 
     def timed(index, code, witness=""):
         if not profile:
@@ -92,19 +127,24 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
             ++observations[{index}];
         }}"""
 
+    init = (
+        ""
+        if local
+        else f"""__shared__ wf_tile::Channel<slots,{width},{len(copies)}> ch;
+    if(!warp && !lane) ch.init();
+    __syncthreads();"""
+    )
     lines = [
         f"""
-    using A=Attention<32,8,64,{capacity},8,4,4,8,{splits}>;
-    constexpr int slots={slots}, step={splits * 32};
+    using A=Attention<32,8,{dim},{capacity},{x},4,{strips},{depth},{splits}>;
+    constexpr int slots={slots}, step={splits * tile};
     int pos=*p9, part={part}, kv={kv}, warp={warp};
-    int lane=({y})*8+threadIdx.x, z={z};
-    int begin=part*32;
+    int lane=({y})*{x}+threadIdx.x, z={z};
+    int begin=part*{tile};
     if(begin>pos) {{ {wait} return; }}
-    A a(kv,part,0,pos+1,{y},z);
-    __shared__ A::Storage sm[slots];
-    __shared__ wf_tile::Channel<slots,4,{len(copies)}> ch;
-    if(!warp && !lane) ch.init();
-    __syncthreads();
+    A a(kv,part,0,pos+1,{logical_y},z);
+    {scratch}
+    {init}
     auto issue=[&](int it) {{
         int start=begin+it*step;
         int slot=it%slots;
@@ -115,47 +155,65 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
         program = replace(program, ports=[*program.ports, "unsigned long long*"])
     append = []
     for i, field, expr, dest in (
-        (9, "k", "rotate<64>(p0+(32+kv)*64,p1,p2,d)", 5),
-        (10, "v", "p0[(40+kv)*64+d]", 6),
+        (q + 1, "k", f"rotate<{dim}>(p0+(32+kv)*{dim},p1,p2,d)", 5),
+        (q + 2, "v", f"p0[(40+kv)*{dim}+d]", 6),
     ):
         append.append(f"""
             if(warp=={owner[i]}) {{
                 #pragma unroll
-                for(int d=lane;d<64;d+=32) {{
+                for(int d=lane;d<{dim};d+=32) {{
                     BF val={expr};
-                    sm[slot].kv.{field}[(pos-first)*64+d]=val;
-                    p{dest}[a.base+pos*64+d]=val;
+                    sm[slot].kv.{field}[(pos-first)*{dim}+d]=val;
+                    p{dest}[a.base+pos*{dim}+d]=val;
                 }}
             }}""")
     if joined:
         # Once a slot is acquired, its issuer may fill the locally owned
         # bytes before arriving at the same transaction completion barrier.
-        lines.append("if(start+32>pos) { int first=start;")
+        lines.append(f"if(start+{tile}>pos) {{ int first=start;")
         lines.extend(append)
         lines.append("__syncwarp(); }")
-    for port, w, offset, length in copies:
+    if local:
+        # No other warp touches this slice, except for the reserved
+        # append. Keep one group per generation, including empty tails.
+        lines.append(f"""
+        int first=start+z*{depth};
+        if(first<=pos) {{
+            int n=min({depth},pos-first)*{dim * 2};
+            int idx=z*{depth * dim};
+            wf_tile::copy<{depth * dim * 2},32,true>(sm[slot].kv.k+idx,p3+a.base+size_t(first)*{dim},lane,n,{dim * 2});
+            wf_tile::copy<{depth * dim * 2},32,true>(sm[slot].kv.v+idx,p4+a.base+size_t(first)*{dim},lane,n,{dim * 2});
+        }}
+        flashinfer::cp_async::commit_group();
+        """)
+    for port, w, offset, length in [] if local else copies:
         name = "k" if port == 3 else "v"
-        if length == 32:
+        if length == tile:
             lines.append(f"""if(warp=={w}) {{
-                ch.bulk<4096>(it,lane,sm[slot].kv.{name},p{port}+a.base+size_t(start)*64,
-                              min(32,pos-start)*128,128);
+                ch.bulk<{tile * dim * 2}>(it,lane,sm[slot].kv.{name},p{port}+a.base+size_t(start)*{dim},
+                              min({tile},pos-start)*{dim * 2},{dim * 2});
             }}""")
             continue
         lines.append(f"""
         if(warp=={w}) {{
             int n=max(0,min({length},pos-(start+{offset})));
-            ch.bulk<{length * 128}>(it,lane,sm[slot].kv.{name}+{offset * 64},
-                p{port}+a.base+(n?(start+{offset})*64:0),n*128,
-                (pos>=start+{offset} && pos<start+{offset + length})?128:0);
+            ch.bulk<{length * dim * 2}>(it,lane,sm[slot].kv.{name}+{offset * dim},
+                p{port}+a.base+(n?(start+{offset})*{dim}:0),n*{dim * 2},
+                (pos>=start+{offset} && pos<start+{offset + length})?{dim * 2}:0);
         }}""")
-    independent = joined or all(w >= 4 for _, w, _, _ in copies) and max(owner[9], owner[10]) < 4
+    independent = (
+        joined or all(w >= width for _, w, _, _ in copies) and max(owner[q + 1], owner[q + 2]) < width
+    )
     lines.append("};")
-    if independent:
-        early = "begin+32>pos"
+    if local:
+        lines.append("""#pragma unroll
+        for(int j=0;j<slots-1;++j) issue(j);""")
+    elif independent:
+        early = f"begin+{tile}>pos"
         wait_after = f"!it && !({early})" if joined else "!it"
         if joined and wait:
-            lines.append(f"if(warp>=4 && {early}) {{ {wait} }}")
-        lines.append(f"""if(warp>=4) {{
+            lines.append(f"if(warp>={width} && {early}) {{ {wait} }}")
+        lines.append(f"""if(warp>={width}) {{
             for(int it=0;begin+it*step<=pos;++it) {{
                 ch.acquire(it);
                 issue(it);
@@ -167,34 +225,39 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
         for(int j=0;j<slots;j++) if(begin+j*step<=pos) issue(j);""")
     lines += [
         wait,
-        """
-        if(warp<4) a.rope_q(p0,p1,p2);
-        for(int it=0,first=begin; first<=pos; ++it,first+=step) {
+        f"""
+        if(warp<{width}) a.rope_q(p0,p1,p2);
+        for(int it=0,first=begin; first<=pos; ++it,first+=step) {{
             int slot=it%slots;
         """,
     ]
-    if choice.get("late"):
-        lines.append("if(warp<4) " + timed(0, "ch.consume(it);"))
+    if local:
+        lines.append(timed(0, "flashinfer::cp_async::wait_group<slots-2>(); __syncwarp();"))
+        lines.append("issue(it+slots-1);")
+    elif choice.get("late"):
+        lines.append(f"if(warp<{width}) " + timed(0, "ch.consume(it);"))
     if not joined:
-        lines.append("if(first+32>pos) {")
-    barrier = 'asm volatile("barrier.sync 1,128;":::"memory");' if independent else "__syncthreads();"
-    if not joined and independent and not choice.get("late") and slots < program.steps:
+        lines.append(f"if(first+{tile}>pos) {{")
+    barrier = (
+        f'asm volatile("barrier.sync 1,{width * 32};":::"memory");' if independent else "__syncthreads();"
+    )
+    if (local or (not joined and independent and not choice.get("late"))) and slots < program.steps:
         # The reservation excludes the append from the DMA, but does not
         # retire the previous readers. Join them before any local overwrite.
         lines.append("if(it>=slots) " + barrier)
     if not joined:
         lines.extend(append)
         lines.extend([barrier, "}"])
-    lines.append("if(warp<4) {")
-    if not choice.get("late"):
+    lines.append(f"if(warp<{width}) {{")
+    if not local and not choice.get("late"):
         lines.append(timed(0, "ch.consume(it);"))
     if choice.get("short"):
-        lines.append("if(first+8*z<=pos) {")
+        lines.append(f"if(first+{depth}*z<=pos) {{")
     lines.extend(
         [
-            timed(1, "a.qk(sm[slot]);", 'asm volatile(""::"f"(a.scores[7]):"memory");'),
+            timed(1, "a.qk(sm[slot]);", f'asm volatile(""::"f"(a.scores[{depth - 1}]):"memory");'),
             timed(2, "a.online(first);", 'asm volatile(""::"f"(a.st.d):"memory");'),
-            timed(3, "a.pv(sm[slot]);", 'asm volatile(""::"f"(a.st.o[7]):"memory");'),
+            timed(3, "a.pv(sm[slot]);", f'asm volatile(""::"f"(a.st.o[{vector - 1}]):"memory");'),
         ]
     )
     if choice.get("short"):
@@ -203,56 +266,62 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
     if independent:
         guard = "if(first+slots*step<=pos) " if choice.get("last_use") else ""
         lines.append(guard + "ch.release(it,lane); }")
-    elif slots < program.steps:
+    elif not local and slots < program.steps:
         lines.append("""if(first+slots*step<=pos) {
             __syncthreads();
             issue(it+slots);
         }""")
-    if choice.get("collective"):
+    if choice.get("collective") and planes == 1:
         lines.append(f"""
         }}
         __syncthreads();
-        if(warp>=4) return;
+        if(warp>={width}) return;
         a.merge_z(sm[0]);
-        if(warp=={owner[23]}) a.publish(p7,p8);
+        if(warp=={owner[reduce]}) a.publish(p7,p8);
         """)
     else:
         lines.append(f"""
         }}
         __syncthreads();
-        if(warp<4) {{
+        if(warp<{width}) {{
             int row=z*4+a.y;
-            a.st.o.store(sm[0].states.o+row*64+a.x*8);
+            a.st.o.store(sm[0].states.o+row*{dim}+a.x*{vector});
             if(!a.x) {{sm[0].states.md[row*2]=a.st.m;sm[0].states.md[row*2+1]=a.st.d;}}
         }}
         __syncthreads();
-        if(warp=={owner[23]}) {{
-            A::State result;
+        if(warp=={owner[reduce]}) {{
             #pragma unroll
-            for(int j=0;j<4;++j) {{
-                int row=j*4+a.y;
-                A::Vector o; o.load(sm[0].states.o+row*64+a.x*8);
-                result.merge(o,sm[0].states.md[row*2],sm[0].states.md[row*2+1]);
+            for(int h=0;h<4;h+={heads}) {{
+                A writer(kv,part,0,pos+1,({y})+h,0);
+                #pragma unroll
+                for(int j=0;j<{strips};++j) {{
+                    int row=j*4+writer.y;
+                    A::Vector o; o.load(sm[0].states.o+row*{dim}+a.x*{vector});
+                    writer.st.merge(o,sm[0].states.md[row*2],sm[0].states.md[row*2+1]);
+                }}
+                writer.publish(p7,p8);
             }}
-            a.st=result;
-            a.publish(p7,p8);
         }}
     """)
     if profile:
-        lines.append("""if(warp<4 && !lane) {
-            auto dst=p11+((part*8+kv)*4+warp)*8;
+        lines.append(f"""if(warp<{width} && !lane) {{
+            auto dst=p11+((part*8+kv)*{width}+warp)*8;
             #pragma unroll
-            for(int j=0;j<4;j++) {dst[j]=cycles[j];dst[j+4]=observations[j];}
-        }""")
-    plan.update(shared_bytes=slots * (8192 + 16), transactions=len(copies), rematerialize={8: members})
+            for(int j=0;j<4;j++) {{dst[j]=cycles[j];dst[j+4]=observations[j];}}
+        }}""")
+    plan.update(
+        shared_bytes=shared, transactions=(2 * strips if local else len(copies)), rematerialize={q: members}
+    )
     if choice.get("flat"):
-        return launch(program, plan, f"8,{splits}", f"8,{warps * 4}", lines)
-    return launch(program, plan, 8 * splits, f"8,4,{warps}", lines)
+        return launch(program, plan, f"8,{splits}", f"{x},{warps * heads}", lines)
+    return launch(program, plan, 8 * splits, f"{x},{heads},{warps}", lines)
 
 
 def gather(program, plan, splits, stripes):
     owner = dict(plan["ops"])
-    start = 25
+    dim, _, z, depth = program.geometry
+    start = len(program.graph) - stripes - 3
+    width = dim // 32
     final = owner[start + stripes]
     if any(owner[i] != final for i in (start + stripes + 1, start + stripes + 2)):
         raise ValueError("Final output needs a contiguous register chain")
@@ -261,24 +330,24 @@ def gather(program, plan, splits, stripes):
         "cudaGridDependencySynchronize();" if plan["acquire"] else "",
         f"""
         [[maybe_unused]] int pos=*p9, lane=threadIdx.x, warp=threadIdx.y, head=blockIdx.x;
-        flashinfer::state_t<2> st;
-        __shared__ float o[{stripes}][64], md[{stripes}][2];
+        flashinfer::state_t<{width}> st;
+        __shared__ float o[{stripes}][{dim}], md[{stripes}][2];
     """,
     ]
     for n in (4, 8):
         if n < splits:
-            lines.append(f"""if(pos<{32 * n}) {{
+            lines.append(f"""if(pos<{z * depth * n}) {{
                 if(warp=={final}) {{
-                    merge_global<{splits},64,32,{n}>(st,p7,p8,head);
-                    normalize<1,32,64,32,false>(st,p10,head);
+                    merge_global<{splits},{dim},32,{n}>(st,p7,p8,head);
+                    normalize<1,32,{dim},32,false>(st,p10,head);
                 }}
                 return;
             }}""")
     if all(owner[start + j] == j for j in range(stripes)) and final == 0 and warps == stripes:
         lines[1] = lines[1].split("__shared__")[0]
-        lines.append(f"""merge_stripes<{splits},64,{splits},{stripes}>(st,p7,p8,head);
-            if(!warp) normalize<1,32,64,32,false>(st,p10,head);""")
-        plan.update(shared_bytes=stripes * 264)
+        lines.append(f"""merge_stripes<{splits},{dim},{splits},{stripes}>(st,p7,p8,head);
+            if(!warp) normalize<1,32,{dim},32,false>(st,p10,head);""")
+        plan.update(shared_bytes=stripes * (dim + 2) * 4)
         return launch(program, plan, 32, f"32,{warps}", lines)
     tasks = [[j for j in range(stripes) if owner[start + j] == w] for w in range(warps)]
     for k in range(max(map(len, tasks))):
@@ -291,34 +360,34 @@ def gather(program, plan, splits, stripes):
         lines.append(f"""{{
             int j={idx};
             if(j>=0) {{
-                flashinfer::state_t<2> v;
+                flashinfer::state_t<{width}> v;
                 #pragma unroll
                 for(int r=0;r<{splits};r+={stripes}) {{
                     int i=head*{splits}+r+j;
-                    flashinfer::vec_t<float,2> x;
-                    x.load(p7+i*64+lane*2);
+                    flashinfer::vec_t<float,{width}> x;
+                    x.load(p7+i*{dim}+lane*{width});
                     v.merge(x,p8[2*i],p8[2*i+1]);
                 }}
-                v.o.store(o[j]+lane*2);
+                v.o.store(o[j]+lane*{width});
                 if(!lane) {{md[j][0]=v.m;md[j][1]=v.d;}}
             }}
         }}""")
     lines.append(f"""__syncthreads();
         if(warp=={final}) {{
-            st.o.load(o[0]+lane*2); st.m=md[0][0]; st.d=md[0][1];
+            st.o.load(o[0]+lane*{width}); st.m=md[0][0]; st.d=md[0][1];
             #pragma unroll
             for(int j=1;j<{stripes};++j) {{
-                flashinfer::vec_t<float,2> v; v.load(o[j]+lane*2);
+                flashinfer::vec_t<float,{width}> v; v.load(o[j]+lane*{width});
                 st.merge(v,md[j][0],md[j][1]);
             }}
-            normalize<1,32,64,32,false>(st,p10,head);
+            normalize<1,32,{dim},32,false>(st,p10,head);
         }}""")
-    plan.update(shared_bytes=stripes * 264)
+    plan.update(shared_bytes=stripes * (dim + 2) * 4)
     return launch(program, plan, 32, f"32,{warps}", lines)
 
 
 def lower(program, layout, choice):
-    flags = {"short", "late", "collective", "flat", "bounded", "last_use"}
+    flags = {"short", "late", "collective", "flat", "bounded", "last_use", "local_async"}
     if (
         not isinstance(choice, dict)
         or "slots" not in choice
@@ -327,8 +396,9 @@ def lower(program, layout, choice):
     ):
         raise ValueError("Unknown or invalid stream implementation")
     a, b = layout["macros"]
-    if [i for i, _ in a["ops"]] != list(range(25)) or [i for i, _ in b["ops"]] != list(
-        range(25, len(program.graph))
+    cut = len(program.graph) - program.extent[2] - 3
+    if [i for i, _ in a["ops"]] != list(range(cut)) or [i for i, _ in b["ops"]] != list(
+        range(cut, len(program.graph))
     ):
         raise ValueError("Unexpected tile domains")
     capacity, splits, stripes = program.extent
@@ -342,7 +412,11 @@ def lower(program, layout, choice):
         for field in ("sync", "sync_when", "reuse", "shared"):
             group.pop(field, None)
     a["execution"] = dict(choice)
-    a["sync"] = ["transaction completion", "slot retirement", "CTA reduction"]
+    a["sync"] = (
+        ["warp wait_group", "append rendezvous", "CTA reduction"]
+        if choice.get("local_async")
+        else ["transaction completion", "slot retirement", "CTA reduction"]
+    )
     b["sync"] = ["CTA reduction"]
     resources = contracts(program)
     for edge in layout["edges"]:
@@ -361,13 +435,23 @@ def contracts(program, bulk=True):
     from inst_resources import Variant as V
 
     _, splits, stripes = program.extent
-    data = "bf16[8,8]"
-    query = "f32[8]"
-    tail = "bf16[8]"
-    moments = "f32[10]"
-    partial = "f32[4]"
+    dim, x, z, t = program.geometry
+    if x == 16 and not bulk:
+        raise ValueError("Scalar lane lowering is not available for this geometry")
+    vector = dim // x
+    width = x * z * 4 // 32
+    size = t * dim * 2
+    partial_bytes = 4 * (dim + 2)
+    result = f"f32[{(vector + 2) * x // 8}]"
+    prob = f"f32[{t + 3}]"
+    scores = f"f32[{t}]"
+    data = f"bf16[{t},{vector}]"
+    query = f"f32[{vector}]"
+    tail = f"bf16[{vector}]"
+    moments = f"f32[{vector + 2}]"
+    partial = f"f32[{dim // 32 + 2}]"
     v = []
-    for i in range(8):
+    for i in range(2 * z):
         if bulk:
             v.append(
                 V(
@@ -376,8 +460,8 @@ def contracts(program, bulk=True):
                     (("tma", 4), ("issue", 2)),
                     350,
                     9,
-                    shared=1024,
-                    traffic=1024,
+                    shared=size,
+                    traffic=size,
                     space="shared",
                     view=i % 2,
                 )
@@ -393,7 +477,7 @@ def contracts(program, bulk=True):
             19,
             space="replicate" if bulk else "register",
             traffic=768,
-            persist=8,
+            persist=vector,
         )
     )
     for latency, cycles in ((72, 12), (34, 4)):
@@ -405,33 +489,51 @@ def contracts(program, bulk=True):
                 latency,
                 10,
                 space="shared" if bulk else "register",
-                traffic=256,
+                traffic=dim * 4,
             )
         )
-    for _ in range(4):
+    for _ in range(width):
         v += [
             V(
                 (data, query, tail),
-                query,
-                (("fp32", 64), ("shuffle", 24), ("ldst", 8), ("issue", 80)),
-                146,
+                scores,
+                (
+                    ("fp32", t * vector),
+                    ("shuffle", t * (x.bit_length() - 1)),
+                    ("ldst", t),
+                    ("issue", t * (vector + 2)),
+                ),
+                82 + t * vector,
                 42,
             ),
-            V((query,), "f32[11]", (("sfu", 18), ("fp32", 34), ("issue", 40)), 94, 14, persist=2),
             V(
-                (data, "f32[11]", tail),
+                (scores,),
+                prob,
+                (("sfu", 2 * t + 2), ("fp32", 4 * t + 2), ("issue", 5 * t)),
+                46 + 6 * t,
+                6 + t,
+                persist=2,
+            ),
+            V(
+                (data, prob, tail),
                 moments,
-                (("ldst", 8), ("fp32", 72), ("issue", 80)),
-                106,
+                (("ldst", t), ("fp32", (t + 1) * vector), ("issue", t * (vector + 2))),
+                42 + t * vector,
                 40,
                 space="shared" if bulk else "register",
-                persist=8,
-                shared=1056 if bulk else 0,
+                persist=vector,
+                shared=partial_bytes * 32 // x if bulk else 0,
             ),
         ]
     v += [
-        V((moments,) * 4, moments, (("fp32", 76), ("sfu", 16), ("ldst", 10)), 160, 32),
-        V((moments,), "", (("ldst", 4),), 22, 5, traffic=1056, space="global"),
+        V(
+            (moments,) * width,
+            result,
+            (("fp32", 19 * width), ("sfu", 4 * width), ("ldst", width * 2 + 2)),
+            40 * width,
+            32,
+        ),
+        V((result,), "", (("ldst", 4),), 22, 5, traffic=4 * partial_bytes, space="global"),
     ]
     for _ in range(stripes):
         n = splits // stripes
@@ -442,14 +544,14 @@ def contracts(program, bulk=True):
                 (("ldst", n * 2), ("fp32", n * 7), ("sfu", 4 * n)),
                 340 + 24 * n,
                 32,
-                shared=264 if bulk else 0,
-                traffic=264 * n,
+                shared=partial_bytes if bulk else 0,
+                traffic=partial_bytes * n,
                 space="shared" if bulk else "register",
             )
         )
     v += [
         V((partial,) * stripes, partial, (("fp32", 7 * stripes), ("sfu", 4 * stripes)), 24 * stripes, 24),
-        V((partial,), "bf16[2]", (("sfu", 4), ("fp32", 3)), 19, 6),
-        V(("bf16[2]",), "", (("ldst", 1),), 8, 2, space="global", traffic=128),
+        V((partial,), f"bf16[{dim // 32}]", (("sfu", 4), ("fp32", 3)), 19, 6),
+        V((f"bf16[{dim // 32}]",), "", (("ldst", 1),), 8, 2, space="global", traffic=2 * dim),
     ]
     return v

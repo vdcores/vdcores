@@ -1,4 +1,4 @@
-"""Instruction bindings for a 64-wide four-query-head GQA split.
+"""Instruction bindings for a four-query-head GQA split.
 
 This module supplies lane arithmetic and array addressing only. In particular,
 there are no templates for which actions share a warp or cross a grid.
@@ -245,17 +245,63 @@ def gqa(capacity, splits, stripes=8):
     from inst_donors.streams import lower
 
     p.extent = (capacity, splits, stripes)
+    p.geometry = (64, 8, 4, 8)
     p.specialize = lower
+    return p
+
+
+def vector_program(capacity, region, dim):
+    """Separate the Z strips from the independent head groups in each strip.
+
+    Coefficient order is fixed by the input layout. A strip supplies one or
+    more warps, each processing 32/X heads. The integer operands define the
+    reuse of a shared strip without assigning any physical owners.
+    """
+    from inst_donors.streams import lower
+
+    x, y, z, t, splits, stripes = (region[k] for k in ("x", "y", "z", "t", "splits", "merge_warps"))
+    if (dim, x, y, z, t) == (64, 8, 4, 4, 8):
+        return gqa(capacity, splits, stripes)
+    if (dim, x, y, z, t) not in ((128, 16, 4, 2, 16), (64, 16, 4, 8, 8)):
+        raise ValueError("Unsupported vector fragment geometry")
+    if min(capacity, splits, stripes) < 1 or splits % stripes:
+        raise ValueError("Invalid state reduction geometry")
+    span = z * t * splits
+    p = Program(
+        ["BF*"] * 7 + ["float*", "float*", "const int*", "BF*"],
+        8 * splits,
+        steps=(capacity + span - 1) // span,
+        extent=(capacity, splits, stripes),
+        geometry=(dim, x, z, t),
+        specialize=lower,
+    )
+    width = dim // x
+    prefix = [[p.add("read.prefix", [], "BF", t * width, None) for _ in range(2)] for _ in range(z)]
+    q = p.add("rope_q", [], "float", width, None, acquire=True, cadence="first")
+    tails = [p.add("write.append", [], "BF", width, None, acquire=True, cadence="first") for _ in range(2)]
+    parts = []
+    for k, v in prefix:
+        for _ in range(x * y // 32):
+            score = p.add("attn_qk", [k, q, tails[0]], "float", t, None)
+            prob = p.add("attn_online", [score], "float", t + 3, None)
+            parts.append(p.add("attn_pv", [v, prob, tails[1]], "float", width + 2, None))
+    total = p.add("state.reduce", parts, "float", (width + 2) * (x * y // 32), None, cadence="last")
+    done = p.add("state.write", [total], "float", 0, None, cadence="last")
+    pieces = [
+        p.add("state.gather", [], "float", dim // 32 + 2, None, grid_after=(done,), blocks=32)
+        for _ in range(stripes)
+    ]
+    agg = p.add("state.merge", pieces, "float", dim // 32 + 2, None, blocks=32)
+    norm = p.add("state.normalize", [agg], "BF", dim // 32, None, blocks=32)
+    p.add("write", [norm], "BF", 0, None, blocks=32)
     return p
 
 
 def bind(ir, capacity, region):
     """Extract live ports from unpartitioned SSA. Follow operands, ignoring order."""
     shape = ir["model"]
-    if (shape["heads"], shape["kv_heads"], shape["head_dim"]) != (32, 8, 64):
-        raise ValueError("The GQA lane binding needs 32 heads, eight KV heads and dimension 64")
-    if tuple(region[k] for k in "xyzt") != (8, 4, 4, 8):
-        raise ValueError("Use the four-row 8-lane GQA coefficient order for the fragment binding")
+    if (shape["heads"], shape["kv_heads"]) != (32, 8):
+        raise ValueError("The GQA binding needs 32 query heads and eight KV heads")
     ops = ir["instructions"]
     definitions = {v: op for op in ops for v in op["outputs"]}
     users = {v: op for op in ops for v in op["inputs"]}
@@ -284,7 +330,7 @@ def bind(ir, capacity, region):
         sites[pv["outputs"][0]] = (inputs, outputs, partials, names)
     if len(sites) != shape["layers"]:
         raise ValueError("Missing layer bindings")
-    return gqa(capacity, region["splits"], region["merge_warps"]), sites
+    return vector_program(capacity, region, shape["head_dim"]), sites
 
 
 def install(plan, binding, region):

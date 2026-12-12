@@ -75,7 +75,8 @@ def main(args):
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa").eval()
     policy = resolve_policy(model_shape(model.config.to_dict()),
                             args.capacity or model.config.max_position_embeddings, args.kv_policy,
-                            worker_owned=args.attention_link == "queue")
+                            worker_owned=args.attention_link == "queue",
+                            use_range=args.attention_link == "auto" and not (args.unstaged or args.tile_waits))
     if policy == "auto" and (args.tile_waits or args.unstaged):
         raise ValueError("Select a live layout with --kv-policy to profile tile placement")
     if args.unstaged or args.tile_waits:

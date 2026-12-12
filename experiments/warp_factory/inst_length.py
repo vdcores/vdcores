@@ -51,7 +51,7 @@ def block_shape(spec):
     return spec.get("x", 16), spec["y"] * spec["z"]
 
 
-def resolve_policy(model, capacity, policy, *, worker_owned=False):
+def resolve_policy(model, capacity, policy, *, worker_owned=False, use_range=True):
     """Resolve a measured policy before compiling its attention connections."""
     if policy == "auto":
         if (model["heads"], model["kv_heads"]) != (32, 8) or capacity <= 256:
@@ -61,6 +61,10 @@ def resolve_policy(model, capacity, policy, *, worker_owned=False):
         if size == "1b":
             # Queue workers require the cooperative control for the same geometry.
             filename = "inst-long-1b-h100.json.gz" if worker_owned else "inst-frontiers-1b-h100.json.gz"
+        # These mappings own the internal launch edge and the split reduction
+        # extent. A smaller allocation can change the number of stripes.
+        if size and capacity == 131072 and use_range and not worker_owned:
+            filename = f"inst-range-{size}-h100.json.gz"
         path = HERE / "results" / filename
         return load_policy(path, model, auto=True) if size and path.exists() else "uniform"
     if isinstance(policy, Path) or (isinstance(policy, str) and policy.endswith((".json", ".json.gz"))):
