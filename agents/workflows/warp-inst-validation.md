@@ -66,9 +66,33 @@ For a workload-specific policy, pass e.g. `--lengths 224 1024 4096 8192 --weight
 
 The [optimizer](../../experiments/warp_factory/inst_length_tune.py) uses dynamic programming to propose a flexible layout, same-thread-count kernel regions and independently shaped graph regions. It retimes the compiled schedules on a second seed with extra boundary-crossing requests. Extra probes participate in correctness checks and carry no timing weight. In order of increasing deployment complexity, a candidate needs at least a 0.2% improvement over the incumbent. The saved report includes raw samples, the catalog, policy, weights and numerical checks. Pass it directly to the app with `--kv-policy`, use a single layout name, or let `auto` load the matching H100 result. In Python, `GenerationSession(..., kv_policy=[[1, "parallel"], [2049, "long64"]])` requests graph regions. For in-kernel selection pass `kv_policy={"dispatch": "kernel", "regions": [[1, "slim16"], [513, "slim32"]]}`. The start is the one-based length including the new KV row, independent of the requested output count.
 
+### Derive warp placement from a trace
+
+Use a split graph with one live layout per body. With `LLAMA1B` set to the checkpoint, replay the cooperative control and search the middle region as follows.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/composition
+mkdir -p "$D"
+OLD=$W/results/inst-long-1b-h100.json.gz
+python "$W/inst_composition_check.py"
+na run python "$W/inst_composition_check.py" --gpu "$D/pointwise.json"
+na run python "$W/inst_length_profile.py" --model "$LLAMA1B" --kv-policy "$OLD" \
+    --tile-waits --lengths 224 4096 8192 32768 65536 130944 --output "$D/fused-profile.json"
+na run python "$W/inst_length_tune.py" --model "$LLAMA1B" --compose-profile "$D/fused-profile.json" \
+    --lengths 4096 8192 --rounds 9 --confirm 17 --steps 32 --output "$D/middle.json"
+na run python tests/script/warp_length_check.py --model "$LLAMA1B" --check-staging
+```
+
+Add `--unstaged` to the profiler to discard placement hints and begin with synchronous reads at identical geometry. Use a separate output path. Tune either trace with `--lengths 32768 65536 130944 --rounds 5 --confirm 11 --steps 16` for the longest body. Without `--lengths` the tuner uses every profiled prompt and retests a joint policy when multiple sites win. The archived joint run used `--rounds 3 --confirm 9 --steps 8`. Unmeasured sites retain the input policy. Pass a completed tuning report to `--kv-policy` for replay.
+
+Read `evidence` for the loop graph and consumer cycles, `trials` for the signal and placement patch, and `holdout` for shuffled decode medians on another prompt. The probe times the consumer region through readiness with `clock64` in a separate capture. It includes local work and its boundaries vary with placement. Compare final latency using uninstrumented graphs. A candidate must match token IDs, first-step attention and logits, and final logits exactly. A promotion needs at least 0.2% lower weighted relative latency. Queue workers own their warp assignments. Connection tests including the queue use the compatible cooperative control when the policy is automatic.
+
+[Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) drives the 1B default.
+
 ### Refine a long-context policy
 
-Profile a live decoder separately from latency measurements. `inst_length_profile.py` labels actual graph launches with CUPTI. Interpret overlapping intervals using the total span and per-edge overlap. The kernel durations include time waiting for PDL. Set `LLAMA1B` to the local snapshot. The following reproduces the final 1B search. The catalog also contains variants from the earlier sweeps.
+Profile a live decoder separately from latency measurements. `inst_length_profile.py` labels actual graph launches with CUPTI. Interpret overlapping intervals using the total span and per-edge overlap. The kernel durations include time waiting for PDL. Set `LLAMA1B` to the local snapshot. The following reproduces the earlier 1B geometry and connection search. The catalog also contains variants from the earlier sweeps.
 
 ```sh
 W=experiments/warp_factory

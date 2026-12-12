@@ -130,7 +130,17 @@ def observation(report, plan, trace):
         )
         for pair, samples in pairs.items()
     }
+    sites = []
+    for macro in plan["macros"]:
+        if "tile_site" in macro:
+            site = macro["tile_site"]
+            role = macro["kind"]
+            sites.append(dict(key=site["key"], role=role, loop=site["loop"],
+                              current=macro["tile_loops"][0]["plan"]["choice"] if "tile_loops" in macro else None,
+                              profile=dict(tiles_per_cta=site["tiles_per_cta"],
+                                           exclusive_fraction=exclusive[role]/max(attributed[role], 1e-9))))
     return dict(
+        tile_loops=sites,
         geometry=geometry,
         warp_placements=movement_profile(plan, report.get("dense_resources", {})),
         attributed_us=dict(attributed),
@@ -171,7 +181,8 @@ def propose(catalog, observed, incumbent, history, width):
     variants = Counter(name for step in history for name in step["trials"])
     tried.add(digest(incumbent))
     ranked = []
-    for group in catalog:
+    from inst_composition import proposals as placement_proposals
+    for group in [*catalog, *placement_proposals(observed)]:
         us = sum(observed["attributed_us"].get(k, 0) for k in group["roles"])
         if us:
             ranked.append((visits[group["id"]], -us, group))

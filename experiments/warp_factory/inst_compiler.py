@@ -802,6 +802,14 @@ def compile_program(
     from inst_dependencies import realization
 
     transfers = realization(graph, chosen, macros)
+    from inst_donors.tiles import bind_pointwise
+
+    placement = graph.schedule.get("composition", {})
+    for m in macros:
+        if m["kind"] == "pointwise":
+            bind_pointwise(m, program["batch"], placement)
+    if set(placement) - {m["tile_site"]["key"] for m in macros if "tile_site" in m}:
+        raise ValueError("A requested warp placement has no compatible tile loop in this cover")
     completion_values = {
         e["operand"]: value((), dtype="token", role="completion", producer=e["producer"])
         for e in graph.edges

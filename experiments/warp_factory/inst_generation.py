@@ -100,7 +100,7 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
             or config.get("attention_bias") or config.get("mlp_bias")
             or rope.get("rope_type", rope.get("type", "default")) not in ("default", "llama3", "linear")):
         raise ValueError("Generation requires bias-free Llama SiLU projections and static rotary frequencies")
-    kv_policy = resolve_policy(model_shape(config), capacity, kv_policy)
+    kv_policy = resolve_policy(model_shape(config), capacity, kv_policy, worker_owned=attention_link == "queue")
     if attention_link == "auto" and isinstance(kv_policy, dict):
         attention_link = kv_policy.get("attention_link", "auto")
     plan = compile_llama(config, 1, 256, sm=90, schedule_profile=_attention_schedule(config, attention_link))
@@ -144,6 +144,8 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
             if k == "ready_group":
                 if len(regions) > 1 or [stage["kind"] for stage in m["stages"]] != ["attn_chunk", "attn_merge"]:
                     raise ValueError("Queued attention requires one layout per graph body and a chunk/merge cut")
+                if any("placement" in r for r in regions):
+                    raise ValueError("The persistent worker grid owns the warp assignment")
                 attrs["merge_warps"] = regions[0]["merge_warps"] if regions else 1
                 # The successor FIFO has one entry per query head.
                 chunks = max(attrs["y"], chunks)
@@ -158,6 +160,7 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
                 if not regions:
                     m["state_inputs"] = []
             if k == "attn_chunk":
+                lower.bind_tiles(m, regions or [dict(attrs, splits=chunks)], dim)
                 for name in m["outputs"][-2:]:
                     values[name]["shape"][2] = chunks
         elif k in ("argmax", "argmax_merge"):
@@ -299,7 +302,10 @@ class GenerationSession:
             for region in generation["kv_regions"][1:]:
                 ends.append(region["start"] - 1)
                 plan = compile_generation(self.model.config.to_dict(), self.capacity,
-                                          token_link=generation["token_link"], kv_policy=region["name"],
+                                          token_link=generation["token_link"],
+                                          kv_policy=dict(dispatch="graph", regions=[[1, region["name"]]],
+                                                         composition={region["name"]: region["placement"]}
+                                                         if "placement" in region else {}),
                                           attention_link=generation["attention_link"])
                 bodies.append(self._variant_program(plan))
         ends.append(self.capacity)

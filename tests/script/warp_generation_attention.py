@@ -10,6 +10,8 @@ from transformers import AutoModelForCausalLM
 
 from warp_generation_check import GenerationSession, prompt
 from inst_generation import ATTENTION_PDL
+from inst_ir import model_shape
+from inst_length import resolve_policy
 from inst_evolve import save
 from inst_length_tune import rewind, select_connections
 from inst_tune import read_json
@@ -20,8 +22,11 @@ def main(args):
     model = AutoModelForCausalLM.from_pretrained(
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
+    # Use the same feasible placement on every arm of a connection-only test.
+    policy = resolve_policy(model_shape(model.config.to_dict()), args.capacity, args.kv_policy,
+                            worker_owned="queue" in args.links)
     sessions = {link: GenerationSession(model, args.capacity, attention_link=link, token_link=args.token_link,
-                                        kv_policy=args.kv_policy,
+                                        kv_policy=policy,
                                         replay_block=1, eos_token_ids=[128002])
                 for link in args.links}
     control = next(iter(sessions.values()))

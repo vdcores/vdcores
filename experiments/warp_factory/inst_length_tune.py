@@ -10,7 +10,8 @@ import statistics
 import torch
 from transformers import AutoModelForCausalLM
 
-from inst_evolve import save
+from inst_evolve import propose as compose, save
+from inst_tune import patch_schedule, read_json
 from inst_fixture import errors
 from inst_generation import GenerationSession, compile_generation
 from inst_ir import model_shape
@@ -41,7 +42,7 @@ def rewind(session, length, token):
     session.program.seed_cycle()
 
 
-def measure(sessions, lengths, steps, rounds, seed):
+def measure(sessions, lengths, steps, rounds, seed, *, exact=False):
     baseline = next(iter(sessions))
     control = sessions[baseline]
     rng = random.Random(seed)
@@ -74,10 +75,14 @@ def measure(sessions, lengths, steps, rounds, seed):
             if not math.isfinite(error + attention_mae[name]):
                 raise AssertionError(f"Nonfinite output from {name} after {length} tokens")
             relative_mae[name] = error
+            if exact:
+                torch.testing.assert_close(logits, reference, rtol=0, atol=0)
+                torch.testing.assert_close(attention, first_attention, rtol=0, atol=0)
         if not rounds:
             results[length] = dict(relative_mae=relative_mae, attention_mae=attention_mae, top1=top1)
             continue
         expected = {}
+        final = {}
         samples = {k: [] for k in sessions}
         for iteration in range(rounds + 1):
             rng.shuffle(names)
@@ -89,9 +94,15 @@ def measure(sessions, lengths, steps, rounds, seed):
                 assert len(tokens) == steps and s.next_position == length+steps
                 if not iteration:
                     expected[name] = tokens.clone()
+                    if exact:
+                        final[name] = s.program.outputs["logits"].clone()
                 else:
                     torch.testing.assert_close(tokens, expected[name])
                     samples[name].append(events[0].elapsed_time(events[1])/steps)
+        if exact:
+            for name in names:
+                torch.testing.assert_close(expected[name], expected[baseline])
+                torch.testing.assert_close(final[name], final[baseline], atol=0, rtol=0)
         medians = {k: statistics.median(v) for k, v in samples.items()}
         print(length, {k: round(v, 4) for k, v in medians.items()}, flush=True)
         results[length] = dict(samples=samples, median_ms=medians, relative_mae=relative_mae,
@@ -129,6 +140,9 @@ def refine_suffix(incumbent, screen, weights, max_regions, guard=None):
         policy = dict(dispatch="graph", regions=prefix+suffix)
         if isinstance(incumbent, dict) and "attention_link" in incumbent:
             policy["attention_link"] = incumbent["attention_link"]
+        if isinstance(incumbent, dict) and incumbent.get("composition"):
+            policy["composition"] = {n: incumbent["composition"][n] for _, n in prefix
+                                     if n in incumbent["composition"]}
         if policy not in candidates.values():
             candidates[name] = policy
     return candidates
@@ -146,6 +160,79 @@ def select(holdout, weights, candidates):
         if scores[name] < scores[winner] * 0.998:
             winner = name
     return dict(scores=scores, winner=winner, policy=candidates[winner])
+
+
+def combine_placements(screen, weights, evidence, candidates, trials):
+    """Select independently on the prefixes that execute each body, then remeasure their union."""
+    result = candidates["incumbent"]
+    selected = {}
+    for key in sorted({site["key"] for sites in evidence.values() for site in sites}):
+        subset = {n: weights[n] for n, sites in evidence.items() if any(s["key"] == key for s in sites)}
+        choices = {"incumbent": candidates["incumbent"]}
+        choices.update({n: candidates[n] for n, t in trials.items() if key in t["patch"]["composition"]})
+        winner = select(screen, subset, choices)["winner"]
+        if winner != "incumbent":
+            result = patch_schedule(result, trials[winner]["patch"])
+            selected[key] = winner
+    return result, selected
+
+
+def tune_placement(args, control, incumbent, weights, trace):
+    """Feed measured tile stalls to the ordinary schedule proposer at fixed geometry."""
+    generation = control.plan["generation"]
+    if (trace["checkpoint"] != args.model.name or trace["gpu"] != torch.cuda.get_device_name()
+            or trace["generation"] != generation):
+        raise ValueError("Profile the same checkpoint, device and schedule before tuning placement")
+    if not isinstance(incumbent, dict):
+        incumbent = dict(dispatch="graph", regions=[[1, incumbent]] if isinstance(incumbent, str) else incumbent)
+    if generation["attention_link"] != "auto":
+        incumbent = dict(incumbent, attention_link=generation["attention_link"])
+    candidates, trials, evidence = {"incumbent": incumbent}, {}, {}
+    for length in sorted(weights, reverse=True):
+        if "observation" not in trace["results"].get(str(length), {}):
+            raise ValueError(f"Need --tile-waits measurements at {length}")
+        obs = trace["results"][str(length)]["observation"]
+        evidence[length] = obs["tile_loops"]
+        # The same loop can be hot at several lengths. History prevents
+        # compiling a placement twice when probing the same physical body.
+        choices, new = compose([], obs, incumbent, [dict(trials=trials)], args.width)
+        candidates.update(choices)
+        trials.update(new)
+    report = dict(model=control.plan["model"], checkpoint=args.model.name, gpu=trace["gpu"],
+                  capacity=control.capacity, catalog=CATALOG, weights=weights, seed=args.seed,
+                  steps=args.steps, candidates=candidates, trials=trials, evidence=evidence)
+    save(args.output, report)
+    sessions = {"incumbent": control}
+    for name in trials:
+        print("Capturing", name, flush=True)
+        sessions[name] = variant(control, candidates[name])
+    screen = measure(sessions, weights, args.steps, args.rounds, args.seed, exact=True)
+    selected = select(screen, weights, candidates)
+    joint, parts = combine_placements(screen, weights, evidence, candidates, trials)
+    report.update(screen=screen, proposal=selected, selected_by_site=parts)
+    save(args.output, report)
+    # Tie-breaking can keep a simpler schedule within 0.2% of the minimum.
+    # Always validate the proposal. If it lost to the incumbent, probe the
+    # closest challenger for evidence without promoting it on that run.
+    keep = {"incumbent": incumbent}
+    if trials:
+        best = selected["winner"]
+        if best == "incumbent":
+            best = min(trials, key=selected["scores"].get)
+        keep[best] = candidates[best]
+    if len(parts) > 1:
+        keep["joint"] = joint
+        sessions["joint"] = variant(control, joint)
+    checks = set(weights)
+    for r in generation["kv_regions"][1:]:
+        checks.add(max(1, r["start"]-1-args.steps//2))
+    held = measure({n: sessions[n] for n in keep}, checks, args.steps, args.confirm, args.seed+1, exact=True)
+    selection = select(held, weights, keep)
+    if selection["winner"] not in ("joint", selected["winner"]):
+        selection.update(winner="incumbent", policy=incumbent)
+    report.update(holdout=held, selection=selection, exact=True)
+    save(args.output, report)
+    print(selection, flush=True)
 
 
 def select_connections(profile, comparison):
@@ -180,8 +267,18 @@ def main(args):
         args.model, dtype=torch.bfloat16, device_map={"": "cuda"}, attn_implementation="sdpa"
     ).eval()
     incumbent = load_policy(args.refine_from, model_shape(model.config.to_dict())) if args.refine_from else None
+    trace = read_json(args.compose_profile) if args.compose_profile else None
+    if trace and not incumbent:
+        incumbent = trace["policy"]
+    if trace:
+        args.max_context = args.max_context or trace["generation"]["capacity"]
+        args.lengths = args.lengths or sorted(map(int, trace["results"]))
+    elif not args.lengths:
+        args.lengths = [32, 128, 224, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384, 32768, 65536, 131056]
     link = incumbent.get("attention_link", "auto") if isinstance(incumbent, dict) else "auto"
-    control = GenerationSession(model, args.max_context, kv_policy="uniform", replay_block=1,
+    if trace:
+        link = trace["generation"]["attention_link"]
+    control = GenerationSession(model, args.max_context, kv_policy=incumbent if args.compose_profile else "uniform", replay_block=1,
                                 eos_token_ids=[128002], attention_link=link)
     lengths = [n for n in args.lengths if n+args.steps <= control.capacity]
     if not lengths or len(set(lengths)) != len(lengths) or min(lengths) < 1:
@@ -192,6 +289,8 @@ def main(args):
         weights = dict(zip(lengths, args.weights, strict=True))
         if not all(math.isfinite(w) and w > 0 for w in weights.values()):
             raise ValueError("Supply a positive finite weight per measured prefix")
+    if args.compose_profile:
+        return tune_placement(args, control, incumbent, weights, trace)
     sessions = {"uniform": control}
     for name in args.layouts or LAYOUTS:
         if name in sessions:
@@ -243,11 +342,12 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layouts", nargs="+", choices=LAYOUTS)
+    parser.add_argument("--compose-profile", type=Path, help="Recompose the measured tile instructions at fixed geometry")
+    parser.add_argument("--width", type=int, default=16, help="Number of placement probes per observation")
     parser.add_argument("--refine-from", type=Path,
                         help="Keep this profile through the shortest prompt and tune up to --max-regions after it")
     parser.add_argument("--max-context", type=int)
-    parser.add_argument("--lengths", type=int, nargs="+",
-                        default=[32, 128, 224, 384, 512, 768, 1024, 1536, 2048, 4096, 8192, 16384, 32768, 65536, 131056])
+    parser.add_argument("--lengths", type=int, nargs="+")
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=17041)
@@ -256,6 +356,6 @@ if __name__ == "__main__":
     parser.add_argument("--weights", type=float, nargs="+",
                         help="Relative importance of latency at each measured length, equal by default")
     args = parser.parse_args()
-    if min(args.rounds, args.confirm, args.max_regions, args.steps) < 1:
+    if min(args.rounds, args.confirm, args.max_regions, args.steps, args.width) < 1:
         parser.error("Round counts, region limit and step count must be positive")
     main(args)

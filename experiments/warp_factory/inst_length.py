@@ -51,13 +51,16 @@ def block_shape(spec):
     return spec.get("x", 16), spec["y"] * spec["z"]
 
 
-def resolve_policy(model, capacity, policy):
+def resolve_policy(model, capacity, policy, *, worker_owned=False):
     """Resolve a measured policy before compiling its attention connections."""
     if policy == "auto":
         if (model["heads"], model["kv_heads"]) != (32, 8) or capacity <= 256:
             return "auto"
         size = {(64, 16): "1b", (128, 32): "8b"}.get((model["head_dim"], model["layers"]))
-        filename = "inst-long-1b-h100.json.gz" if size == "1b" else f"inst-length-{size}-h100.json.gz"
+        filename = f"inst-length-{size}-h100.json.gz"
+        if size == "1b":
+            # Queue workers require the cooperative control for the same geometry.
+            filename = "inst-long-1b-h100.json.gz" if worker_owned else "inst-composition-1b-h100.json.gz"
         path = HERE / "results" / filename
         return load_policy(path, model, auto=True) if size and path.exists() else "uniform"
     if isinstance(policy, Path) or (isinstance(policy, str) and policy.endswith((".json", ".json.gz"))):
@@ -70,8 +73,11 @@ def compile_regions(model, capacity, policy):
     policy = resolve_policy(model, capacity, policy)
     if policy == "auto":
         return "kernel", []
-    dispatch = "graph"
+    dispatch, placement = "graph", {}
     if isinstance(policy, dict):
+        placement = policy.get("composition", {})
+        if not isinstance(placement, dict) or set(placement)-LAYOUTS.keys():
+            raise ValueError("Unknown placement target")
         dispatch, policy = policy.get("dispatch"), policy.get("regions")
     if dispatch not in ("graph", "kernel"):
         raise ValueError("Expected graph or kernel KV dispatch")
@@ -94,6 +100,8 @@ def compile_regions(model, capacity, policy):
         if start > capacity:
             continue
         r = layout(name, model["head_dim"])
+        if name in placement:
+            r["placement"] = placement[name]
         if regions:
             p = regions[-1]
             if dispatch == "kernel" and block_shape(p) != block_shape(r):

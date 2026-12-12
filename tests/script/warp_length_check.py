@@ -9,8 +9,8 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from warp_generation_check import GenerationSession, numerical, prompt
-from inst_length import HERE, LAYOUTS, compile_regions, load_policy, propose
-from inst_length_tune import refine_suffix, rewind, select, select_connections, variant
+from inst_length import HERE, LAYOUTS, compile_regions, load_policy, propose, resolve_policy
+from inst_length_tune import combine_placements, refine_suffix, rewind, select, select_connections, variant
 from inst_partition_check import MODEL
 
 
@@ -51,6 +51,18 @@ def check_compiler():
     old = load_policy(HERE / "results/inst-length-1b-h100.json.gz", MODEL)
     assert old["regions"][-1][1] == "long128"
     assert compile_regions(MODEL, 131072, "auto")[1][-1]["stages"] > 1
+    control = resolve_policy(MODEL, 131072, "auto", worker_owned=True)
+    policy = resolve_policy(MODEL, 131072, "auto")
+    assert policy["regions"] == control["regions"] and "composition" not in control
+    assert compile_regions(MODEL, 131072, policy)[1][2]["placement"]["producer_warps"] == 1
+    # Separate sites can choose different owners even when neither wins the whole sweep.
+    rows = {1: fixture(dict(incumbent=1., a=.9, b=1.)), 2: fixture(dict(incumbent=1., a=1., b=.8))}
+    sites = {1: [dict(key="x")], 2: [dict(key="y")]}
+    trials = {name: dict(patch=dict(composition={key: dict(producer_warps=i)}))
+              for i, (name, key) in enumerate((("a", "x"), ("b", "y")))}
+    candidates = {"incumbent": {}, **{name: t["patch"] for name, t in trials.items()}}
+    joint, parts = combine_placements(rows, {1: 1., 2: 1.}, sites, candidates, trials)
+    assert parts == {"x": "a", "y": "b"} and joint["composition"]["y"]["producer_warps"] == 1
     try:
         compile_regions(MODEL, 4096, dict(dispatch="kernel", regions=[[1, "slim64"], [257, "vecPipe64"]]))
     except ValueError:
@@ -78,6 +90,11 @@ def check_staging(model):
     sync = dict(LAYOUTS["vecWide160"], stages=1)
     with patch.dict(LAYOUTS, sync=sync):
         wide = [variant(control, n) for n in ("sync", "vecWide160")]
+    for method in ("async", "bulk"):
+        for producers in (1, 2):
+            placement = dict(slots=2, producer_warps=producers, copy=method)
+            wide.append(variant(control, dict(dispatch="graph", regions=[[1, "vecWide160"]],
+                                              composition={"vecWide160": placement})))
     ids = prompt(control.capacity).cuda()
     control.reset(ids)
     # Descending positions preserve the shared causal prefix. Cross the

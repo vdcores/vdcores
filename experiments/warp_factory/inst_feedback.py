@@ -38,6 +38,7 @@ def select(program, profile, sm):
         return {}
     schedule = matches[0]["schedule"]
     supported = {
+        "composition",
         "costs",
         "pdl_credit_us",
         "attention",

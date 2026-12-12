@@ -16,9 +16,11 @@ from flashinfer_decode import acquire_sources, HEADERS_SHA256, CCCL_SHA256, CCCL
 
 
 if __package__:
+    from .tiles import bind_tiles, lower_tiles, lower_pointwise
     from .operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
 else:
     sys.path.insert(0, str(HERE.parent))
+    from inst_donors.tiles import bind_tiles, lower_tiles, lower_pointwise
     from operands import ATT, MERGE, NORM, ROPE, check_operands, cut_formals
 from llama.inst_warp_order import WarpOrder, attention_site, wrap
 
@@ -70,46 +72,6 @@ def ordered_attention(inst, code, positions, vector_width, ticket, count):
     return wrap(inst, code, "a.tid", ticket, count, input_reg=inputs[inst["op"]], checkpoint=checkpoint)
 
 
-def tile_actions(macro, storage):
-    actions = {"attn_qk": f"a.qk({storage});", "attn_online": "a.online(first);", "attn_pv": f"a.pv({storage});"}
-    return [actions[i["op"]] for i in macro["insts"] if i["op"] in actions]
-
-
-def generation_chunk(macro, capacity, part, tile, splits, early_cache, stages):
-    lines = [f"int first={part}*A::tile;"]
-    if stages > 1:
-        stride = splits * tile
-        lines.append(f"if(first<=pos) a.prime<{stages},{stride}>(sm,p3,p4,first);")
-        if early_cache:
-            lines.append("cudaGridDependencySynchronize();")
-        lines.extend(["if(first>pos) return;", "a.rope_q(p0,p1,p2);", "int slot=0;",
-                      f"for(; first<=pos; first+={stride}, slot=(slot+1)%{stages}) {{",
-                      "a.rope_kv(sm[slot],p0,p1,p2,p5,p6,first);",
-                      f"a.advance<{stages},{stride}>(sm,p3,p4,first,slot);"])
-        lines.extend(tile_actions(macro, "sm[slot]"))
-        lines.extend(["}", "__syncthreads();", "a.merge_z(sm[0]);", "if(!a.z) a.publish(p7,p8);"])
-        return lines
-    stage = ("if(first+A::tile<=pos) a.stage<false,true,true,true>(sm,p3,p4,first); "
-             "else if(first<=pos) a.stage<true>(sm,p3,p4,first);")
-    if early_cache:
-        lines.extend([stage, "cudaGridDependencySynchronize();"])
-    lines.extend(["if(first>pos) return;",
-                  "a.rope_q(p0,p1,p2);"])
-    if splits*tile < capacity:
-        lines.append(f"for(; first<=pos; first+={splits*tile}) {{")
-    if not early_cache:
-        lines.append(stage)
-    elif splits*tile < capacity:
-        lines.append(f"if(first!={part}*A::tile) {{{stage}}}")
-    lines.extend(["a.rope_kv(sm,p0,p1,p2,p5,p6,first);", "__syncthreads();"])
-    lines.extend(tile_actions(macro, "sm"))
-    lines.append("__syncthreads();")
-    if splits*tile < capacity:
-        lines.append("}")
-    lines.extend(["a.merge_z(sm);", "if(!a.z) a.publish(p7,p8);"])
-    return lines
-
-
 def region_branch(regions, index):
     if index+1 == len(regions):
         return "else {" if index else "{"
@@ -121,6 +83,11 @@ def region_branch(regions, index):
 def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
     attrs = macro["attrs"]
     regions = attrs.get("kv_regions") or [dict(attrs, splits=stride)]
+    expected = dict(macro)
+    bind_tiles(expected, regions, dim)
+    programs = macro.get("tile_loops", expected["tile_loops"])
+    if programs != expected["tile_loops"]:
+        raise ValueError("Physical placement disagrees with the live tile region")
     groups = min(q//r["y"] for r in regions)
     blocks = max(q//r["y"]*r["splits"] for r in regions)
     shape = (groups, blocks//groups, 1)
@@ -130,8 +97,8 @@ def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
         lines.append(f"using A{i}=Attention<{q},{kv},{dim},{capacity},{x},{y},{z},{t},{stride}>;")
     # A block takes exactly one path. Overlay the KV and reduction scratch
     # even when different paths have different physical tile shapes.
-    fields = " ".join(f"A{i}::Storage s{i}" + (f"[{r['stages']}];" if r.get("stages", 1) > 1 else ";")
-                      for i, r in enumerate(regions))
+    fields = " ".join(f"A{i}::Storage s{i}[{p['plan']['choice']['slots']}];"
+                      for i, p in enumerate(programs))
     lines.append(f"__shared__ union Scratch {{ {fields} }} scratch;")
     for i, r in enumerate(regions):
         y, z, t = (r[n] for n in "yzt")
@@ -141,15 +108,15 @@ def generation_tiles(macro, q, kv, dim, capacity, stride, early_cache):
         if q//y*r["splits"] < blocks:
             wait = "cudaGridDependencySynchronize();" if early_cache else ""
             lines.append(f"if(part>={r['splits']}) {{ {wait} return; }}")
-        if y == attrs["y"]:
+        if y == attrs["y"] and not programs[i]["plan"]["choice"]["producer_warps"]:
             lines.append("A a(group,part,0,pos+1);")
         else:
             lines.extend(["int yz=threadIdx.y+blockDim.y*threadIdx.z;",
-                          f"A a(group,part,0,pos+1,yz%{y},yz/{y});"])
-        end = regions[i+1]["start"]-1 if i+1 < len(regions) else capacity
-        lines.extend(generation_chunk(macro, end, "part", z*t, r["splits"], early_cache, r.get("stages", 1)))
+                          f"A a(group,part,0,pos+1,yz%{y},(yz/{y})%{z});"])
+        lines.extend(lower_tiles(programs[i], dim, z*t*r["splits"], early_cache,
+                                 macro.get("profile_tiles", False)))
         lines.append("}")
-    return shape, lines
+    return shape, programs[0]["plan"]["threads"], lines
 
 
 def generation_merge(regions, stride, dim):
@@ -315,8 +282,10 @@ def emit(macro, model, batch, context):
                 raise ValueError("Live KV tiles require batch one")
             block=f"dim3({X},{Y},{Z})"
             sig[-2:]=["float*","float*"]
-            (nx, ny, nz), tiles = generation_tiles(macro,Q,K,D,S,C,early_cache)
+            (nx, ny, nz), physical, tiles = generation_tiles(macro,Q,K,D,S,C,early_cache)
             grid = f"dim3({nx},{ny},{nz})"
+            if physical != X*Y*Z:
+                block=f"dim3({X},{physical//X},1)"
             body += tiles
         else:
             split = k != "attn_row" or clustered
@@ -375,6 +344,9 @@ def emit(macro, model, batch, context):
                         body.append(f"a.publish(p{nin+nout-2},p{nin+nout-1});")
                     else:
                         body.append(f"normalize<{B},{Q},{D},{X},{fragments},{padding}>(a.st,p{nin+nout-1},a.row);")
+    elif k=="pointwise" and macro.get("tile_loops"):
+        grid, block, code = lower_pointwise(macro)
+        body += code
     else:
         width=int(attrs["width"] if "width" in attrs else model["hidden" if k=="residual_add" else "intermediate"])
         n=128
@@ -422,6 +394,9 @@ def emit(macro, model, batch, context):
     if "decode.position" in macro.get("state_inputs", ()):
         args += ",const int* cursor"
         sig.append("const int*")
+    if macro.get("profile_tiles"):
+        args += ",unsigned long long* cycles"
+        sig.append("unsigned long long*")
     kernel='\n'.join(body)
     ranks = C if clustered else ranks
     content = f"__global__ void KERNEL({args}) {{\n{kernel}\n}}\n"
@@ -469,6 +444,8 @@ class Library:
             names = m["inputs"]+m["outputs"]+[("weight_packets",r["consumer"]) for r in m.get("early_loads",[])]
             if "decode.position" in m.get("state_inputs", ()):
                 names.append("decode.position")
+            if m.get("profile_tiles"):
+                names.append(("cycles", m["id"]))
             self.bindings[m["id"]]=(fn,tuple(names),m["kind"],attrs)
     def run(self,macro,buffers,stream):
         fn,names,k,attrs=self.bindings[macro["id"]]
@@ -502,11 +479,11 @@ def compile_many(macros,model,batch,context):
     for m in macros:
         code=emit(m,model,batch,context)
         ids.append(blocks.setdefault(code,len(blocks)))
-    src='#include "../inst_cluster.cuh"\n#include "pointwise.cuh"\n#include "attention.cuh"\n'
+    src='#include "../inst_cluster.cuh"\n#include "pointwise.cuh"\n#include "attention.cuh"\n#include "../inst_tile.cuh"\n'
     for block,i in blocks.items():
         src+=block.replace("KERNEL",f"inst_{i}").replace("LAUNCH",f"launch_{i}")
     flags=["-O3","-std=c++17","-arch=sm_90a","-shared","-Xcompiler=-fPIC"]
-    key=hashlib.sha256(src.encode()+b"".join((HERE/n).read_bytes() for n in ("pointwise.cuh","norm.cuh","attention.cuh","../inst_cluster.cuh"))
+    key=hashlib.sha256(src.encode()+b"".join((HERE/n).read_bytes() for n in ("pointwise.cuh","norm.cuh","attention.cuh","../inst_tile.cuh","../inst_cluster.cuh"))
                        +subprocess.check_output(["nvcc","--version"])
                        +str(flags).encode()+(HEADERS_SHA256+CCCL_SHA256).encode()).hexdigest()[:24]
     source=directory/(key+".cu")
