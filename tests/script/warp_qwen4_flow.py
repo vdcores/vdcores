@@ -75,6 +75,10 @@ def run(args):
         confirm=args.confirm,
         gain=args.gain,
     )
+    if args.exchange:
+        if not warm:
+            raise ValueError("Supply the source policies with --warm for exchange")
+        config["exchange"] = True
     if args.resume:
         result = read(args.output)
         if result["config"] != config:
@@ -82,6 +86,9 @@ def run(args):
         if args.extend:
             for state in result["states"]:
                 state["stale"] = 0
+                state.pop("stop", None)
+                if args.exchange:
+                    state.setdefault("isolate_from", len(state["rounds"]))
         result.pop("validation", None)
     else:
         # Carry only the schedules between code versions. Profile them
@@ -99,8 +106,9 @@ def run(args):
     prop = torch.cuda.get_device_properties(0)
     result.setdefault("devices", {})[str(prop.uuid)] = prop.name
     snapshots = shared_prefixes(
-        m, args.prefix_bank, {n: inputs[n] for n in available}, checkpoint, max(16, 2 * args.steps)
+        m, args.prefix_bank, {n: inputs[n] for n in available}, checkpoint, max(16, 2 * args.steps), offload=True
     )
+    torch.cuda.empty_cache()
     print("restored", list(snapshots), torch.cuda.mem_get_info(), flush=True)
     for lengths, state in zip(groups, result["states"], strict=True):
         if max(lengths) > args.through:
@@ -108,11 +116,17 @@ def run(args):
             print("Saved complete groups through", max(available))
             return
         subset = {n: snapshots[n] for n in lengths}
+        state.pop("stop", None)
+        for snap in subset.values():
+            snap.resident(True)
         stop = len(state["rounds"]) + args.epochs if args.extend else args.epochs
         while state["stale"] < args.patience and len(state["rounds"]) < stop:
             print("epoch", lengths, len(state["rounds"]), flush=True)
-            round_trip(m, state, subset, args)
+            round_trip(m, state, subset, args, donors=parents if args.exchange else ())
             save(args.output, result)
+        for snap in subset.values():
+            snap.resident(False)
+        torch.cuda.empty_cache()
         state["stop"] = "plateau" if state["stale"] >= args.patience else "budget"
         save(args.output, result)
     # Compare every intermediate logit to the original arithmetic, with
@@ -132,6 +146,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--parent", type=Path, default=FACTORY / "results/inst-qwen4-converged-h100.json.gz")
     p.add_argument("--warm", type=Path, help="Transfer a prior search over the same length sets")
+    p.add_argument("--exchange", action="store_true", help="Try new cuts and transfer placements across inputs")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--prefix-bank", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)

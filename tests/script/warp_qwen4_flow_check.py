@@ -2,17 +2,26 @@
 
 import argparse
 import sys
+from dataclasses import replace
+from random import Random
 
 import torch
 from warp_qwen4_check import FACTORY, shapes
+from warp_qwen4_connections import paired
 
 sys.path.insert(0, str(FACTORY))
+from inst_evolve import digest
 from qwen4.compare import compare
 from qwen4.converge import confirmed
 from qwen4.cuda import Library, flow_version
-from qwen4.flow import Phase, emit, resolve
-from qwen4.ready import Slice, Work, layers, plan, split
-from qwen4.runtime import compile_graph
+from qwen4.exchange import exchanges, frontiers, isolate, transplant
+from qwen4.flow import Phase, build, emit, lower, resolve
+from qwen4.flow_report import timeline
+from qwen4.packets import choose_band, constant
+from qwen4.prefix import Rewind
+from qwen4.ready import Slice, Work, layers, split
+from qwen4.ready import plan as plan_ranges
+from qwen4.runtime import Call, compile_graph
 from qwen4.tune import read
 from qwen4.window import Lookup, accept, placements
 
@@ -30,9 +39,7 @@ def cpu():
     assert [[v.data for v in g] for g in layers(work, 1)] == [[0], [2], [1, 3]]
     m = shapes(2048)
     m.regions_by_pc = {r.first: r for r in m.regions}
-    p = read(FACTORY / "results/inst-qwen4-converged-h100.json.gz")["validation"][
-        "policy"
-    ][0][1]
+    p = read(FACTORY / "results/inst-qwen4-converged-h100.json.gz")["validation"]["policy"][0][1]
     calls = compile_graph(m, p)
     i = next(i for i, c in enumerate(calls) if c.n == 12352)
     ops, pieces = split(m, calls[i : i + 2])
@@ -43,13 +50,31 @@ def cpu():
         (12288, 12352),
     ]
     assert [v.begin for v in layers(pieces, 1)[1]] == [8192, 0]
+    recuts = list(frontiers(m, calls[i : i + 2], {}, 132, Random(7)))
+    assert any(len(conf["widths"]) == 2 for _, flow in recuts for conf in flow.values())
+    # The source and destination fuse different pairs. All three placements
+    # must move together, even when part of the first writer is noncontiguous.
+    chain = [Call("op", None, 1, 32, a, b) for a, b in ((0, 2), (2, 4), (6, 7), (7, 8))]
+    chain[0].extra = ((4, 6),)
+    old = {"0": {"length": 2}, "7": {"warps": 2}}
+    new = {"2": {"length": 2}, "7": {"warps": 4}}
+    groups = exchanges(chain, old, chain, new)
+    assert groups == [{"0", "2", "6"}, {"7"}]
+    changed = transplant(dict(flow=old), dict(flow=new), groups[:1])
+    assert changed["flow"] == {"2": new["2"], "7": old["7"]} and "0" in old
+    alternatives = dict(isolate(dict(flow=old, a=True), [dict(flow=new, b=5)]))
+    assert alternatives == {"a": dict(flow=old), "b": dict(flow=old, a=True, b=5)}
     i = next(i for i, c in enumerate(calls) if c.n == 1281)
-    stages = list(plan(m, calls[i : i + 2], dict(warps=3, slack=0)))
+    stages = list(plan_ranges(m, calls[i : i + 2], dict(warps=3, slack=0)))
     assert len(stages) == 2 and all(c.threads == 96 for g, _ in stages for c in g)
     assert {c.name for c in stages[0][0]} == {"mv2048_stage", "quant"}
     assert {c.name for c in stages[1][0]} == {"route", "shared_act"}
     assert sum(b - a for _, d in stages for a, b in d["spans"]) == 1281 + 16 + 1 + 16
-    for invalid in [dict(queues={"0": 3}), dict(queues={"0": 2}, stripes=3)]:
+    for invalid in [
+        dict(queues={"0": 3}),
+        dict(queues={"0": 2}, stripes=3),
+        dict(queues={"0": 2}, waves=-1),
+    ]:
         try:
             resolve(m, calls[i : i + 1], invalid)
         except ValueError:
@@ -58,6 +83,7 @@ def cpu():
             raise AssertionError("Accepted invalid ticket layout")
     f = Phase("dot", 40, 128, 0, quantum=2, stripes=4)
     assert "claim(" in emit((f,), "none")
+    assert "int prefix=min(jobs,workers*4)" in emit((replace(f, waves=4),), "none")
     assert "rendezvous(" in emit((f, f), "atomic")
     assert "this_grid" in emit((f, f), "grid")
     assert accept([0, 1, 2], [1, 3, 4]) == [1, 3]
@@ -67,23 +93,64 @@ def cpu():
     assert Lookup([1, 2, 1, 3, 1]).propose(4, 0.9) == [1]
     assert Lookup([5, 9, 1, 5], unigram=2).propose(3, 0.7) == [5]
     assert Lookup([5, 9, 1, 5, 9], unigram=2).propose(2, 0.7) == [9, 1]
+    sample = torch.arange(110, 126).repeat_interleave(8).to(torch.int16) << 7
+    assert choose_band([sample.view(torch.bfloat16)]) == dict(band=110, words=16, escaped=0, default=2)
+    for band in (-2, 109, 242):
+        try:
+            constant(band)
+        except ValueError:
+            continue
+        raise AssertionError("Invalid packet exponent")
 
 
 def audit_archive():
     path = FACTORY / "results"
     search = read(path / "inst-qwen4-flow-h100.json.gz")
     assert search["config"]["backend"] == flow_version()
-    for state in search["states"]:
-        assert state["stop"] == "plateau"
-        for r in state["rounds"]:
-            winner = r.get("promotion")
-            if winner:
-                assert confirmed(r["confirmation"], winner, search["config"]["gain"])
+    connections = read(path / "inst-qwen4-connections-h100.json.gz")
+    assert connections["backend"] == flow_version() and connections["checkpoint"] == search["checkpoint"]
+    assert set(connections["arms"]) == set(connections["paired"])
+    assert len(connections["arms"]) == 15
+    for key, effect in connections["paired"].items():
+        if key.startswith("queues"):
+            assert effect["parent"] == "static"
+        elif key == "atomic":
+            assert effect["parent"] == "named"
+        else:
+            assert effect["parent"] == "incumbent"
+        assert paired(connections["rows"], key, effect["parent"]) == effect["rows"]
+        for r in connections["rows"].values():
+            assert len(r["samples"][key]) == connections["repeats"]
+            assert r["exact_logits"][key] and r["matching_tokens"][key] == connections["steps"]
+    lift = read(path / "inst-qwen4-lift-h100.json.gz")
+    previous = read(path / "inst-qwen4-previous-h100.json.gz")
+    assert search["config"]["exchange"]
+    for run, source in ((lift, previous), (search, lift)):
+        assert run["config"]["backend"] == flow_version()
+        assert run["config"]["parent"] == digest(previous["validation"]["policy"])
+        assert run["initial"] == [s["best"] for s in source["states"]]
+        assert [n for n, *_ in timeline(run)] == list(map(int, run["validation"]["rows"]))
+        for start, state in zip(run["initial"], run["states"], strict=True):
+            assert state["stop"] == "plateau" and state["stale"] >= 3
+            if run is search:
+                pivot = state["isolate_from"]
+                assert 3 <= pivot <= len(state["rounds"]) - 3
+                assert not any(r.get("promotion") for r in state["rounds"][pivot - 3 : pivot])
+            assert not any(r.get("promotion") for r in state["rounds"][-3:])
+            expected = start
+            for r in state["rounds"]:
+                for label in ("screen", "confirmation"):
+                    for row in r.get(label, {}).values():
+                        assert all(row["exact_logits"].values())
+                winner = r.get("promotion")
+                if winner:
+                    assert confirmed(r["confirmation"], winner, run["config"]["gain"])
+                    expected = r["candidates"][winner][1]
+            assert state["best"] == expected
+        assert [p for _, p in run["validation"]["policy"]] == [s["best"] for s in run["states"]]
+        for row in run["validation"]["rows"].values():
+            assert row["exact_logits"]["chosen"] and row["matching_tokens"]["chosen"] == 16
     result = search["validation"]
-    for n, row in result["rows"].items():
-        assert (
-            row["exact_logits"]["chosen"] and row["matching_tokens"]["chosen"] == 16
-        ), n
     layouts = read(path / "inst-qwen4-layout-h100.json.gz")
     assert layouts["backend"] == flow_version()
     assert set(placements()) == {2, 3, 4, 6, 8}
@@ -100,31 +167,90 @@ def audit_archive():
         r = read(path / f"inst-qwen4-{name}-h100.json.gz")
         assert r["warp"]["policy"] == r["warp_window"]["policy"] == result["policy"]
         assert r["warp"]["backend"] == r["warp_window"]["backend"] == flow_version()
-        assert r["warp_window"]["placements"] == {
-            str(k): v for k, v in placements().items()
-        }
+        assert r["warp_window"]["placements"] == {str(k): v for k, v in placements().items()}
         assert r["summary"]["vllm"] == compare(r["warp"], r["vllm"])
-        assert r["summary"]["verified"] == compare(
-            r["warp_window"], r["vllm_window"], mode="verified"
-        )
-        assert r["summary"]["verified_vs_direct"] == compare(
-            r["warp_window"], r["vllm"], mode="mixed"
-        )
+        assert r["summary"]["verified"] == compare(r["warp_window"], r["vllm_window"], mode="verified")
+        assert r["summary"]["verified_vs_direct"] == compare(r["warp_window"], r["vllm"], mode="mixed")
         for a, b in zip(r["warp"]["results"], r["warp_window"]["results"], strict=True):
-            assert (
-                a["sequences"] == b["sequences"] and a["consistent"] and b["consistent"]
-            )
+            assert a["sequences"] == b["sequences"] and a["consistent"] and b["consistent"]
             for trial in b["samples"]:
                 assert sum(k for _, k in trial["commits"]) == r["warp"]["steps"]
                 assert all(0 < k <= w for w, k in trial["commits"])
         if name == "full-window":
-            assert [a["prompt"] for a in r["warp"]["results"]] == list(
-                map(int, result["rows"])
-            )
-            assert (
-                r["warp"]["results"][-1]["prompt"] + r["warp"]["steps"] + 1 == 1 << 20
-            )
+            before = read(path / "inst-qwen4-previous-window-h100.json.gz")
+            assert before["vllm"] == r["vllm"]
+            assert before["warp"]["policy"] == previous["validation"]["policy"]
+            for old, current in zip(before["warp"]["results"], r["warp"]["results"], strict=True):
+                assert old["prompt_sha256"] == current["prompt_sha256"]
+                assert old["sequences"] == current["sequences"]
+            assert [a["prompt"] for a in r["warp"]["results"]] == list(map(int, result["rows"]))
+            assert r["warp"]["results"][-1]["prompt"] + r["warp"]["steps"] + 1 == 1 << 20
     print("Verified full-window archives")
+
+
+def check_lowering(lib, stream):
+    model = shapes(2052)
+    pc = next(c.first for c in compile_graph(model, {}) if c.n == 12352)
+    model.lib = lib
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+
+    pos = torch.zeros(2, device="cuda", dtype=torch.int)
+    model.state = dict(position=pos, history=torch.arange(4, device="cuda", dtype=torch.int))
+    model.pos = 0
+    snap = Rewind(model)
+    snap.resident(False)
+    pos.fill_(7)
+    snap.resident(True)
+    snap.rewind(model)
+    assert not pos.any()
+    values = rand(257, 512, 8)
+    prob = rand(16, 2176)
+    partial = torch.empty(2 * 16 * 2052 + prob.numel(), dtype=prob.dtype, device="cuda")
+    active = partial[-prob.numel() :].view_as(prob)
+    output = rand(4096)
+    ops = (pos, pos, rand(16, 512), pos, output, partial, pos, values)
+    fold = Call("window128", None, 128, 32, 0, 1, operands=ops)
+    folds = [
+        dict(link="carry", warps=w, terms=k, atomic=a, convert=c, broadcast=b)
+        for w, k, a, c, b in (
+            (2, 32, False, False, False),
+            (4, 64, True, True, False),
+            (4, 64, False, True, False),
+            (3, 128, False, False, True),
+            (8, 32, True, True, True),
+            (16, 32, False, False, False),
+        )
+    ]
+    weight = rand(16, 2048) / 256
+    weight[::2, ::31] = 0
+    weight[::3, ::29] = -1
+    dot = Call("mv2048", None, 16, 32, pc, pc + 4, operands=(weight, rand(2048), rand(16)), n=16)
+    dots = [dict(packet=True, band=b, early=e, warps=2) for b in (108, 110) for e in (True, False)]
+    programs = set()
+    for call, plans in ((dot, dots), (fold, folds)):
+        for plan in plans:
+            lower(model, [call], plan, programs)
+    build(programs)
+    expected = torch.empty_like(dot.operands[2])
+    lib.bind("mv2048", 16, 32, weight, dot.operands[1], expected, n=16)(stream)
+    for plan in dots:
+        dot.operands[2].fill_(torch.nan)
+        lower(model, [dot], plan, None).invoke(stream)
+        assert torch.equal(dot.operands[2], expected), plan
+    expected = torch.empty_like(output)
+    ref = lib.bind("window128", 128, 32, *ops[:4], expected, *ops[5:])
+    kernels = [lower(model, [fold], plan, None) for plan in folds]
+    for p in (1, 31, 64, 65, 255, 256, 257, 1024, 2047, 2048, 2049, 2050, 2051, 2052, 1048575, 1048576):
+        pos.fill_(p - 1)
+        active.copy_(prob)
+        active[:, 2048 + p % 4 if p > 2051 else p :].zero_()
+        ref(stream)
+        for plan, kernel in zip(folds, kernels, strict=True):
+            output.fill_(torch.nan)
+            kernel.invoke(stream)
+            assert torch.equal(output, expected), (p, plan)
 
 
 def gpu():
@@ -132,6 +258,7 @@ def gpu():
     original = Library()
     lib = Library(index=True)
     stream = torch.cuda.current_stream().cuda_stream
+    check_lowering(original, stream)
     scratch = torch.zeros(9216, device="cuda", dtype=torch.int)
     cache = torch.randn((4 + 262144, 128), device="cuda", dtype=torch.bfloat16)
     q = torch.randn((4, 128), device="cuda", dtype=torch.bfloat16)
@@ -141,9 +268,7 @@ def gpu():
     ids = torch.empty(512, device="cuda", dtype=torch.int)
     for n in (513, 1024, 2049, 8192, 8193, 65535, 262144):
         pos[0] = n * 4 - 1
-        original.bind("group_scores", (n + 3) // 4, 128, q, cache, pos, reference, n=n)(
-            stream
-        )
+        original.bind("group_scores", (n + 3) // 4, 128, q, cache, pos, reference, n=n)(stream)
         wanted = reference[:n].topk(512, sorted=False).indices
         for lanes in (4, 8, 16, 32):
             for direct, hist in ((0, 0), (0, 132), (8192, 64)):
@@ -160,12 +285,8 @@ def gpu():
                     flags=4 if hist else 0,
                 )(stream)
                 if hist:
-                    lib.bind("histogram", hist, 512, scores, pos, scratch, s=direct)(
-                        stream
-                    )
-                lib.bind("select_live", 512, 512, scores, pos, ids, scratch, s=direct)(
-                    stream
-                )
+                    lib.bind("histogram", hist, 512, scores, pos, scratch, s=direct)(stream)
+                lib.bind("select_live", 512, 512, scores, pos, ids, scratch, s=direct)(stream)
                 assert torch.equal(scores[:n], reference[:n]), (n, lanes)
                 assert torch.equal(ids, wanted), (n, lanes, hist)
                 assert not scratch[:513].any()

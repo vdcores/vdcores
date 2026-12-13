@@ -13,6 +13,7 @@ from statistics import mean
 from inst_evolve import digest
 
 from .flow import natives, packet
+from .packets import choose_band
 from .placement import widths
 from .ready import split
 from .runtime import compile_graph
@@ -91,6 +92,33 @@ def choices(m, options, profile):
                 {},
                 {str(calls[i].first) for i in ids},
             )
+        # Ordered scalar folds have a serial accumulator and an independent
+        # stream of operand issues. Width controls register lifetime. Use the
+        # same group and width with both kinds of accumulator edge.
+        if c.name in ("window32", "window64", "window128"):
+            for warps in (4, 2, 8, 6, 3, 5, 12, 16):
+                for terms in (64, 32, 128):
+                    if warps * terms > 1024:
+                        continue
+                    for convert, broadcast in (
+                        (True, False),
+                        (False, False),
+                        (True, True),
+                    ):
+                        if convert and not broadcast and terms == 128:
+                            continue
+                        for atomic in (False, True):
+                            yield make(
+                                "carry_signal" if atomic else "carry",
+                                dict(
+                                    link="carry",
+                                    warps=warps,
+                                    terms=terms,
+                                    convert=convert,
+                                    broadcast=broadcast,
+                                    atomic=atomic,
+                                ),
+                            )
         if c.name in ("dispatch", "route"):
             yield make("reduction", dict(redux=["0"]))
         # Candidate boundaries follow intersections of producer and reader
@@ -102,7 +130,13 @@ def choices(m, options, profile):
             for q, stripes in ((1, 1), (4, 8)):
                 yield make(
                     "ticket+arrival",
-                    dict(link="tile", length=2, queues={"0": q}, blocks=3 * sms, stripes=stripes),
+                    dict(
+                        link="tile",
+                        length=2,
+                        queues={"0": q},
+                        blocks=3 * sms,
+                        stripes=stripes,
+                    ),
                     subset,
                 )
         if c.name == "combine" and c.s:
@@ -117,10 +151,41 @@ def choices(m, options, profile):
             if not res:
                 res = m.lib.resources[f"{c.name}/{c.threads}"]
             (cols, _, parts), jobs = form
-            live = c.operands[0].nbytes
-            if cols == 2048 and c.n % 16 == 0 and live >= 1 << 28:
-                for w in (4, 8, 2):
-                    yield make("lossless", dict(packet=True, warps=w))
+            if cols == 2048 and not c.n % 16:
+                # Account for any copies that are already live. A single
+                # cached format per operand limits auxiliary storage.
+                key = str(c.first)
+                if not hasattr(m, "bands"):
+                    m.bands = {}
+                if key not in m.bands:
+                    m.bands[key] = choose_band([calls[i].operands[0] for i in ids])
+                info = m.bands[key]
+                profile.setdefault("bands", {})[key] = info
+                band = (
+                    existing.get(key, {}).get("band", 108)
+                    if existing.get(key, {}).get("packet")
+                    else info["band"]
+                )
+                fraction = info["escaped"] / info["words"]
+                # Predicted bytes include the side stream. Each independent
+                # raw record occupies 16 bytes and its compressed payload 12.
+                if fraction < 0.25:
+                    for w in (2, 4, 8, 16, 1, 6, 12):
+                        if w % parts or jobs % w:
+                            continue
+                        for early in (True, False) if c.flags & 1 else (False,):
+                            conf = dict(packet=True, warps=w)
+                            if band != 108:
+                                conf["band"] = band
+                            if early:
+                                conf["early"] = True
+                            move = make("lossless", conf)
+                            # Rank unscheduled compressed traffic ahead of
+                            # retiling a packet stream that already exists.
+                            move.cost *= (0.25 - fraction) * (
+                                0.02 if existing.get(key, {}).get("packet") else 1
+                            )
+                            yield move
             if parts and jobs % parts == 0:
                 compute = max(4, parts)
                 for load, offset, depth in (
@@ -134,7 +199,12 @@ def choices(m, options, profile):
                     move = make(
                         "staging",
                         dict(
-                            link="stage", compute=compute, load=load, offset=offset, slots=depth, rounds=depth
+                            link="stage",
+                            compute=compute,
+                            load=load,
+                            offset=offset,
+                            slots=depth,
+                            rounds=depth,
                         ),
                     )
                     # Staging gains headroom when a short grid has spare
@@ -153,7 +223,11 @@ def choices(m, options, profile):
                     if source.name in natives() and source.threads >= 32 and source.operands:
                         pending[str(source.first)] = dict(
                             hint=dict(
-                                pc=calls[i].first, issuers=sms, packet=16384, bytes=8388608, route=route
+                                pc=calls[i].first,
+                                issuers=sms,
+                                packet=16384,
+                                bytes=8388608,
+                                route=route,
                             )
                         )
                 if pending:
@@ -193,6 +267,17 @@ def choices(m, options, profile):
         if 64 <= c.grid <= 4096 and c.threads >= 32:
             for q, stripes in ((1, 1), (4, 8)):
                 yield make("ticket", dict(queues={"0": q}, stripes=stripes, blocks=sms * 2))
+                for waves in (1, 2, 4):
+                    if c.grid > waves * sms * 2:
+                        yield make(
+                            "tail_ticket",
+                            dict(
+                                queues={"0": q},
+                                stripes=stripes,
+                                blocks=sms * 2,
+                                waves=waves,
+                            ),
+                        )
         # Extend backwards over a low-parallelism reduction if the two
         # consumers support independent packet loads.
         if form and form[0][2] > 1 and 0 < start < len(calls) - 1:
@@ -225,7 +310,13 @@ def choices(m, options, profile):
                         )
                     yield make(
                         link + "+ticket",
-                        dict(length=3, link=link, blocks=c.grid, queues={"1": 1, "2": 2}, stripes=4),
+                        dict(
+                            length=3,
+                            link=link,
+                            blocks=c.grid,
+                            queues={"1": 1, "2": 2},
+                            stripes=4,
+                        ),
                         spans,
                     )
     # Only the tile adapter changes above. These global choices change
@@ -244,7 +335,12 @@ def choices(m, options, profile):
             for limit in (0, 8192):
                 yield field(
                     "split",
-                    dict(index_lanes=lanes, index_tiles=workers * 132, hist_tiles=hist, direct_groups=limit),
+                    dict(
+                        index_lanes=lanes,
+                        index_tiles=workers * 132,
+                        hist_tiles=hist,
+                        direct_groups=limit,
+                    ),
                     score,
                 )
     for key, alternatives in dict(
@@ -303,12 +399,16 @@ def propose(m, state, profile, width, seed):
         penalty = min(3, round(100 * max(0, mean(history) - 1))) if history else 0
         return visits + penalty
 
-    kinds = sorted(choices_by_kind, key=lambda k: (priority(k), -max(c.cost for c, _ in choices_by_kind[k])))
+    kinds = sorted(
+        choices_by_kind,
+        key=lambda k: (priority(k), -max(c.cost for c, _ in choices_by_kind[k])),
+    )
     batch = {}
     for kind in kinds:
         candidates = choices_by_kind[kind]
         candidates.sort(key=lambda pair: -pair[0].cost)
-        move, options = candidates[0] if rng.random() < 0.65 else rng.choice(candidates)
+        first = not state["visits"].get(kind)
+        move, options = candidates[0] if first or rng.random() < 0.65 else rng.choice(candidates)
         batch[digest(options)[:16]] = (kind, options)
         if len(batch) >= width:
             break
@@ -343,6 +443,8 @@ def join(best, parents):
 
 
 def prepare(m, batch, state):
+    import torch
+
     from .cuda import InfeasiblePlacement
     from .flow import build, compose
 
@@ -352,22 +454,32 @@ def prepare(m, batch, state):
         state["seen"].append(key)
         state["visits"][kind] = state["visits"].get(kind, 0) + 1
         try:
-            compose(m, {k: v for k, v in options.items() if k != "flow"}, options["flow"], generation)
+            compose(
+                m,
+                {k: v for k, v in options.items() if k != "flow"},
+                options["flow"],
+                generation,
+            )
         except (ValueError, KeyError) as e:
             state["rejected"][key] = str(e)
             continue
         valid[key] = options
     build(generation)
     for key, opt in list(valid.items()):
+        start = set(getattr(m, "packets", {}))
         try:
             compile_graph(m, opt)
-        except InfeasiblePlacement as e:
+        except (InfeasiblePlacement, torch.OutOfMemoryError) as e:
+            # A rejected placement has no live graph. Release only its new
+            # encodings, preserving pointers held by previously captured arms.
+            for address in set(getattr(m, "packets", {})) - start:
+                del m.packets[address]
             state["rejected"][key] = str(e)
             del valid[key]
     return valid
 
 
-def round_trip(m, state, points, args):
+def round_trip(m, state, points, args, *, donors=()):
     from .converge import confirmed, ratio
     from .observe import observe
     from .tune import evaluate
@@ -375,17 +487,28 @@ def round_trip(m, state, points, args):
     i = len(state["rounds"])
     seed = args.seed + 1009 * i
     old = state["best"]
+    dense = bool(donors) and max(points) + max(3, 2 * args.steps) <= 2051
     if not state["profiles"] or state["profiles"][-1]["policy"] != old:
         # Store costs by SSA program counter, independent of launch names.
-        trace = observe(m, old, points=points, repeats=3, snapshots=points)
+        trace = observe(m, old, points=points, repeats=3, snapshots=points, dense=dense)
         state["profiles"].append(trace)
-    batch = propose(m, state, state["profiles"][-1], args.width, seed)
+    profile = state["profiles"][-1]
+    batch = {}
+    if donors:
+        from . import exchange
+
+        batch = exchange.propose(m, state, profile, donors, (args.width + 1) // 2, Random(seed))
+    if len(batch) < args.width:
+        for key, trial in propose(m, state, profile, args.width, seed).items():
+            batch.setdefault(key, trial)
+            if len(batch) == args.width:
+                break
     pool = prepare(m, batch, state)
     if not pool:
         state["stale"] += 1
         state["rounds"].append(dict(candidates={}))
         return
-    screen = evaluate(m, pool, points, args.steps, args.repeats, seed, True, control=old)
+    screen = evaluate(m, pool, points, args.steps, args.repeats, seed, True, control=old, dense=dense)
     ranked = sorted(pool, key=lambda k: ratio(screen, k))
     finalists = {k: pool[k] for k in ranked[:2]}
     # Include a combination of small improvements and a non-greedy
@@ -401,9 +524,21 @@ def round_trip(m, state, points, args):
         if key not in state["seen"]:
             batch[key] = extra[key] = ("crossover", options)
     finalists.update(prepare(m, extra, state))
-    check = evaluate(m, finalists, points, args.steps * 2, args.confirm, seed + 2807, True, control=old)
+    check = evaluate(
+        m,
+        finalists,
+        points,
+        args.steps * 2,
+        args.confirm,
+        seed + 2807,
+        True,
+        control=old,
+        dense=dense,
+    )
     winner = min(
-        (k for k in finalists if confirmed(check, k, args.gain)), key=lambda k: ratio(check, k), default=None
+        (k for k in finalists if confirmed(check, k, args.gain)),
+        key=lambda k: ratio(check, k),
+        default=None,
     )
     state["rounds"].append(
         dict(
@@ -419,4 +554,12 @@ def round_trip(m, state, points, args):
         state["best"] = finalists[winner]
     else:
         state["stale"] += 1
-    print("decision", i, batch[winner][0] if winner else "hold", winner, "stale", state["stale"], flush=True)
+    print(
+        "decision",
+        i,
+        batch[winner][0] if winner else "hold",
+        winner,
+        "stale",
+        state["stale"],
+        flush=True,
+    )

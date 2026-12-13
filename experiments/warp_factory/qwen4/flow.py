@@ -37,6 +37,7 @@ def header():
         + src
         + "\n#undef cta\n#undef nt\n#undef idx\n"
         + Path(__file__).with_suffix(".cuh").read_text()
+        + Path(__file__).with_name("carry.cuh").read_text()
         + Path(__file__).with_name("launch.cuh").read_text()
     )
 
@@ -51,6 +52,7 @@ class Phase:
     issue: int = 0
     quantum: int = 0
     stripes: int = 1
+    waves: int = 0
 
     @property
     def warps(self):
@@ -68,7 +70,11 @@ def packet(model, c, streams):
             raise ValueError("Expected a divisor of four")
         return (256, streams, 0), rows // streams
     splits = {2048: 1, 4096: 2, 8192: 8}
-    if k not in splits or ops[4:] not in ([], ["silu.lowrank", "sigmoid.inject"], ["inject.residual"]):
+    if k not in splits or ops[4:] not in (
+        [],
+        ["silu.lowrank", "sigmoid.inject"],
+        ["inject.residual"],
+    ):
         return None
     if c.flags & 56:
         return None
@@ -120,7 +126,10 @@ def resolve(model, calls, conf):
             raise ValueError("Unavailable device primitive")
         if str(i) in conf.get("redux", []):
             name = {"dispatch": "ordered_join", "route": "ordered"}[name]
-        phases.append(Phase(name, grid, width, c.flags, desc, issue, q, stripes))
+        waves = conf.get("waves", 0) if q else 0
+        if type(waves) is not int or not 0 <= waves <= 16:
+            raise ValueError("Bad number of offline waves")
+        phases.append(Phase(name, grid, width, c.flags, desc, issue, q, stripes, waves))
     return tuple(phases)
 
 
@@ -185,13 +194,22 @@ def emit(phases, link, hint=""):
             lines.append("cudaGridDependencySynchronize();")
         if p.quantum:
             q = p.quantum
+            if p.waves:
+                lines.extend(
+                    [
+                        f"for(int job=worker;job<min({p.grid},workers*{p.waves});job+=workers){{",
+                        body(i, p, "job"),
+                        "__syncthreads();}",
+                    ]
+                )
             lines.extend(
                 [
                     f"{{ constexpr int stripes={p.stripes}, jobs={p.grid}, quantum={q};",
                     "int laneq=worker%stripes, count=(workers+stripes-1-laneq)/stripes;",
-                    "int chunks=((jobs+quantum-1)/quantum+stripes-1-laneq)/stripes;",
+                    f"int prefix=min(jobs,workers*{p.waves});",
+                    "int chunks=((jobs-prefix+quantum-1)/quantum+stripes-1-laneq)/stripes;",
                     f"while(true){{int t=claim(sync+{32 * i}+laneq,chunks,count); if(t>=chunks)break;",
-                    "int begin=(t*stripes+laneq)*quantum;",
+                    "int begin=prefix+(t*stripes+laneq)*quantum;",
                     "for(int job=begin;job<min(begin+quantum,jobs);++job){",
                     body(i, p, "job"),
                     "__syncthreads();}}}",
@@ -278,8 +296,34 @@ def lower(model, calls, conf, prepare, operand=None):
         threads = conf.get("warps", c.threads // 32) * 32
         if not 32 <= threads <= 1024 or threads // 32 % parts or desc[1] % (threads // 32):
             raise ValueError("Expected a full grid")
+        band = conf.get("band", 108)
+        base = packets.constant(band)
+        early = int(bool(conf.get("early")))
         src = (
-            "__global__ void ENTRY(Args a0,unsigned *sync){" + hint + f"start(a0);packet_dot<{parts}>(a0);}}"
+            "__global__ void ENTRY(Args a0,unsigned *sync){"
+            + hint
+            + f"start(a0);packet_dot<{parts},{base}u,{early}>(a0);}}"
+        )
+    elif link == "carry":
+        group, width = conf["warps"], conf["terms"]
+        convert = int(bool(conf.get("convert")))
+        broadcast = int(bool(conf.get("broadcast")))
+        signal = int(bool(conf.get("atomic")))
+        if (
+            len(calls) != 1
+            or phases[0].name not in ("window32", "window64", "window128")
+            or not 2 <= group <= 16
+            or width not in (32, 64, 128)
+            or phases[0].quantum
+            or phases[0].fragment
+            or calls[0].flags & 2
+        ):
+            raise ValueError("Expected an ordered, packed dot product")
+        threads = group * 32
+        src = (
+            "__global__ void ENTRY(Args a0,unsigned *sync){"
+            + hint
+            + f"ordered_fold<{group},{width},{convert},{broadcast},{signal}>(a0);}}"
         )
     elif link == "stage":
         if len(calls) != 1 or phases[0].fragment or phases[0].quantum:
@@ -381,9 +425,10 @@ def lower(model, calls, conf, prepare, operand=None):
         if not hasattr(model, "packets"):
             model.packets = {}
         w = calls[0].operands[0]
-        if w.data_ptr() not in model.packets:
-            model.packets[w.data_ptr()] = packets.encode(w)
-        args[0].p[9], args[0].p[10] = [v.data_ptr() for v in model.packets[w.data_ptr()]]
+        cache_key = (w.data_ptr(), band)
+        if cache_key not in model.packets:
+            model.packets[cache_key] = packets.encode(w, band)
+        args[0].p[9], args[0].p[10] = [v.data_ptr() for v in model.packets[cache_key]]
     if operand is not None:
         args[0].p[11] = operand.data_ptr()
     params = (C.c_void_p * (1 + len(calls)))(*(C.addressof(a) for a in [*args, counter]))

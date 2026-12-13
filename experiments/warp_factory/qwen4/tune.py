@@ -38,9 +38,11 @@ def screen(model, lengths, seed, prefix=None):
     return result
 
 
-def evaluate(model, arms, snapshots, steps, repeats, seed, check_all=False, *, control=None):
+def evaluate(model, arms, snapshots, steps, repeats, seed, check_all=False, *, control=None, dense=False):
+    if dense and max(snapshots) + steps > 2051:
+        raise ValueError("Cannot omit live index selection")
     graphs = {
-        key: (model.install(p) if isinstance(p, list) else ((0, model.capture(p)),))
+        key: (model.install(p) if isinstance(p, list) else ((0, model.capture(p, _dense=dense)),))
         for key, p in {"incumbent": control or {}, **arms}.items()
     }
     rng = random.Random(seed)

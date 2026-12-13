@@ -14,7 +14,13 @@ HERE = Path(__file__).resolve().parent
 
 
 class Args(C.Structure):
-    _fields_ = [("p", C.c_void_p * 12), ("n", C.c_int), ("k", C.c_int), ("s", C.c_int), ("flags", C.c_int)]
+    _fields_ = [
+        ("p", C.c_void_p * 12),
+        ("n", C.c_int),
+        ("k", C.c_int),
+        ("s", C.c_int),
+        ("flags", C.c_int),
+    ]
 
 
 def actions():
@@ -121,7 +127,14 @@ class Library:
         path, self.names = build(index)
         self.version = path.stem
         self.fn = C.CDLL(str(path)).launch
-        self.fn.argtypes = [C.c_int, C.c_int, C.c_int, C.POINTER(Args), C.c_void_p, C.POINTER(C.c_int)]
+        self.fn.argtypes = [
+            C.c_int,
+            C.c_int,
+            C.c_int,
+            C.POINTER(Args),
+            C.c_void_p,
+            C.POINTER(C.c_int),
+        ]
         self.resources = {}
 
     def bind(self, name, grid, threads, *tensors, n=0, k=0, s=0, flags=0):
@@ -168,8 +181,16 @@ def flow_version():
             "window.cuh",
             "launch.cuh",
             "index.cuh",
+            "carry.cuh",
             "program.py",
         )
     ]
-    files.extend([parent / "inst_sm.py", parent / "llama/packed.cuh", parent / "llama/packed_packet.cuh"])
+    files.extend(
+        [
+            parent / "inst_sm.py",
+            parent / "llama/packed.cuh",
+            parent / "llama/packed_packet.cuh",
+        ]
+    )
+    files.append(parent / "llama/packed_packet.cu")
     return hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()

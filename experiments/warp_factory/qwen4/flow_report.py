@@ -61,6 +61,29 @@ def summary(search, queues=False):
     return result
 
 
+def timeline(search):
+    """Report medians of final CUPTI samples. Idle is outside all kernels."""
+    for state in search["states"]:
+        if not state["profiles"]:
+            continue
+        trace = state["profiles"][-1]
+        if trace["policy"] != state["best"]:
+            continue
+        for n, row in trace["rows"].items():
+            span, idle, overlap = (
+                median(t[k] for t in row["samples"]) for k in ("span", "idle", "overlap")
+            )
+            yield int(n), trace["calls"], trace["pdl"], span, idle, overlap
+
+
+def connections(report):
+    print("Median paired change in µs/token at each prompt length")
+    print(f"{'variant':29} {'control':12}", " ".join(f"{n:>9}" for n in report["rows"]))
+    for k, effect in report["paired"].items():
+        deltas = [effect["rows"][n]["median_us"] for n in report["rows"]]
+        print(f"{k:29} {effect['parent']:12}", " ".join(f"{d:9.1f}" for d in deltas))
+
+
 def display(search, queues=False):
     for region, state in zip(search["config"]["groups"], search["states"], strict=True):
         print(
@@ -96,6 +119,7 @@ def display(search, queues=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("search", nargs="+", type=Path)
+    parser.add_argument("--timeline", action="store_true", help="Show final profiles, gaps and concurrent kernels")
     parser.add_argument(
         "--queues",
         action="store_true",
@@ -104,4 +128,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for path in args.search:
         print(path.name)
-        display(read(path), args.queues)
+        report = read(path)
+        if "paired" in report:
+            connections(report)
+            continue
+        display(report, args.queues)
+        if args.timeline:
+            print("Final profiles in µs. Excess is summed kernel duration minus union busy time.")
+            print("    prompt     calls       PDL      span      idle    excess")
+            for row in timeline(report):
+                print(" ".join(f"{v:9}" if type(v) is int else f"{v:9.1f}" for v in row))

@@ -10,7 +10,7 @@ import torch
 from .runtime import compile_graph
 
 
-def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None):
+def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None, dense=False):
     from inst_bench import instrument, trace_summaries
     from profile_plan import build_tracer, check
 
@@ -18,6 +18,12 @@ def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None):
     check(tracer, tracer.attach())
     stream = model.stream
     calls = compile_graph(model, policy)
+    if dense:
+        if max(points) + repeats > 2051:
+            raise ValueError("Cannot omit live index selection")
+        # Mirror Decoder.capture(_dense=True) in the instrumented graph.
+        dead = {"index4", "index8", "index16", "index32", "histogram", "select_live"}
+        calls = [c for c in calls if c.name not in dead]
     macros = []
     tiles = {}
     for i, c in enumerate(calls):
@@ -31,7 +37,7 @@ def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None):
             if k == 2048:
                 tiles[f"{m}x{k}"] = dict(rows=m, label=role, **model.lib.resources[f"{c.name}/{c.threads}"])
         macros.append(dict(id=i, kind=role, incoming=incoming))
-    model.capture(policy)
+    model.capture(policy, _dense=dense)
     runner = SimpleNamespace(macros=macros, calls=[c.invoke for c in calls], graph=torch.cuda.CUDAGraph())
     instrument(runner, tracer)
     model.reset([42])

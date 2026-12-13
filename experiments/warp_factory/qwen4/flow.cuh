@@ -132,19 +132,40 @@ D bool publish_tile(unsigned *counter, int fanin) {
 
 // The existing packet codec covers four 8-BF16 loads. Here the rank is
 // the low bit of a K step. Row-major indexing preserves the scalar dot tree.
-template <int Parts> D void packet_dot(Args a) {
+template <unsigned Base>
+D uint4 restore_fragment(const packed_packet::Quartet &v, const uint4 *repairs, int part) {
+    uint4 lo = part < 2 ? v.low01 : v.low23;
+    uint2 d = part & 1 ? make_uint2(lo.z, lo.w) : make_uint2(lo.x, lo.y);
+    unsigned c = part == 0 ? v.codes.x : part == 1 ? v.codes.y : part == 2 ? v.codes.z : v.codes.w;
+    if (c == 0xffffffffu)
+        return __ldcg(repairs + d.x * 32 + lane);
+    auto hi0 = ((c & packed::low3) + Base) | ((c << 4) & packed::signs);
+    auto hi1 = (((c >> 4) & packed::low3) + Base) | (c & packed::signs);
+    return make_uint4(__byte_perm(d.x, hi0, 0x5140), __byte_perm(d.x, hi0, 0x7362),
+                      __byte_perm(d.y, hi1, 0x5140), __byte_perm(d.y, hi1, 0x7362));
+}
+
+template <int Parts, unsigned Base, bool Early> D void packet_dot(Args a) {
     int rank = blockIdx.x * (blockDim.x / 32) + warp;
     packed_packet::Quartet parts[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
         parts[i] = packed_packet::load<2>(a.get<uint4>(9), rank, 1, 0, i, lane);
-    wait_in(a);
+    // The issue-to-consume dependency can be placed on either side of
+    // unpacking. All escapes address immutable weight records.
+    if constexpr (!Early)
+        wait_in(a);
+    uint4 w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        w[i] = restore_fragment<Base>(parts[i % 2], a.get<uint4>(10), i / 2);
+    if constexpr (Early)
+        wait_in(a);
     const B *input = a.get(1) + (rank % Parts) * 2048;
     float x = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        auto w = packed_packet::fragment(parts[i % 2], a.get<uint4>(10), i / 2, lane);
-        x += dot8(w, load(input + lane * 8 + i * 256));
+        x += dot8(w[i], load(input + lane * 8 + i * 256));
     }
     x = sum(x);
     if constexpr (Parts == 2) {

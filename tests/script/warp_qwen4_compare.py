@@ -161,7 +161,8 @@ def engine_warp(args, report):
         else:
             model.reset(ids)
             first = model.run(len(ids))[-1:].tolist()
-        snap = Rewind(model)
+        # Trial-private state is restored before synchronization and timing.
+        snap = Rewind(model, offload=True)
         if args.ngram:
             reference = model.run(args.steps).tolist()
 

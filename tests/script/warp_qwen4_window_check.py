@@ -27,7 +27,9 @@ def test(args):
     m = Decoder(w, MAX_CONTEXT)
     windows = verifier(m, options_for_window(p), [1, 2, 3, 4, 6, 8], direct=True)
     m.install(p)
-    snapshots = shared_prefixes(m, args.prefix_bank, {n: inputs[n] for n in args.points}, r["checkpoint"], 8)
+    snapshots = shared_prefixes(
+        m, args.prefix_bank, {n: inputs[n] for n in args.points}, r["checkpoint"], 8, offload=True
+    )
     for n, snap in snapshots.items():
         snap.rewind(m)
         first = int(m.buf["history"][n + 2])
@@ -36,7 +38,7 @@ def test(args):
         for _ in range(8):
             reference.extend(m.run(1).tolist())
             logits.append(m.buf["logits"].clone())
-        expected = {k: t.clone() for k, t in slices(m.state, n, n + 8)}
+        expected = {k: t.cpu() for k, t in slices(m.state, n, n + 8)}
         for width, window in windows.items():
             if width == 1:
                 continue
@@ -62,7 +64,7 @@ def test(args):
                 assert m.buf["history"][n + 3 : n + 11].tolist() == reference
                 assert int(m.buf["position"][0]) == n + 8
                 for name, t in slices(m.state, n, n + 8):
-                    assert torch.equal(t, expected[name]), (n, width, reject, name)
+                    assert torch.equal(t.cpu(), expected[name]), (n, width, reject, name)
         print(n, "all logits, committed tokens, recurrent state and cache rows match", flush=True)
 
 

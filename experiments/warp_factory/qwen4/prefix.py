@@ -43,11 +43,18 @@ def restore(model, root, ids, checkpoint, start=0):
 class Rewind:
     """Restore mutable rings and recurrent states. Later reads see only the valid prefix."""
 
-    def __init__(self, model, patches=()):
+    def __init__(self, model, patches=(), *, offload=False):
+        def snapshot(t):
+            return t, t.to("cpu", copy=True) if offload else t.clone()
+
         self.pos = model.pos
-        self.values = [(t, t.clone()) for _, t in slices(model.state, 0, 0) if t.numel()]
-        self.values.extend((model.state[k], model.state[k].clone()) for k in ("history", "position"))
+        self.values = [snapshot(t) for _, t in slices(model.state, 0, 0) if t.numel()]
+        self.values.extend(snapshot(model.state[k]) for k in ("history", "position"))
         self.patches = patches
+
+    def resident(self, active):
+        """Keep the trial's private copy close and park inactive copies on the host."""
+        self.values = [(dst, src.to(dst.device if active else "cpu")) for dst, src in self.values]
 
     def rewind(self, model):
         for dst, src in self.patches:
@@ -57,7 +64,7 @@ class Rewind:
         model.pos = self.pos
 
 
-def shared_prefixes(model, root, inputs, checkpoint, steps):
+def shared_prefixes(model, root, inputs, checkpoint, steps, *, offload=False):
     """Avoid duplicating the 20 GiB KV cache for every length in a search.
 
     Warmup of another capture can overwrite row zero. Trials at any shorter
@@ -71,7 +78,7 @@ def shared_prefixes(model, root, inputs, checkpoint, steps):
         if len(ids) != n or n + steps > model.capacity:
             raise ValueError("Invalid prefix")
         restore(model, root, ids, checkpoint, old)
-        result[n] = Rewind(model, patches)
+        result[n] = Rewind(model, patches, offload=offload)
         old = n
     for n in [0, *inputs]:
         end = min(max(inputs), n + steps + 4)
