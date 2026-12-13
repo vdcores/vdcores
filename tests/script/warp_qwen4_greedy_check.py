@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes as C
+import hashlib
 import sys
 from dataclasses import replace
 from statistics import median
@@ -132,6 +133,8 @@ def archive(prefix, plan_type):
         assert warp["selection"] == deployed and warp["policy"] == validation["policy"]
         assert warp["checkpoint"] == selection["checkpoint"]
         assert warp.get("repair") == cfg.get("repair")
+        if plan_type == repair.Placement and key == "full-window":
+            check_index_costs(load("index-cutoff"), warp, cfg["groups"][-1])
         for engine, rows in data["summary"].items():
             assert data[engine] == baseline[engine]
             assert compare(warp, data[engine]) == rows
@@ -139,6 +142,31 @@ def archive(prefix, plan_type):
             assert new["consistent"] and new["prompt_sha256"] == old["prompt_sha256"]
             assert new["sequences"] == old["sequences"]
     print(f"Checked {trials} proposals, {wins} promotions and both synchronized comparison archives")
+
+
+def check_index_costs(costs, warp, positions):
+    """Verify the negative control against the deployed parent and the same prefixes."""
+    parent = FACTORY / "results/inst-qwen4-repair-h100.json.gz"
+    assert costs["parent"] == parent.name and costs["checkpoint"] == warp["checkpoint"]
+    assert costs["parent_sha256"] == hashlib.sha256(parent.read_bytes()).hexdigest()
+    probe, decoder = costs["isolated"], costs["decoder"]
+    assert probe["samples"].keys() == set(probe["plans"]) | {probe["reference"]}
+    assert all(len(v) == probe["blocks"] for v in probe["samples"].values())
+    for key, plan in probe["plans"].items():
+        if plan["cutoff"] == "warp":
+            assert probe["plans"]["b" + key[1:]] == dict(plan, cutoff="separate")
+    hashes = {str(row["prompt"]): row["prompt_sha256"] for row in warp["results"]}
+    assert decoder["positions"].keys() == set(map(str, positions))
+    assert costs["decision"] == "reject" and decoder["all_finals_equal_ids_and_recurrent_state"]
+    for n, case in decoder["positions"].items():
+        assert case["prompt_sha256"] == hashes[n]
+        rows = case["samples"]
+        direct = rows[decoder["reference"]]
+        assert len(direct) == decoder["blocks"] and len(rows) > 1
+        for key, samples in rows.items():
+            if key != decoder["reference"]:
+                assert key in probe["plans"]
+                assert all(x > y > 0 for x, y in zip(samples, direct, strict=True))
 
 
 def check_transfer(report):

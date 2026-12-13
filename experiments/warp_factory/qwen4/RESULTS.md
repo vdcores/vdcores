@@ -32,6 +32,8 @@ The [second search](../results/inst-qwen4-repair-h100.json.gz) repriced the orde
 
 [Wall-time data](../results/inst-qwen4-repair-full-window-h100.json.gz) use ordinary greedy decoding on both engines. The gap is WF latency minus 60% of vLLM latency. [Five short text prompts](../results/inst-qwen4-repair-holdout-h100.json.gz) averaged 1.9939 ms for WF and 3.8010 ms for vLLM geometrically (47.54% lower). The same texts also served as long-context qualification endings. All 57 complete WF outputs matched full projection. Independent WF and vLLM trajectories agreed on 2 of 42 sweep trials and 3 of 15 short text trials. These timings do not establish quality equivalence.
 
+Eleven lengths cleared 40% in every pairing of the three samples from each engine. At 524,288 tokens six of nine pairings cleared 40% (39.85–40.29%). At 786,432 seven of nine did (39.83–40.35%). At the limit none did (39.28–39.67%). These are observed ranges. The nine pairings reuse the same samples. vLLM generated more than one sequence over the three timed trials at ten lengths.
+
 Each row below gives the correction load policy, traversal and register ceiling by physical reduction shape. Local uses normal cached loads and global uses the L2-only load. Paired order restores one quartet at a time. The dot still accumulates in its original order. Here PDL connects activation packing to row scoring.
 
 | Starting position | One piece | Two pieces | Screen bits | Queues | PDL |
@@ -59,6 +61,22 @@ The longest region initially favored a three-bit screen on the repeated records.
 | 1,048,511 | Chinese | 63,271.0 | 551.5 | 2.5500 | 2.4159 | +134.0 |
 
 The release test compares each candidate against the search winner on these ten cases and the three plain long cases. It requires a confirmed geometric improvement over shuffled blocks and less than 1% regression at every point. Four bits won on all ten appended cases, saving 5.7–264.5 µs per token. The final schedule uses four bits throughout that region. No text classification runs during generation.
+
+#### Why the decoder kept direct index scoring
+
+A separate [H100 experiment](../results/inst-qwen4-index-cutoff-h100.json.gz) tested 54 placements with two ways to connect a lower-bound histogram to the exact rescore. One launches a CTA to publish a threshold. The other gives each lane four counts and recomputes the threshold in each warp. An integer tensor operation scores 16 keys against two signed digits per query head. Warp ballots assign surviving rows to groups of lanes that repeat the original FP32 dot with BF16 inputs. Every score tied at the top-512 boundary must survive.
+
+With a fixed query at each of nine layers, direct scoring took 232.3 µs in total. One layout grouped eight lanes per row, read 16 rows per warp and used 792 tensor CTAs. Holding the rest fixed, a separate cutoff took 231.1 µs and a warp cutoff took 220.1 µs, including query preparation. Each median covers 19 shuffled blocks.
+
+In whole-decoder trials the key and query conversion shared a launch with normalization and rotation. The pilot kept the original BF16 cache plus 340 MiB of key codes and bounds for ten layers. A 12-step screen covered 36 placements. The four fastest alternatives then replayed 48 steps at each length in nine shuffled blocks. IDs, recurrent state and newly completed index rows matched the direct path in the checks. The table reports the lowest alternative median at each length in µs/token. The best alternatives used 32 rows per warp and eight lanes per row.
+
+| Prompt tokens | Direct | Best alternative | Added time | Tensor CTAs |
+|---:|---:|---:|---:|---:|
+| 524,288 | 2,298.8 | 2,340.2 | +41.5 | 264 |
+| 786,432 | 2,355.4 | 2,399.2 | +43.8 | 264 |
+| 1,048,511 | 2,407.3 | 2,423.7 | +16.4 | 792 |
+
+All four alternatives lost every paired block. The isolated test used fixed queries, nine layers and pre-encoded keys. The decoder included changing queries, all ten layers, live key append and the downstream selection. These trials cannot attribute the difference to any single component. The prototype stayed out of the deployed schedule.
 
 ### First single-position greedy search
 
