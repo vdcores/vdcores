@@ -182,6 +182,8 @@ def flow_version():
             "launch.cuh",
             "index.cuh",
             "carry.cuh",
+            "span.py",
+            "span.cuh",
             "program.py",
         )
     ]

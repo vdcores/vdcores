@@ -7,16 +7,18 @@ times. Every alternative is a delta on an incumbent, never a frozen deck.
 
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import chain
 from random import Random
 from statistics import mean
 
 from inst_evolve import digest
 
+from . import span
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
 from .ready import split
-from .runtime import compile_graph
+from .runtime import DOMAIN, compile_graph
 from .tiles import accesses
 
 
@@ -35,6 +37,46 @@ class Move:
 
 def skeleton(m, options):
     return compile_graph(m, {k: v for k, v in options.items() if k != "flow"})
+
+
+def rebind(m, options, calls, costs, sms):
+    """Expose noncontiguous operands even from a completely split import.
+
+    The native ABI carries the extra branch as a secondary instruction
+    range and the final injection as extra ports. Request those bindings
+    before selecting the actual warp assignments. Retain an old placement
+    only if its entire ordered footprint survives the new bindings.
+    """
+    from .exchange import components
+
+    ports = dict(
+        dispatch=True, interleave=True, shared_first=False, gu=max(4, options.get("gu", 4)), fold_combine=True
+    )
+    patch = {k: v for k, v in ports.items() if options.get(k, False) != v}
+    if not patch:
+        return
+    rebound = skeleton(m, {**options, **patch})
+    indices = {c.first: i for i, c in enumerate(rebound)}
+    old = options.get("flow", {})
+    owners = components(calls, old)
+    removed = set()
+    for root in old:
+        before = owners[int(root)]
+        i = indices.get(int(root))
+        if i is None or tuple(tuple(c.instructions()) for c in rebound[i : i + len(before)]) != before:
+            removed.add(root)
+    sites = defaultdict(list)
+    for i in range(len(rebound) - 1):
+        pair = rebound[i : i + 2]
+        link = span.form(m, pair)
+        if link:
+            sites[link].append(pair)
+    for link, pairs in sites.items():
+        touched = {pc for pair in pairs for c in pair for pc in c.instructions()}
+        erase = removed | {str(owners[pc][0][0]) for pc in touched}
+        weight = sum(costs.get(str(c.first), 0) for c in calls if touched.intersection(c.instructions()))
+        for layout in span.layouts(link, sms):
+            yield Move(link, weight, patch, {str(a.first): layout for a, _ in pairs}, erase)
 
 
 def choices(m, options, profile):
@@ -77,6 +119,7 @@ def choices(m, options, profile):
         return Move(kind, weight, patch, {}, set())
 
     sms = profile["sms"]
+    yield from rebind(m, options, calls, costs, sms)
     for ids in groups.values():
         start = ids[0]
         c = calls[start]
@@ -139,6 +182,23 @@ def choices(m, options, profile):
                     ),
                     subset,
                 )
+        # Match SSA/port footprints independently of the source thread
+        # map. Each legal fold owns a full nested reduction or uses the
+        # arrival and queue alternatives above.
+        for extent in (1, 2):
+            link = span.form(m, calls[start : start + extent])
+            if not link or (link == "history") != (extent == 1):
+                continue
+            valid = [i for i in ids if span.form(m, calls[i : i + extent]) == link]
+            for conf in span.layouts(link, sms):
+                if link == "history" and conf["early"]:
+                    eligible = [
+                        i for i in valid if i and existing.get(str(calls[i - 1].first), {}).get("packet")
+                    ]
+                    if eligible:
+                        yield make("issue", conf, eligible)
+                else:
+                    yield make(link, conf, valid)
         if c.name == "combine" and c.s:
             direct = [i for i in ids if calls[i + 1].name in ("rms", "rms_stage")]
             if direct:
@@ -169,6 +229,14 @@ def choices(m, options, profile):
                 fraction = info["escaped"] / info["words"]
                 # Predicted bytes include the side stream. Each independent
                 # raw record occupies 16 bytes and its compressed payload 12.
+                if fraction < 0.25 and parts == 2 and c.s == 2 and len(c.operands) >= 5:
+                    for early in (True, False):
+                        for w in (8, 4, 2, 16):
+                            for mask in (1, 3, 2):
+                                yield make(
+                                    "operand",
+                                    dict(packet=True, warps=w, band=band, early=early, residual=mask),
+                                )
                 if fraction < 0.25:
                     for w in (2, 4, 8, 16, 1, 6, 12):
                         if w % parts or jobs % w:
@@ -367,12 +435,81 @@ def choices(m, options, profile):
         yield field("pdl", {toggle: not options.get(toggle)}, 60)
 
 
+def edit_distance(move, parent):
+    """Count independent placement fields, not occurrences of a repeated tile."""
+
+    def diff(x, y):
+        return sum(x.get(k) != y.get(k) for k in x.keys() | y.keys())
+
+    keys = move.pcs | move.flow.keys()
+    fields = max((diff(parent["flow"].get(k, {}), move.flow.get(k, {})) for k in keys), default=0)
+    return fields + sum(parent.get(k) != v for k, v in move.patch.items())
+
+
+def neighbors(state, pools, width, rng):
+    """Revisit small edits around promising screens, including unconfirmed ones.
+
+    On restart only. Use the complete screen for direction, then remeasure
+    against the live incumbent. Keep at least half the slots for other moves.
+    """
+    anchors = {}
+    for record in state["rounds"]:
+        for key, (kind, options) in record["candidates"].items():
+            family = kind.removeprefix("near/")
+            if family not in pools:
+                continue
+            samples = [
+                row["median_ms"][key] / row["median_ms"]["incumbent"]
+                for row in record.get("screen", {}).values()
+                if key in row["median_ms"]
+            ]
+            if not samples:
+                continue
+            ratio = mean(samples)
+            if ratio < anchors.get(family, (1.003,))[0]:
+                anchors[family] = ratio, options
+
+    ranking = []
+    for kind, (ratio, parent) in anchors.items():
+        # A candidate can change one coordinate of a losing combination
+        # even if that combination was never eligible to become a parent.
+        for move, plan in pools[kind]:
+            distance = min(edit_distance(move, ref) for ref in (parent, state["best"]))
+            if 0 < distance <= 2:
+                ranking.append((distance, ratio, -move.cost, rng.random(), kind, plan))
+    ranking.sort(key=lambda row: row[:4])
+    # Avoid spending the whole restart on the most successful family.
+    result = {}
+    for limit in (1, 2):
+        used = defaultdict(int)
+        for *_, kind, plan in ranking:
+            if len(result) >= width:
+                return result
+            if used[kind] < limit:
+                result[digest(plan)[:16]] = ("near/" + kind, plan)
+                used[kind] += 1
+    return result
+
+
+def restart_axes(state, profile, rng):
+    """Untie launch-grid sizes after jointly rescheduling the instruction stream."""
+    best = state["best"]
+    if "isolate_from" not in state or max(map(int, profile["rows"])) <= 2051:
+        return
+    for axis in ("index_tiles", "hist_tiles", "direct_groups"):
+        values = list(DOMAIN[axis])
+        rng.shuffle(values)
+        for value in values:
+            if value != best.get(axis):
+                yield Move("axis/" + axis, 0, {axis: value}, {}, set())
+
+
 def propose(m, state, profile, width, seed):
     rng = Random(seed)
     choices_by_kind = defaultdict(list)
     best = state["best"]
     seen = set(state["seen"])
-    for move in choices(m, best, profile):
+    for move in chain(restart_axes(state, profile, rng), choices(m, best, profile)):
         candidate = move.apply(best)
         key = digest(candidate)[:16]
         if key in seen:
@@ -404,6 +541,8 @@ def propose(m, state, profile, width, seed):
         key=lambda k: (priority(k), -max(c.cost for c, _ in choices_by_kind[k])),
     )
     batch = {}
+    if "isolate_from" in state:
+        batch = neighbors(state, choices_by_kind, width // 4, rng)
     for kind in kinds:
         candidates = choices_by_kind[kind]
         candidates.sort(key=lambda pair: -pair[0].cost)

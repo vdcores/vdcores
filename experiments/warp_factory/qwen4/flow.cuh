@@ -145,8 +145,20 @@ D uint4 restore_fragment(const packed_packet::Quartet &v, const uint4 *repairs, 
                       __byte_perm(d.y, hi1, 0x5140), __byte_perm(d.y, hi1, 0x7362));
 }
 
-template <int Parts, unsigned Base, bool Early> D void packet_dot(Args a) {
+template <int Parts, unsigned Base, bool Early, int Stage = 0> D void packet_dot(Args a) {
     int rank = blockIdx.x * (blockDim.x / 32) + warp;
+    // Two streams are independent of the incoming activation. Limit
+    // their register lifetimes separately, including across a launch.
+    B h[4], coeff[4];
+    if constexpr (Stage) {
+#pragma unroll
+        for (int r = 0; r < 4; r++) {
+            if constexpr (Stage & 1)
+                h[r] = a.get(3)[rank / 2 + 2048 * r];
+            if constexpr (Stage & 2)
+                coeff[r] = a.get(4)[256 + r];
+        }
+    }
     packed_packet::Quartet parts[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -173,8 +185,20 @@ template <int Parts, unsigned Base, bool Early> D void packet_dot(Args a) {
         if (!lane)
             partial[warp] = x;
         __syncthreads();
-        if (!lane && !(warp % 2))
-            store_row<4096>(a, rank / 2, partial[warp] + partial[warp + 1]);
+        if (!lane && !(warp % 2)) {
+            float out = partial[warp] + partial[warp + 1];
+            if constexpr (Stage) {
+                float y = b(out);
+#pragma unroll
+                for (int r = 0; r < 4; r++) {
+                    int j = rank / 2 + 2048 * r;
+                    float old = float((Stage & 1) ? h[r] : a.get(3)[j]);
+                    float f = float((Stage & 2) ? coeff[r] : a.get(4)[256 + r]);
+                    a.get(3)[j] = B(old + b(y * f));
+                }
+            } else
+                store_row<4096>(a, rank / 2, out);
+        }
     } else if (!lane)
         store_row<2048>(a, rank, x);
 }

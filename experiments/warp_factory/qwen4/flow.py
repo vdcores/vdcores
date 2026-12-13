@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from inst_sm import prefetch
 
-from . import packets
+from . import packets, span
 from .cuda import (
     Args,
     InfeasiblePlacement,
@@ -38,6 +38,7 @@ def header():
         + "\n#undef cta\n#undef nt\n#undef idx\n"
         + Path(__file__).with_suffix(".cuh").read_text()
         + Path(__file__).with_name("carry.cuh").read_text()
+        + Path(__file__).with_name("span.cuh").read_text()
         + Path(__file__).with_name("launch.cuh").read_text()
     )
 
@@ -285,6 +286,7 @@ def lower(model, calls, conf, prepare, operand=None):
             late=hp.get("late", True),
             warp=w,
         )
+    shape_blocks = None
     if conf.get("packet"):
         if link != "none" or len(calls) != 1 or phases[0].quantum or phases[0].fragment:
             raise ValueError("Expected one direct register stage")
@@ -293,6 +295,9 @@ def lower(model, calls, conf, prepare, operand=None):
         if not desc or desc[0][0] != 2048 or c.n % 16:
             raise ValueError("No packet variant")
         parts = desc[0][2]
+        stage = conf.get("residual", 0)
+        if stage and (stage not in (1, 2, 3) or parts != 2 or c.s != 2 or len(c.operands) < 5):
+            raise ValueError("No independent residual ports")
         threads = conf.get("warps", c.threads // 32) * 32
         if not 32 <= threads <= 1024 or threads // 32 % parts or desc[1] % (threads // 32):
             raise ValueError("Expected a full grid")
@@ -302,8 +307,12 @@ def lower(model, calls, conf, prepare, operand=None):
         src = (
             "__global__ void ENTRY(Args a0,unsigned *sync){"
             + hint
-            + f"start(a0);packet_dot<{parts},{base}u,{early}>(a0);}}"
+            + f"start(a0);packet_dot<{parts},{base}u,{early},{stage}>(a0);}}"
         )
+    elif link in ("local", "history", "interleave"):
+        if any(p.quantum or p.fragment for p in phases):
+            raise ValueError("Conflicting warp assignment")
+        src, threads, shape_blocks = span.emit(model, calls, conf, hint)
     elif link == "carry":
         group, width = conf["warps"], conf["terms"]
         convert = int(bool(conf.get("convert")))
@@ -400,6 +409,8 @@ def lower(model, calls, conf, prepare, operand=None):
         model.sms = torch.cuda.get_device_properties(0).multi_processor_count
     limit = resident * model.sms
     blocks = conf.get("blocks", max(p.grid for p in phases))
+    if shape_blocks is not None:
+        blocks = shape_blocks
     if link == "tile" and not phases[0].quantum:
         blocks = phases[0].grid
     if link == "register":
@@ -443,8 +454,11 @@ def lower(model, calls, conf, prepare, operand=None):
     return Call(name, invoke, blocks, threads, *ranges[0], flags, tuple(ranges[1:]))
 
 
-def early_inputs(c):
+def early_inputs(c, conf=None):
     # Operand indices actually dereferenced before cudaGridDependencySynchronize.
+    if conf and conf.get("packet"):
+        mask = conf.get("residual", 0)
+        return (0,) + tuple(i for i in (3, 4) if mask & (1 << (i - 3)) and i < len(c.operands))
     if c.name == "gate_stage":
         return (1, 2)
     if c.name == "delta":
@@ -472,7 +486,7 @@ def protect(model, calls, flow):
         n = conf.get("length", 1)
         if type(n) != int or not 0 < n <= len(calls) - i:
             raise ValueError("Invalid extent")
-        if c.flags & 1 and any(c.operands[j].data_ptr() in pending for j in early_inputs(c)):
+        if c.flags & 1 and any(c.operands[j].data_ptr() in pending for j in early_inputs(c, conf)):
             flags = c.flags & ~1
             calls[i] = c = replace(
                 c,
@@ -495,6 +509,7 @@ def protect(model, calls, flow):
 def compose(model, options, flow, prepare=None):
     calls = compile_graph(model, options)
     protect(model, calls, flow)
+    span.connect(model, calls, flow)
     output = []
     used = set()
     i = 0

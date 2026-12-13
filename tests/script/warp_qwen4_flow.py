@@ -89,6 +89,11 @@ def run(args):
                 state.pop("stop", None)
                 if args.exchange:
                     state.setdefault("isolate_from", len(state["rounds"]))
+        if args.exchange and all("isolate_from" in s for s in result["states"]):
+            # Freeze cross-region donors for reproducible restarts even
+            # when the search is interrupted halfway through the regions.
+            peers = result.setdefault("peers", [s["best"] for s in result["states"]])
+            parents = peers + parents
         result.pop("validation", None)
     else:
         # Carry only the schedules between code versions. Profile them
@@ -106,7 +111,12 @@ def run(args):
     prop = torch.cuda.get_device_properties(0)
     result.setdefault("devices", {})[str(prop.uuid)] = prop.name
     snapshots = shared_prefixes(
-        m, args.prefix_bank, {n: inputs[n] for n in available}, checkpoint, max(16, 2 * args.steps), offload=True
+        m,
+        args.prefix_bank,
+        {n: inputs[n] for n in available},
+        checkpoint,
+        max(16, 2 * args.steps),
+        offload=True,
     )
     torch.cuda.empty_cache()
     print("restored", list(snapshots), torch.cuda.mem_get_info(), flush=True)
@@ -146,7 +156,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--parent", type=Path, default=FACTORY / "results/inst-qwen4-converged-h100.json.gz")
     p.add_argument("--warm", type=Path, help="Transfer a prior search over the same length sets")
-    p.add_argument("--exchange", action="store_true", help="Try new cuts and transfer placements across inputs")
+    p.add_argument(
+        "--exchange", action="store_true", help="Try new cuts and transfer placements across inputs"
+    )
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--prefix-bank", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)

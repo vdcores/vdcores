@@ -893,6 +893,27 @@ KERNEL(quant) {
     start(a);
     quant_impl(a, cta * (nt / 32) + warp);
 }
+// One warp owns the nonzero column of a 16x128 by 128x8 tile. Keep
+// fragment issue independent of the MMA, fold width and destination scope.
+template <bool Early>
+D void packet_mma(const uint4 *weights, const uint4 *prefetched, const U *in, const float *scale,
+                  const float *xs, int g, float *partial) {
+    float u = 0, v = 0, z = 0, t = 0;
+#pragma unroll
+    for (int r = 0; r < 4; r++) {
+        uint4 w = Early ? prefetched[r] : weights[(g * 4 + r) * 32 + lane];
+        auto x = in + 32 * g + 8 * r + lane % 4;
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                     : "+f"(u), "+f"(v), "+f"(z), "+f"(t)
+                     : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(x[0]), "r"(x[4]));
+    }
+    float f = scale[g] * xs[g];
+    if (!(lane % 4)) {
+        partial[lane / 4] = u * f;
+        partial[lane / 4 + 8] = z * f;
+    }
+}
 // One 16x128 weight block per warp. Rows are packed offline as uint4
 // operands in PTX m16n8k32 register order. The live column is replicated.
 template <int G, int S, bool Early = false> D void routed(Args a) {
@@ -937,21 +958,7 @@ template <int G, int S, bool Early = false> D void routed(Args a) {
     wait_in(a);
 #pragma unroll
     for (int g = warp; g < G; g += S) {
-        float u = 0, v = 0, z = 0, t = 0;
-#pragma unroll
-        for (int r = 0; r < 4; r++) {
-            uint4 w = Early ? prefetched[g / S][r] : weights[(g * 4 + r) * 32 + lane];
-            auto x = in + 32 * g + 8 * r + lane % 4;
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                         : "+f"(u), "+f"(v), "+f"(z), "+f"(t)
-                         : "r"(w.x), "r"(w.y), "r"(w.z), "r"(w.w), "r"(x[0]), "r"(x[4]));
-        }
-        float f = scale[g] * xs[g];
-        if (!(lane % 4)) {
-            partial[g][lane / 4] = u * f;
-            partial[g][lane / 4 + 8] = z * f;
-        }
+        packet_mma<Early>(weights, prefetched[g / S], in, scale, xs, g, partial[g]);
     }
     __syncthreads();
     if (tid < 16) {

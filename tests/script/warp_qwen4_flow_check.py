@@ -11,11 +11,13 @@ from warp_qwen4_connections import paired
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest
+from qwen4 import span
 from qwen4.compare import compare
 from qwen4.converge import confirmed
 from qwen4.cuda import Library, flow_version
 from qwen4.exchange import exchanges, frontiers, isolate, transplant
-from qwen4.flow import Phase, build, emit, lower, resolve
+from qwen4.explore import Move, edit_distance, neighbors, rebind, restart_axes
+from qwen4.flow import Phase, build, early_inputs, emit, lower, resolve
 from qwen4.flow_report import timeline
 from qwen4.packets import choose_band, constant
 from qwen4.prefix import Rewind
@@ -26,7 +28,156 @@ from qwen4.tune import read
 from qwen4.window import Lookup, accept, placements
 
 
+def span_cases():
+    model = shapes(2052)
+    model.buf.default_factory = lambda: torch.empty(1)
+    calls = compile_graph(model, dict(interleave=True, gu=8, dispatch=True, fold_combine=True))
+    result = {}
+    for i in range(len(calls)):
+        for n in (1, 2):
+            grp = calls[i : i + n]
+            link = span.form(model, grp)
+            if link and link not in result:
+                result[link] = (calls[i - 1], grp)
+    assert set(result) == {"history", "local", "interleave"}
+    return model, result
+
+
+def check_spans():
+    model, groups = span_cases()
+    assert set(span.fold_layouts(4, 8, 128, 132)) == {(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (4, 1)}
+    for link, (_, group) in groups.items():
+        for config in span.layouts(link, 132):
+            if link == "history":
+                group = [replace(group[0], flags=(group[0].flags & ~1) | int(config["early"]))]
+            _, threads, blocks = span.emit(model, group, config, "")
+            assert 32 <= threads <= 1024 and blocks > 0
+    # A fully split import, with an old assignment crossing the new cut.
+    old = compile_graph(model, {})
+    start = next(c.first for c in old if c.name == "combine")
+    imported = dict(flow={str(start): dict(length=2)})
+    bindings = {}
+    for move in rebind(model, imported, old, {}, 132):
+        bindings.setdefault(move.kind, move.apply(imported))
+    assert bindings.keys() == {"local", "interleave"}
+    for link, plan in bindings.items():
+        assert str(start) not in plan["flow"] and len(plan["flow"]) == 40
+        mapped = compile_graph(model, {k: v for k, v in plan.items() if k != "flow"})
+        for i, c in enumerate(mapped):
+            if str(c.first) in plan["flow"]:
+                assert span.form(model, mapped[i : i + 2]) == link
+    a, b = groups["local"][1]
+    assert span.form(model, [replace(a, name="first", threads=32), replace(b, name="second")]) == "local"
+    assert not span.form(model, [a, replace(b, operands=(torch.empty(1), *b.operands[1:]))])
+    model.readers[a.end - 1].add(99999)
+    assert not span.form(model, [a, b])
+    prev, [c] = groups["history"]
+    pair = [prev, c]
+    config = {str(c.first): dict(link="history", early=True)}
+    try:
+        span.connect(model, pair, config)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Missing programmatic trigger")
+    span.connect(model, pair, {**config, str(prev.first): dict(packet=True)})
+    assert pair[0].flags & 2 and pair[1].flags & 1
+    assert early_inputs(a, dict(packet=True, residual=3)) == (0, 3, 4)
+
+
+def check_fp8(lib, stream):
+    m, groups = span_cases()
+    m.lib = lib
+
+    def rand(n, dtype=torch.bfloat16):
+        return (torch.randn(n, device="cuda") / 4).to(dtype)
+
+    def fp8(n):
+        return rand(n, torch.float8_e4m3fn).view(torch.uint8)
+
+    def launch(c):
+        lib.bind(c.name, c.grid, c.threads, *c.operands, n=c.n, s=c.s, flags=c.flags)(stream)
+
+    # Reorder and repeat experts to expose any accidental dependence on
+    # dispatch order or uniqueness. Run several rounds on the same counters.
+    ids = torch.tensor([6, 3, 5, 2, 7, 4, 2, 1], device="cuda", dtype=torch.int)
+    for link in ("interleave", "local"):
+        a, b = groups[link][1]
+        if link == "interleave":
+            raw = rand(8192)
+            args = (
+                fp8(8 * 1024 * 2048),
+                rand(1024, torch.float),
+                fp8(2048),
+                rand(16, torch.float),
+                ids,
+                raw,
+                rand(2048 * 512),
+                rand(512),
+                rand(2048),
+            )
+            outputs = (fp8(4096), rand(32, torch.float))
+            results = (*outputs, args[-1], raw)
+            extra = outputs
+            configs = [
+                p
+                for p in span.layouts(link, 132)
+                if (p["warps"] == 8 and p["order"] == 2 and not p["early"])
+                or (p["warps"] == 16 and p["order"] == 1 and p["side"] == -1 and p["early"])
+            ]
+        else:
+            raw = rand(8 * 2048)
+            args = (fp8(8 * 2048 * 512), rand(512, torch.float), fp8(4096), rand(32, torch.float), ids, raw)
+            extra = (rand(9), rand(2048), rand(2048), rand(8192), rand(260))
+            results = (extra[3],)
+            configs = [
+                p
+                for p in span.layouts(link, 132)
+                if p["tiles"] * p["warps"] <= 2 and (p["stage"] == 2 or (p["warps"] == 2 and p["direct"]))
+            ]
+        a = replace(a, operands=args)
+        b = replace(b, operands=(raw, *extra))
+        saved = [v.clone() for v in results]
+        launch(a)
+        launch(b)
+        expected = [v.clone() for v in results]
+        programs = set()
+        for conf in configs:
+            lower(m, [a, b], conf, programs)
+        build(programs)
+        for conf in configs:
+            op = lower(m, [a, b], conf, None)
+            for _ in range(3):
+                for dst, src in zip(results, saved, strict=True):
+                    dst.copy_(src)
+                if link == "local":
+                    raw.fill_(torch.nan)
+                op.invoke(stream)
+                assert all(torch.equal(t, want) for t, want in zip(results, expected, strict=True)), conf
+                if link == "local":
+                    assert raw.isnan().all()
+                assert not m.flow_workspace.any()
+
+
 def cpu():
+    check_spans()
+    best = {"flow": {str(i): {"warps": 2} for i in range(4)}}
+    move = Move("test", 1.0, {}, {k: {"warps": 4} for k in best["flow"]}, set(best["flow"]))
+    assert edit_distance(move, best) == 1
+    record = {
+        "candidates": {"k": ("test", best)},
+        "screen": {"1": {"median_ms": {"k": 0.99, "incumbent": 1.0}}},
+    }
+    state = dict(best=best, rounds=[record], isolate_from=1)
+    plans = neighbors(state, {"test": [(move, move.apply(best))]}, 3, Random(1))
+    assert list(plans.values()) == [("near/test", move.apply(best))]
+    assert not list(restart_axes(state, dict(rows={"2048": {}}), Random(1)))
+    assert {m.kind for m in restart_axes(state, dict(rows={"4096": {}}), Random(1))} == {
+        "axis/index_tiles",
+        "axis/hist_tiles",
+        "axis/direct_groups",
+    }
+
     # Two noncontiguous readers, a free job, and a reused input storage.
     x, y, z = Slice("x", 0, 4), Slice("x", 4, 8), Slice("z")
     work = [
@@ -107,8 +258,10 @@ def audit_archive():
     path = FACTORY / "results"
     search = read(path / "inst-qwen4-flow-h100.json.gz")
     assert search["config"]["backend"] == flow_version()
+    exchange = read(path / "inst-qwen4-exchange-h100.json.gz")
+    archive_version = exchange["config"]["backend"]
     connections = read(path / "inst-qwen4-connections-h100.json.gz")
-    assert connections["backend"] == flow_version() and connections["checkpoint"] == search["checkpoint"]
+    assert connections["backend"] == archive_version and connections["checkpoint"] == search["checkpoint"]
     assert set(connections["arms"]) == set(connections["paired"])
     assert len(connections["arms"]) == 15
     for key, effect in connections["paired"].items():
@@ -122,23 +275,35 @@ def audit_archive():
         for r in connections["rows"].values():
             assert len(r["samples"][key]) == connections["repeats"]
             assert r["exact_logits"][key] and r["matching_tokens"][key] == connections["steps"]
+    trials = read(path / "inst-qwen4-spans-h100.json.gz")
+    assert trials["checkpoint"] == search["checkpoint"] and trials["backend"] == flow_version()
+    assert trials["parent"] == exchange["validation"]["policy"][-1][1]
+    assert len(trials["arms"]) == 33 and set(trials["arms"]) == set(trials["paired"])
+    for key, effect in trials["paired"].items():
+        assert paired(trials["rows"], key, effect["parent"]) == effect["rows"]
+        for row in trials["rows"].values():
+            assert len(row["samples"][key]) == trials["repeats"]
+            assert row["exact_logits"][key] and row["matching_tokens"][key] == trials["steps"]
     lift = read(path / "inst-qwen4-lift-h100.json.gz")
     previous = read(path / "inst-qwen4-previous-h100.json.gz")
     assert search["config"]["exchange"]
-    for run, source in ((lift, previous), (search, lift)):
-        assert run["config"]["backend"] == flow_version()
-        assert run["config"]["parent"] == digest(previous["validation"]["policy"])
+    for run, source in ((lift, previous), (exchange, lift), (search, exchange)):
+        baseline = exchange if run is search else previous
+        assert run["config"]["backend"] == (flow_version() if run is search else archive_version)
+        assert run["config"]["parent"] == digest(baseline["validation"]["policy"])
         assert run["initial"] == [s["best"] for s in source["states"]]
         assert [n for n, *_ in timeline(run)] == list(map(int, run["validation"]["rows"]))
-        for start, state in zip(run["initial"], run["states"], strict=True):
+        for region, (start, state) in enumerate(zip(run["initial"], run["states"], strict=True)):
             assert state["stop"] == "plateau" and state["stale"] >= 3
-            if run is search:
+            if run is not lift:
                 pivot = state["isolate_from"]
                 assert 3 <= pivot <= len(state["rounds"]) - 3
                 assert not any(r.get("promotion") for r in state["rounds"][pivot - 3 : pivot])
             assert not any(r.get("promotion") for r in state["rounds"][-3:])
             expected = start
-            for r in state["rounds"]:
+            for i, r in enumerate(state["rounds"]):
+                if run is search and i == state["isolate_from"]:
+                    assert expected == run["peers"][region]
                 for label in ("screen", "confirmation"):
                     for row in r.get(label, {}).values():
                         assert all(row["exact_logits"].values())
@@ -176,6 +341,12 @@ def audit_archive():
             for trial in b["samples"]:
                 assert sum(k for _, k in trial["commits"]) == r["warp"]["steps"]
                 assert all(0 < k <= w for w, k in trial["commits"])
+        prior = read(path / f"inst-qwen4-exchange-{name}-h100.json.gz")
+        assert prior["warp"]["policy"] == exchange["validation"]["policy"]
+        assert prior["vllm"] == r["vllm"] and prior["vllm_window"] == r["vllm_window"]
+        for old, current in zip(prior["warp"]["results"], r["warp"]["results"], strict=True):
+            assert old["prompt_sha256"] == current["prompt_sha256"]
+            assert old["sequences"] == current["sequences"]
         if name == "full-window":
             before = read(path / "inst-qwen4-previous-window-h100.json.gz")
             assert before["vllm"] == r["vllm"]
@@ -259,6 +430,7 @@ def gpu():
     lib = Library(index=True)
     stream = torch.cuda.current_stream().cuda_stream
     check_lowering(original, stream)
+    check_fp8(original, stream)
     scratch = torch.zeros(9216, device="cuda", dtype=torch.int)
     cache = torch.randn((4 + 262144, 128), device="cuda", dtype=torch.bfloat16)
     q = torch.randn((4, 128), device="cuda", dtype=torch.bfloat16)

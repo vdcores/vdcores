@@ -30,6 +30,9 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 | Measured signal | Search action | Cost to check |
 |---|---|---|
+| Two ordered folds have a private intermediate | Factor the first reduction into consecutive warp work and parallel K groups. Move all contributors to one CTA or publish partial tiles to a global consumer. | Lost parallelism, live registers, synchronization scope and intermediate traffic |
+| A short branch has no data dependency on a longer one | Assign it independent CTAs, a subset of the same warps, or one to four disjoint warps per CTA. Vary publication scope and tile order separately. | Idle lanes, registers per block, barrier participants, load imbalance |
+| Some operands already exist at a launch cut | Move loads, unpacking or a prefix of the arithmetic ahead of the PDL wait. Respect outstanding writers and postpone a forwarded trigger when needed. | Longer register lifetimes and delayed overlap with downstream readers |
 | A successor consumes disjoint row intervals | Split the SSA ranges at reader endpoints. Move slack between earliest and latest legal issue. Place independent jobs on any warp of a common CTA. | Extra traffic, partial CTAs, pressure on the longest path |
 | Separate loads feed an ordered scalar reduction | Assign contiguous terms to independent warp streams and pass only the FP32 accumulator. Vary group size, terms, conversion and broadcasts. | Registers, named barrier slots, unproductive lanes on short tails, atomic polling |
 | A projection repeatedly streams immutable BF16 | Sample exponent bands over the entire shape group. Try exact packets, with register unpacking before or after dependency acquire. | Escape traffic, remaining HBM capacity, unpack instructions and residency |
@@ -41,7 +44,7 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Sparse selection scales with unused capacity | Score live keys. Search lane width, grid and histogram geometry. Refine the winning bin with two 9-bit passes where possible. | The overflow path preserves exact top-512 order and ties |
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
-The adapters in `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+The adapters in `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
 
 ### Reproduce the full-window pass
 
@@ -54,30 +57,31 @@ mkdir -p "$out"
 python tests/script/warp_qwen4_flow_check.py
 na run python tests/script/warp_qwen4_flow_check.py --gpu
 na run python tests/script/warp_qwen4_prefixes.py --model "$model" --output "$out/bank" --window 8
-parent="$results/inst-qwen4-previous-h100.json.gz"
-na run python tests/script/warp_qwen4_flow.py --model "$model" --prefix-bank "$out/bank" \
-    --parent "$parent" --warm "$parent" --seed 97787 --width 24 --epochs 14 --output "$out/lift.json.gz"
-na run python tests/script/warp_qwen4_flow.py --model "$model" --prefix-bank "$out/bank" \
-    --parent "$parent" --warm "$out/lift.json.gz" --exchange --seed 204811 --width 18 --epochs 14 \
-    --output "$out/flow.json.gz"
-na run python tests/script/warp_qwen4_flow.py --model "$model" --prefix-bank "$out/bank" \
-    --parent "$parent" --warm "$out/lift.json.gz" --exchange --seed 204811 --width 18 --epochs 14 \
-    --output "$out/flow.json.gz" --resume --extend
-na run python tests/script/warp_qwen4_connections.py --model "$model" --prefix-bank "$out/bank" \
-    --parent "$parent" --output "$out/connections.json.gz"
-python -m qwen4.flow_report --queues --timeline "$out/lift.json.gz" "$out/flow.json.gz" "$out/connections.json.gz"
+parent="$results/inst-qwen4-exchange-h100.json.gz"
+search=(python tests/script/warp_qwen4_flow.py --model "$model" --prefix-bank "$out/bank"
+    --parent "$parent" --warm "$parent" --exchange --seed 43289 --width 24 --epochs 16
+    --output "$out/flow.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_connections.py --spans --model "$model" \
+    --prefix-bank "$out/bank" --parent "$parent" --seed 7753 --output "$out/spans.json.gz"
+python -m qwen4.flow_report --queues --timeline "$out/flow.json.gz" "$out/spans.json.gz"
 na run python tests/script/warp_qwen4_layout.py --model "$model" --prefix-bank "$out/bank" \
-    --parent "$parent" --seed 18573 --output "$out/layout.json.gz"
+    --parent "$results/inst-qwen4-previous-h100.json.gz" --seed 30477 --output "$out/layout.json.gz"
 na run python tests/script/warp_qwen4_window_check.py --model "$model" --prefix-bank "$out/bank" \
     --policy "$out/flow.json.gz" \
     --points 16 256 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 786432 1048511
 na run python tests/script/warp_qwen4_windows.py --model "$model" --prefix-bank "$out/bank" \
-    --parent "$parent" --output "$out/windows.json.gz"
+    --parent "$results/inst-qwen4-previous-h100.json.gz" --output "$out/windows.json.gz"
 ```
 
-The single-position search uses CUPTI on the current best graph, shuffles full decode trials, combines parents and confirms improvements on longer paired runs. A promotion requires a 0.15% gain by both aggregate tests, at least two thirds of paired rounds faster, and no sampled length with a median regression of 1% or more. Three misses stop a region. A budget stop is recorded separately. Use `--through 262144` while preparing longer prefixes. Repeat the same invocation with `--resume` and remove `--through` once all snapshots exist. Add `--extend` to open a fresh pass over untested candidates. `--warm` transfers only schedules across code versions. Both passes check every logit on 16 serial steps against the [previous full-window policy](../results/inst-qwen4-previous-h100.json.gz).
+The single-position search uses CUPTI on the current best graph, shuffles full decode trials, combines parents and confirms improvements on longer paired runs. A promotion requires a 0.15% gain by both aggregate tests, at least two thirds of paired rounds faster, and no sampled length with a median regression of 1% or more. Three misses stop a region. A budget stop is recorded separately. Use `--through 262144` while preparing longer prefixes. Repeat the same invocation with `--resume` and remove `--through` once all snapshots exist. Add `--extend` to open a fresh pass over untested candidates. `--warm` transfers only schedules across code versions. Each completed search checks every logit over 16 serial steps against the [starting policy](../results/inst-qwen4-exchange-h100.json.gz).
 
-The [first pass](../results/inst-qwen4-lift-h100.json.gz) explores the additional handoff, packet and queue options. The [exchange pass](../results/inst-qwen4-flow-h100.json.gz) reserves up to half the proposals for alternate partitions and transfers between context regions. It removes dead sparse selection during dense-region profiling, as in deployment. `exchange.py` follows all instruction assignments shared by either partition until it finds common cuts. It can move one repeated shape, several groups or an entire schedule. It also asks `ready.split` for every contiguous interval it can describe, splits at consumer boundaries and assigns a CTA width to each ready set. The width depends on the number of independent warp jobs and the target number of resident CTAs per SM. On `--resume --extend`, the exchange search also isolates each global option that differs between regions while keeping the local assignments fixed. Legal plans still need compilation, exact replay and fresh confirmation.
+The [first pass](../results/inst-qwen4-lift-h100.json.gz) explores the additional handoff, packet and queue options. The [exchange pass](../results/inst-qwen4-exchange-h100.json.gz) reserves up to half the proposals for alternate partitions and transfers between context regions. It removes dead sparse selection during dense-region profiling, as in deployment. `exchange.py` follows all instruction assignments shared by either partition until it finds common cuts. It can move one repeated shape, several groups or an entire schedule. It also asks `ready.split` for every contiguous interval it can describe, splits at consumer boundaries and assigns a CTA width to each ready set. The width depends on the number of independent warp jobs and the target number of resident CTAs per SM. On `--resume --extend`, the exchange search also isolates each global option that differs between regions while keeping the local assignments fixed. Legal plans still need compilation, exact replay and fresh confirmation.
+
+The [current search](../results/inst-qwen4-flow-h100.json.gz) also varies the scope of ordered reductions, independent branches and operand issue. On restart it freezes a donor from each region and revisits one or two field changes around the incumbent and promising screens. The distance counts a change repeated across layers once. Up to a quarter of the proposal budget can go to these neighbors. Other proposals include independent index grid, histogram grid and selection cutoff changes for live indexed lengths.
+
+The [paired trials](../results/inst-qwen4-spans-h100.json.gz) use one starting policy for all four control lengths. Each row names its own reference. Compare changes to nested reduction ownership, register issue, side stream assignment and publication independently. For routed tiles, `full-1` and `full-8` keep the 768-CTA grid, while `ticket-*` caps it at 264 workers. Compare `phase-atomic` with `phase` for a fixed cooperative grid. For the earlier projection and handoff experiment, omit `--spans` and pass `inst-qwen4-previous-h100.json.gz` as the parent.
 
 The [controlled connection trials](../results/inst-qwen4-connections-h100.json.gz) fix a parent for all lengths. Compare queues with the same static worker grid. Compare atomic and named handoffs at the same group size and register layout. A whole-screen delta can include many other changes. At full capacity the exact packets and verification graphs leave little spare device memory. The test harness parks inactive recurrent snapshots on the host and restores them before timing.
 

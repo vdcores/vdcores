@@ -12,6 +12,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
+from qwen4 import span
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -47,6 +48,83 @@ def alternatives(m, base, shape, jobs, teams):
     return plans
 
 
+def spans(m, base, workers):
+    """Paired cuts and issue scopes on the same graph, including the side branch."""
+    calls = skeleton(m, base)
+    groups = {}
+    for i, call in enumerate(calls):
+        for length in (1, 2):
+            kind = span.form(m, calls[i : i + length])
+            if kind:
+                groups.setdefault(kind, []).append(str(call.first))
+        if call.s == 2 and base["flow"].get(str(call.first), {}).get("packet"):
+            groups.setdefault("operand", []).append(str(call.first))
+
+    arms, parents = {}, {}
+
+    def arm(name, kind, config, parent="incumbent"):
+        flow = base["flow"].copy()
+        for pc in groups[kind]:
+            if config is None:
+                del flow[pc]
+            else:
+                flow[pc] = config
+        arms[name] = dict(base, flow=flow)
+        parents[name] = parent
+
+    # Same output ownership, successive changes to the warp lifetime.
+    fold = dict(link="local", length=2, warps=2, tiles=1, stage=0, direct=True)
+    arm("cta", "local", fold)
+    arm("cta-l2", "local", dict(fold, stage=1), "cta")
+    arm("cta-register", "local", dict(fold, stage=2), "cta")
+    arm("cta-smem", "local", dict(fold, stage=2, direct=False), "cta-register")
+    arm("global-arrival", "local", dict(link="tile", length=2, width=32))
+    hist = dict(link="history", warps=8, early=False, advance=False, reverse=False)
+    arm("history", "history", hist)
+    arm("history-load", "history", dict(hist, early=True), "history")
+    arm("history-dot", "history", dict(hist, early=True, advance=True), "history-load")
+    packed = dict(packet=True, warps=8, band=110, early=True)
+    arm("unpack", "operand", packed)
+    for mask in (1, 2, 3):
+        arm(f"operand-{mask}", "operand", dict(packed, residual=mask), "unpack")
+
+    # The same 512 primary and 2048 side tiles, including interleaved
+    # independent CTAs and warps of a partially synchronized CTA.
+    arm("separate", "interleave", None)
+    shared = dict(link="interleave", length=2, warps=8, side=-1, order=0, cta=True, early=False)
+    arm("block-publish", "interleave", shared, "separate")
+    arm("warp-publish", "interleave", dict(shared, cta=False), "block-publish")
+    for side in (0, 1, 2, 4):
+        arm(f"side-{side}", "interleave", dict(shared, side=side, cta=False), "warp-publish")
+    arm("reorder", "interleave", dict(shared, side=2, cta=False, order=2), "side-2")
+    tile = dict(link="tile", length=2, width=32)
+    arm("tile", "interleave", tile, "separate")
+    for stripes in (1, 8):
+        for chunk in (1, 4):
+            arm(
+                f"ticket-{stripes}-{chunk}",
+                "interleave",
+                dict(tile, queues={"0": chunk}, stripes=stripes, blocks=workers),
+                "tile",
+            )
+    # Repeat with an unchanged launch grid. Idle workers still return a
+    # terminal ticket. Contrast this with the capped grid above.
+    for stripes in (1, 8):
+        arm(f"full-{stripes}", "interleave", dict(tile, queues={"0": 1}, stripes=stripes), "tile")
+    phase = dict(link="grid", length=2, blocks=workers // 2)
+    arm("phase", "interleave", phase, "tile")
+    arm("phase-atomic", "interleave", dict(phase, link="atomic"), "phase")
+    for stripes in (1, 8):
+        arm(f"phase-ticket-{stripes}", "interleave", dict(phase, queues={"0": 1}, stripes=stripes), "phase")
+    groups["carry"] = [pc for pc, conf in base["flow"].items() if conf.get("link") == "carry"]
+    if not groups["carry"]:
+        raise ValueError("Expected a carry handoff for the scope comparison")
+    carry = dict(link="carry", warps=4, terms=64, convert=False, broadcast=False)
+    arm("carry-named", "carry", dict(carry, atomic=False))
+    arm("carry-atomic", "carry", dict(carry, atomic=True), "carry-named")
+    return arms, parents
+
+
 def paired(rows, key, parent):
     result = {}
     for n, row in rows.items():
@@ -72,7 +150,15 @@ def run(args):
     # arms alone can fill their first register packet before dependency acquire.
     base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
-    arms = alternatives(m, base, 12352, workers, 8)
+    if args.spans:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = spans(m, base, workers)
+    else:
+        arms = alternatives(m, base, 12352, workers, 8)
+        parents = {
+            k: "static" if k.startswith("queues") else ("named" if k == "atomic" else "incumbent")
+            for k in arms
+        }
     snapshots = shared_prefixes(
         m, args.prefix_bank, {n: inputs[n] for n in args.points}, checkpoint, args.steps
     )
@@ -84,7 +170,7 @@ def run(args):
         raise AssertionError("Nonzero counters after replay")
     paired_us = {}
     for k in arms:
-        parent = "static" if k.startswith("queues") else ("named" if k == "atomic" else "incumbent")
+        parent = parents[k]
         result = paired(rows, k, parent)
         paired_us[k] = dict(parent=parent, rows=result)
         print(k, parent, [(n, round(r["median_us"], 1)) for n, r in result.items()])
@@ -107,6 +193,7 @@ def run(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--spans", action="store_true", help="Measure nested folds, issue and warp ownership")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--prefix-bank", type=Path, required=True)
     p.add_argument("--parent", type=Path, required=True)
