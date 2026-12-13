@@ -9,6 +9,8 @@ import torch
 from warp_qwen4_check import FACTORY, shapes
 from warp_qwen4_connections import (
     ablations,
+    binding_controls,
+    binding_sites,
     coupled,
     factor_first,
     factor_restart,
@@ -46,9 +48,11 @@ from qwen4 import (
 from qwen4.compare import compare
 from qwen4.converge import confirmed
 from qwen4.cuda import InfeasiblePlacement, Library, flow_version, index_entries
-from qwen4.exchange import exchanges, frontiers, isolate, transplant
+from qwen4.exchange import components, exchanges, frontiers, isolate, transplant
 from qwen4.explore import (
     Move,
+    binding_groups,
+    binding_moves,
     choices,
     edit_distance,
     memory_moves,
@@ -58,14 +62,14 @@ from qwen4.explore import (
     rebind,
     restart_axes,
 )
-from qwen4.flow import Phase, build, early_inputs, emit, lower, resolve
+from qwen4.flow import Phase, build, constants, early_inputs, emit, lower, resolve
 from qwen4.flow_report import resource_changes, timeline
 from qwen4.observe import exposed
 from qwen4.packets import choose_band, constant
 from qwen4.prefix import Rewind, columns
 from qwen4.ready import Slice, Work, layers, split
 from qwen4.ready import plan as plan_ranges
-from qwen4.runtime import Call, compile_graph
+from qwen4.runtime import Call, compile_graph, index_stage
 from qwen4.tune import read
 from qwen4.window import (
     Lookup,
@@ -917,7 +921,30 @@ def check_limits():
     assert x.apply(y.apply(dict(flow=root)))["flow"] == limits
 
 
+def check_binding():
+    scalar = Call("advance", None, 1, 1, 0, 1, operands=(1,))
+    a = Call("first", None, 2, 128, 1, 3, 2, operands=(1,), n=4, s=128)
+    b = replace(a, name="second", first=3, end=4, n=6, flags=1)
+    src = "__global__ void ENTRY(Args a0,Args side,unsigned *sync){work();}"
+    folded = constants(src, [a, b], ["flags", "n"])
+    assert "a0.flags=2;a0.n=4;side.flags=1;side.n=6;work();" in folded
+    assert constants(src, [a, b], []) == src
+    for fields in (["p"], ["k"], ["position"], ["n"]):
+        try:
+            constants(src, [a] if fields == ["n"] else [a, b], fields)
+        except ValueError:
+            continue
+        raise AssertionError("Accepted a dynamic operand or mismatched packet count")
+    calls = [scalar, a, b, replace(a, name="other", first=4, end=5)]
+    flow = {"1": dict(length=2, link="atomic"), "4": dict(link="none")}
+    assert list(binding_groups(calls, flow).values()) == [{"1": flow["1"]}, {"4": flow["4"]}]
+    moves = list(binding_moves(calls, flow, {"1": 9, "4": 0}))
+    assert len(moves) == 7 and all(m["1"]["link"] == "atomic" and "4" not in m for m in moves)
+    assert index_stage(replace(a, name="flow_generated", sparse=True))
+
+
 def cpu():
+    check_binding()
     # A later-issued kernel can start first and an earlier interval can
     # sit inside it. Attribute the union exactly once, independent of file order.
     intervals = [(2, "c", 0, 12), (1, "b", 2, 6), (0, "a", 4, 7), (3, "d", 14, 16)]
@@ -1053,10 +1080,44 @@ def cpu():
         raise AssertionError("Invalid packet exponent")
 
 
+def partition_coverage(model, runs):
+    """Count distinct logical owners, including ranges with noncontiguous outputs."""
+    skeletons = {}
+
+    def partition(policy):
+        options = {k: v for k, v in policy.items() if k != "flow"}
+        key = digest(options)
+        if key not in skeletons:
+            skeletons[key] = compile_graph(model, options)
+        owners = components(skeletons[key], policy["flow"])
+        return frozenset(tuple(sorted(pc for part in group for pc in part)) for group in set(owners.values()))
+
+    distinct = set()
+    measured = changed = 0
+    for run in runs:
+        for state in run["states"]:
+            for step in state["rounds"]:
+                original = partition(state["profiles"][step["profile"]]["policy"])
+                trials = {
+                    key
+                    for stage in ("screen", "confirmation")
+                    for row in step.get(stage, {}).values()
+                    for key in row["median_ms"]
+                    if key != "incumbent"
+                }
+                for key in trials:
+                    current = partition(step["candidates"][key][1])
+                    distinct.add(current)
+                    measured += 1
+                    changed += current != original
+    return measured, changed, len(distinct)
+
+
 def audit_archive():
     path = FACTORY / "results"
     search = read(path / "inst-qwen4-flow-h100.json.gz")
     assert search["config"]["backend"] == flow_version()
+    cutoff = read(path / "inst-qwen4-cutoff-h100.json.gz")
     trigger = read(path / "inst-qwen4-trigger-h100.json.gz")
     memory = read(path / "inst-qwen4-memory-h100.json.gz")
     exchange = read(path / "inst-qwen4-exchange-h100.json.gz")
@@ -1150,8 +1211,13 @@ def audit_archive():
     timing = read(path / "inst-qwen4-timing-h100.json.gz")
     assert trigger["config"]["probe"] == "announce"
     assert trigger["config"]["trials"] == [digest(timing)]
-    assert search["config"]["probe"] == "refine"
+    assert search["config"]["probe"] == "bind"
+    reports = ["bind-0", "bind-1", "bind-2", "bind-3", "place-0", "place-3"]
     assert search["config"]["trials"] == [
+        digest(read(path / f"inst-qwen4-{name}-h100.json.gz")) for name in reports
+    ]
+    assert cutoff["config"]["probe"] == "refine"
+    assert cutoff["config"]["trials"] == [
         digest(read(path / f"inst-qwen4-{name}-h100.json.gz")) for name in ("direct", "published")
     ]
     timing_arms, refs = timing_controls(timing["parent"], timing["sms"])
@@ -1171,13 +1237,15 @@ def audit_archive():
     assert after["blocks"] == before["blocks"] <= waves["sms"] * after["active"]
     probe = dict(waves["parent"], flow={})
     families = {m.kind for m in choices(model, probe, search["states"][-1]["profiles"][0])}
-    assert {"privatize", "vote", "publish-pairs", "reuse-query", "read"} <= families
+    assert {"privatize", "vote", "publish-pairs", "reuse-query", "read", "bind"} <= families
+    assert partition_coverage(model, (trigger, cutoff, search)) == (953, 254, 25)
     for label, run in (
         ("fuse-", fuse),
         ("prefetch-", prefetch),
         ("budget-", budget),
         ("memory-", memory),
         ("trigger-", trigger),
+        ("cutoff-", cutoff),
         ("", search),
     ):
         report = read(path / f"inst-qwen4-{label}exposure-h100.json.gz")
@@ -1203,10 +1271,10 @@ def audit_archive():
         assert study["paired"][k] == dict(parent=ref, rows=paired(study["rows"], k, ref))
     for region in (0, 2, 3):
         study = read(path / f"inst-qwen4-marginals-{region}-h100.json.gz")
-        evidence.validate(study, search["config"]["backend"], search["checkpoint"])
-        source, options, refs = marginals(search, region)
+        evidence.validate(study, cutoff["config"]["backend"], cutoff["checkpoint"])
+        source, options, refs = marginals(cutoff, region)
         assert source == study["parent"] and options == study["arms"]
-        assert list(map(int, study["rows"])) == search["config"]["groups"][region]
+        assert list(map(int, study["rows"])) == cutoff["config"]["groups"][region]
         assert study["dense"] == (region == 0)
         for k, ref in refs.items():
             assert study["paired"][k] == dict(parent=ref, rows=paired(study["rows"], k, ref))
@@ -1214,7 +1282,7 @@ def audit_archive():
             n: {field: dict(row[field], incumbent=row[field]["full"]) for field in ("samples", "median_ms")}
             for n, row in study["rows"].items()
         }
-        assert not any(confirmed(against_full, k, search["config"]["gain"]) for k in options)
+        assert not any(confirmed(against_full, k, cutoff["config"]["gain"]) for k in options)
     study = read(path / "inst-qwen4-joint-costs-h100.json.gz")
     evidence.validate(study, memory["config"]["backend"], memory["checkpoint"])
     old, arms, refs = factor_first(memory, 3)
@@ -1269,8 +1337,9 @@ def audit_archive():
         ("waves", 96, budget, grids),
         ("reads", 47, grids, cache),
         ("timing", 45, memory, trigger),
-        ("direct", 22, trigger, search),
-        ("published", 21, trigger, search),
+        ("direct", 22, trigger, cutoff),
+        ("published", 21, trigger, cutoff),
+        *((label, None, cutoff, search) for label in reports),
     ):
         trials = read(path / f"inst-qwen4-{name}-h100.json.gz")
         assert (
@@ -1279,8 +1348,8 @@ def audit_archive():
         )
         if any(
             emitter is run
-            for run in (replicas, fuse, tiles, prefetch, transfers, budget, grids, cache, trigger, search)
-        ):
+            for run in (replicas, fuse, tiles, prefetch, transfers, budget, grids, cache, trigger, cutoff)
+        ) or name in ("bind-1", "bind-3"):
             evidence.validate(trials, emitter["config"]["backend"], search["checkpoint"])
             trace = read(path / f"inst-qwen4-{name}-signals-h100.json.gz")
             assert trace["trials"] == digest(trials) and trace["uuid"] == trials["uuid"]
@@ -1297,6 +1366,25 @@ def audit_archive():
             if name in ("interactions", "coupled", "issuers", "registers", "queue-costs", "reads")
             else source["validation"]["policy"][-1][1]
         )
+        if name in reports:
+            region = int(name[-1])
+            reference = source["validation"]["policy"][region][1]
+            calls = compile_graph(model, {k: v for k, v in reference.items() if k != "flow"})
+            dense = region == 0
+            if name.startswith("bind-"):
+                opts, refs = binding_controls(calls, reference, trials["sms"], dense)
+            else:
+                opts, refs = binding_sites(calls, reference)
+            evidence.validate(trials, emitter["config"]["backend"], search["checkpoint"])
+            assert list(map(int, trials["rows"])) == search["config"]["groups"][region]
+            assert trials["dense"] == dense and trials["arms"] == opts
+            assert trials["resources"].keys() == opts.keys() | {"incumbent"}
+            assert all(trials["paired"][k]["parent"] == v for k, v in refs.items())
+            if name == "bind-3":
+                changes = resource_changes(trials, reference="pc308-runtime")
+                [(old, new)] = [(a, b) for arm, _, pc, _, a, b in changes if arm == "pc308-s" and pc == 308]
+                assert old[2:] == (72, 0, 33380, 1, 1) and new[2:] == (40, 0, 16932, 3, 1)
+            count = len(opts)
         if name in ("direct", "published"):
             reference = source["validation"]["policy"][1 if name == "direct" else -1][1]
             opts, refs = rank_controls(reference, source["states"][-1]["profiles"][-1]["sms"], name == "direct")
@@ -1335,7 +1423,8 @@ def audit_archive():
         (cache, grids),
         (memory, cache),
         (trigger, memory),
-        (search, trigger),
+        (cutoff, trigger),
+        (search, cutoff),
     ):
         baseline = previous if run is exchange else source
         if run is lift or run is exchange:
@@ -1347,7 +1436,7 @@ def audit_archive():
         assert [n for n, *_ in timeline(run)] == list(map(int, run["validation"]["rows"]))
         for region, (start, state) in enumerate(zip(run["initial"], run["states"], strict=True)):
             assert state["stop"] == "plateau" and state["stale"] >= 3
-            if run is memory or run is trigger or (run is search and region > 0):
+            if run is memory or run is trigger or run is search or (run is cutoff and region > 0):
                 first = state["rounds"][0]
                 tested = next(iter(first["screen"].values()))["median_ms"]
                 assert any(
@@ -1387,6 +1476,9 @@ def audit_archive():
     layouts = read(path / "inst-qwen4-layout-h100.json.gz")
     assert layouts["backend"] == flow_version() and layouts["tile_widths"]
     assert layouts["policy"] == options_for_window(result["policy"])
+    prior_layout = read(path / "inst-qwen4-cutoff-layout-h100.json.gz")
+    assert prior_layout["backend"] == cutoff["config"]["backend"]
+    assert prior_layout["policy"] == options_for_window(cutoff["validation"]["policy"])
     prior_layout = read(path / "inst-qwen4-trigger-layout-h100.json.gz")
     assert prior_layout["backend"] == trigger["config"]["backend"]
     assert prior_layout["policy"] == options_for_window(trigger["validation"]["policy"])
@@ -1441,6 +1533,7 @@ def audit_archive():
             ("budget", budget),
             ("memory", memory),
             ("trigger", trigger),
+            ("cutoff", cutoff),
         ):
             prior = read(path / f"inst-qwen4-{label}-{name}-h100.json.gz")
             assert prior["warp"]["policy"] == source["validation"]["policy"]
@@ -1529,6 +1622,34 @@ def check_lowering(lib, stream):
             assert torch.equal(output, expected), (p, plan)
 
 
+def check_bound_selection(lib, stream, scores, pos, ids, scratch):
+    model = shapes(2052)
+    model.lib = lib
+    # The same physical launches must support the direct path, the last
+    # arriving CTA, ties and reuse of the counters across the crossover.
+    hist = Call("histogram", None, 64, 512, 0, 1, s=8192, operands=(scores, pos, scratch))
+    scan = Call(
+        "select_live1pairs", None, 512, 512, 1, 2, s=8192, n=4, flags=4, operands=(scores, pos, ids, scratch)
+    )
+    trial = dict(link="indexed", bind=["n", "s", "flags"])
+    source = set()
+    for c in (hist, scan):
+        lower(model, [c], trial, source)
+    build(source)
+    compiled = [lower(model, [c], trial, None) for c in (hist, scan)]
+    assert all(index_stage(c) for c in compiled)
+    for n in (513, 8192, 8193, 262144, 8192, 1024):
+        pos[0] = 4 * n - 1
+        scores[:n].zero_()
+        scores[:n:3] = 1.0
+        scores[:n:7] = 2.0
+        ids.fill_(-1)
+        for launch in compiled:
+            launch.invoke(stream)
+        assert torch.equal(ids, scores[:n].topk(512, sorted=False).indices), n
+        assert not scratch[:513].any() and not model.flow_workspace.any()
+
+
 def gpu():
     torch.manual_seed(9024)
     original = Library()
@@ -1546,6 +1667,7 @@ def gpu():
     scores = torch.empty(262144, device="cuda")
     reference = torch.empty_like(scores)
     ids = torch.empty(512, device="cuda", dtype=torch.int)
+    check_bound_selection(lib, stream, scores, pos, ids, scratch)
     qq, kk = columns(q), columns(cache)
     for n in (513, 1024, 2049, 8192, 8193, 65535, 262144):
         pos[0] = n * 4 - 1

@@ -30,7 +30,8 @@ def costs(samples, policy):
         if group == "mv":
             group += "." + r.reads[0].split(".")[-1]
         for pc in range(r.first, r.end):
-            names[str(pc)] = policy["flow"].get(str(pc), {}).get("link", group)
+            link = policy["flow"].get(str(pc), {}).get("link")
+            names[str(pc)] = group if link in (None, "indexed") else link
     totals = []
     for sample in samples:
         cells = Counter()

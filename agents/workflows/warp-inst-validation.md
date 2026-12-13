@@ -557,3 +557,8 @@ Follow the [full-window procedure](../../experiments/warp_factory/qwen4/README.m
 * Run `warp_qwen4_flow_check.py --gpu` to check ragged key loads, round-trip counters, cluster storage lifetimes and logit equality. Check `--archive` after updating the engine comparison and verifier layouts. Use the digest of the final policy when publishing fresh exposure profiles.
 
 * Use the [cutoff recipe](../../experiments/warp_factory/qwen4/README.md#reproduce-cutoff-refinement) to isolate CTA-local scans from publication by the last worker. Validate the crossover inside a replay. With `--marginals REGION`, check both the isolated edit and the full plan minus that edit. The latter measures removal, so reverse its sign for the cost of adding the edit last. Compare those paired costs to fresh wall measurements across the entire range.
+
+### Qwen4 launch binding
+
+* Use the [launch binding recipe](../../experiments/warp_factory/qwen4/README.md#reproduce-the-launch-binding-search) for `--bindings REGION` and `--bind-sites REGION`. The latter compares a generated dispatch to the incoming launch before changing its arguments. Run `qwen4.flow_report --relative-to ARM --resources` to compare two placements on the same samples. Use the matched uncapped grid as well as the capped cyclic grid when evaluating queue costs.
+* Check `warp_qwen4_flow_check.py --gpu` for a fixed launch with variable positions, tied scores and counter drainage across both sides of a cutoff. Validate the selected schedule and its verifier layout with the same emitter. Preserve the previous binary's wall samples when comparing search generations.

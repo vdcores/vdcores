@@ -100,6 +100,7 @@ class Call:
     operands: tuple = ()
     n: int = 0
     s: int = 0
+    sparse: bool = False
 
     def instructions(self):
         for lo, hi in ((self.first, self.end), *self.extra):
@@ -118,7 +119,7 @@ def key_stage(call):
 
 
 def index_stage(call):
-    return key_stage(call) or call.name.startswith("select_live") or call.name == "histogram"
+    return call.sparse or key_stage(call) or call.name.startswith("select_live") or call.name == "histogram"
 
 
 def schedule_edges(ir, calls):

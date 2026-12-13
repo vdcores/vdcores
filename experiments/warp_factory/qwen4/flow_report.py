@@ -81,13 +81,13 @@ def placements(search):
             print(f"  {count:3} × {cfg}")
 
 
-def connections(report, incumbent=False):
+def connections(report, incumbent=False, *, reference=None):
     print("Median paired change in µs/token at each prompt length")
     print(f"{'variant':29} {'control':12}", " ".join(f"{n:>9}" for n in report["rows"]))
     for k, effect in report["paired"].items():
-        if incumbent:
+        if incumbent or reference is not None:
             # Medians of adjacent comparisons generally do not add up.
-            parent = "incumbent"
+            parent = "incumbent" if incumbent else reference
             deltas = [
                 median(
                     1000 * (a - b) for a, b in zip(row["samples"][k], row["samples"][parent], strict=True)
@@ -100,7 +100,7 @@ def connections(report, incumbent=False):
         print(f"{k:29} {parent:12}", " ".join(f"{d:9.1f}" for d in deltas))
 
 
-def resource_changes(report, incumbent=False):
+def resource_changes(report, incumbent=False, *, reference=None):
     """Match emitted entry points, even when one resource group splits into two."""
 
     def index(arm):
@@ -122,7 +122,7 @@ def resource_changes(report, incumbent=False):
         return result
 
     for arm, effect in report["paired"].items():
-        parent = "incumbent" if incumbent else effect["parent"]
+        parent = "incumbent" if incumbent else reference or effect["parent"]
         a, b = index(parent), index(arm)
         merged = defaultdict(list)
         for key in a.keys() & b.keys():
@@ -168,8 +168,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--placements", action="store_true", help="Show all per-region settings and assignment counts"
     )
-    parser.add_argument(
-        "--incumbent", action="store_true", help="Re-pair every controlled trial with its original incumbent"
+    controls = parser.add_mutually_exclusive_group()
+    controls.add_argument(
+        "--incumbent", dest="reference", action="store_const", const="incumbent",
+        help="Re-pair every controlled trial with its original incumbent",
+    )
+    controls.add_argument(
+        "--relative-to", dest="reference", metavar="ARM",
+        help="Recompute paired latency and resource changes against a named arm in the same trial",
     )
     parser.add_argument(
         "--resources", action="store_true", help="Show changes in resources and estimated grid waves"
@@ -179,13 +185,15 @@ if __name__ == "__main__":
         print(path.name)
         report = read(path)
         if "paired" in report:
-            connections(report, args.incumbent)
+            if args.reference not in (None, "incumbent") and args.reference not in report["paired"]:
+                parser.error(f"Unknown trial arm {args.reference!r} in {path}")
+            connections(report, reference=args.reference)
             if args.resources and "resources" in report:
                 print("Matched launches. Grid waves are estimates for each launch in isolation.")
                 print(
                     "Variant, control, first PC, sites, blocks, threads, registers, local B, shared B, CTAs/SM, waves"
                 )
-                for name, ref, pc, count, old, new in resource_changes(report, args.incumbent):
+                for name, ref, pc, count, old, new in resource_changes(report, reference=args.reference):
                     print(
                         name,
                         ref,

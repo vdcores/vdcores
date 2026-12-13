@@ -25,7 +25,7 @@ from qwen4 import (
     traffic,
 )
 from qwen4.cuda import flow_version
-from qwen4.explore import prepare, skeleton
+from qwen4.explore import binding_groups, prepare, skeleton
 from qwen4.prefix import shared_prefixes
 from qwen4.runtime import MAX_CONTEXT, Decoder
 from qwen4.tune import evaluate, read
@@ -511,6 +511,54 @@ def read_controls(base, sms):
     return arms, parents
 
 
+def binding_sites(calls, base):
+    """Factor recoding a physical launch from folding its scalar settings."""
+    groups = binding_groups(calls, base["flow"])
+    arms, parents, add = controlled_edits(base)
+    for (indexed, _), group in groups.items():
+        if indexed:
+            continue
+        name = f"pc{next(iter(group))}"
+        ref = "incumbent"
+        if any(k not in base["flow"] for k in group):
+            ref = name + "-runtime"
+            add(ref, edits={k: dict(v, bind=[]) for k, v in group.items()})
+        for tag, fields in (("all", ["flags", "n", "s"]), ("flags", ["flags"])):
+            add(f"{name}-{tag}", ref, edits={k: dict(v, bind=fields) for k, v in group.items()})
+    return arms, parents
+
+
+def binding_controls(calls, base, sms, dense=False):
+    """Keep job ownership fixed while moving scalar dispatch into the emitter."""
+    arms, parents, add = controlled_edits(base)
+    groups = binding_groups(calls, base["flow"])
+    full = ["flags", "n", "s"]
+    joint = {}
+    for indexed, label in ((False, "body"), (True, "sparse")):
+        if indexed and dense:
+            continue
+        same = [g for (index, _), g in groups.items() if index == indexed]
+        sites = {k: cfg for g in same for k, cfg in g.items()}
+        if not sites:
+            continue
+        joint.update(sites)
+        for fields in (full, ["s"], ["flags"], ["flags", "s"], ["n"]):
+            tag = "all" if fields == full else "-".join(fields)
+            add(f"{label}-{tag}", edits={k: dict(v, bind=fields) for k, v in sites.items()})
+        if indexed:
+            for group in same:
+                for fields in ([], full, ["s"], ["flags"], ["flags", "s"]):
+                    tag = "all" if fields == full else "-".join(fields) or "runtime"
+                    add(f"pc{next(iter(group))}-{tag}", edits={k: dict(v, bind=fields) for k, v in group.items()})
+    if dense:
+        target = "body-all"
+    else:
+        add("joint", edits={k: dict(v, bind=full) for k, v in joint.items()})
+        target = "joint"
+    reprice_links(arms, parents, target, sms, "link-")
+    return arms, parents
+
+
 def rank_controls(base, sms, direct):
     """Vary one histogram, scan or publication choice on a fixed input layout."""
     arms, parents, add = controlled_edits(base)
@@ -909,7 +957,9 @@ def run(args):
     # The same indexed parent covers the dense identity path and longest cache.
     # Disable early register issue for this matched comparison. Otherwise some
     # arms alone can fill their first register packet before dependency acquire.
-    factor = any(x is not None for x in (args.factor_restart, args.factor_first, args.marginals))
+    binding = args.bind_sites if args.bind_sites is not None else args.bindings
+    factor = any(x is not None for x in (args.factor_restart, args.factor_first, args.marginals, binding))
+    dense = factor and max(args.points) + args.steps <= 2051
     if not factor:
         base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
@@ -925,6 +975,17 @@ def run(args):
         arms, parents = coupled(base, workers)
     elif args.marginals is not None:
         base, arms, parents = marginals(version, args.marginals)
+    elif binding is not None:
+        policies = version["validation"]["policy"]
+        if not 0 <= binding < len(policies):
+            raise ValueError("Binding region outside the measured policy")
+        base = policies[binding][1]
+        info = registers.inspect(m, base)
+        calls = skeleton(m, base)
+        if args.bind_sites is not None:
+            arms, parents = binding_sites(calls, base)
+        else:
+            arms, parents = binding_controls(calls, base, workers // 2, dense)
     elif args.refine:
         direct = args.refine == "direct"
         base = version["validation"]["policy"][1 if direct else -1][1]
@@ -996,7 +1057,6 @@ def run(args):
     valid = prepare(m, {k: ("connection", v) for k, v in arms.items()}, trial)
     if valid.keys() != arms.keys():
         raise ValueError(f"Missing paired measurement {trial['rejected']}")
-    dense = factor and max(args.points) + args.steps <= 2051
     rows = evaluate(
         m, valid, snapshots, args.steps, args.repeats, args.seed, True, control=base, dense=dense
     )
@@ -1020,7 +1080,7 @@ def run(args):
                         **{key: registers.inspect(m, options) for key, options in arms.items()},
                     },
                 )
-                if args.registers or args.waves or args.timing
+                if args.registers or args.waves or args.timing or binding is not None
                 else {}
             ),
             **({"dense": dense} if factor else {}),
@@ -1048,6 +1108,12 @@ if __name__ == "__main__":
     )
     group.add_argument(
         "--marginals", type=int, metavar="REGION", help="Test each edit alone and omitted from a promotion"
+    )
+    group.add_argument(
+        "--bind-sites", type=int, metavar="REGION", help="Separate launch replacement from scalar binding"
+    )
+    group.add_argument(
+        "--bindings", type=int, metavar="REGION", help="Compare static and runtime dispatch on a placement"
     )
     group.add_argument(
         "--refine", choices=("direct", "published"), help="Compare cutoff selection on local and global tiles"

@@ -16,10 +16,11 @@ from .cuda import (
     InfeasiblePlacement,
     actions,
     compile_cuda,
+    index_actions,
     substitute,
     virtual_actions,
 )
-from .runtime import Call, compile_graph, schedule_edges
+from .runtime import Call, compile_graph, index_stage, schedule_edges
 
 
 @lru_cache(None)
@@ -237,6 +238,32 @@ def emit(phases, link, hint=""):
     return "\n".join(lines)
 
 
+def constants(src, calls, fields):
+    """Fold an immutable subset of each launch packet after placement and PDL repair."""
+    if not fields:
+        return src
+    if not isinstance(fields, list) or any(f not in ("n", "s", "flags") for f in fields):
+        raise ValueError("Only immutable launch scalars can be bound")
+    signature, brace, body = src.partition("{")
+    names = re.findall(r"\bArgs\s+(\w+)", signature)
+    if not brace or len(names) != len(calls):
+        raise ValueError("Expected one argument packet per placed action")
+    setup = []
+    for name, c in zip(names, calls, strict=True):
+        for field in sorted(set(fields)):
+            setup.append(f"{name}.{field}={int(getattr(c, field))};")
+    return signature + brace + "".join(setup) + body
+
+
+def index_header():
+    # The sparse launches use physical CTA size, rank and barriers. The
+    # virtual launch convention encodes width in high flag bits instead.
+    return (
+        "namespace indexed {\n#define cta int(blockIdx.x)\n#define nt int(blockDim.x)\n"
+        "#define idx (cta*nt+tid)\n" + index_actions() + "\n#undef cta\n#undef nt\n#undef idx\n}\n"
+    )
+
+
 _MODULES = {}
 
 
@@ -246,6 +273,8 @@ def build(programs):
     if not missing:
         return
     cu = [header()]
+    if any("indexed::run_" in src for src in missing):
+        cu.append(index_header())
     for i, src in enumerate(missing):
         cu.append(src.replace("ENTRY", f"execute{i}"))
         cu.append(f'extern "C" const void* get{i}(){{return (void*)execute{i};}}')
@@ -293,7 +322,18 @@ def single_hint(hp, size, conf, link, phases, calls):
 
 def lower(model, calls, conf, prepare, operand=None):
     link = conf.get("link", "none")
-    phases = resolve(model, calls, conf)
+    indexed = link == "indexed"
+    if indexed:
+        if (
+            len(calls) != 1
+            or not index_stage(calls[0])
+            or conf.keys() - {"link", "bind", "registers", "length"}
+        ):
+            raise ValueError("A physical index launch needs an unchanged grid")
+        c = calls[0]
+        phases = (Phase(c.name, c.grid, c.threads, c.flags),)
+    else:
+        phases = resolve(model, calls, conf)
     slot = conf.get("announce", 0)
     if type(slot) is not int or slot not in range(5):
         raise ValueError("Invalid PDL announcement point")
@@ -310,7 +350,10 @@ def lower(model, calls, conf, prepare, operand=None):
         else:
             hint = single_hint(hp, size, conf, link, phases, calls)
     shape_blocks = None
-    if conf.get("packet"):
+    if indexed:
+        threads = c.threads
+        src = f"__global__ void ENTRY(Args a0,unsigned *sync){{indexed::run_{c.name}(a0);}}"
+    elif conf.get("packet"):
         if link != "none" or len(calls) != 1 or phases[0].quantum or phases[0].fragment:
             raise ValueError("Expected one direct register stage")
         c = calls[0]
@@ -454,6 +497,7 @@ def lower(model, calls, conf, prepare, operand=None):
         from .movement import insert
 
         src = insert(src, hp, size, threads, link)
+    src = constants(src, calls, conf.get("bind"))
     if "registers" in conf:
         from .registers import annotate
 
@@ -519,7 +563,7 @@ def lower(model, calls, conf, prepare, operand=None):
             raise RuntimeError(f"CUDA launch {rc} in {name}")
 
     ranges = [(c.first, c.end) for c in calls] + [t for c in calls for t in c.extra]
-    return Call(name, invoke, blocks, threads, *ranges[0], flags, tuple(ranges[1:]))
+    return Call(name, invoke, blocks, threads, *ranges[0], flags, tuple(ranges[1:]), sparse=indexed)
 
 
 def early_inputs(c, conf=None):

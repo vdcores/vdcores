@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [cutoff refinement](#reproduce-cutoff-refinement).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [launch binding search](#reproduce-the-launch-binding-search).
 
 ## Reproduce
 
@@ -30,6 +30,7 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 | Measured signal | Search action | Cost to check |
 |---|---|---|
+| An invariant setting leaves unused branches, shared arrays or registers in an emitted grid | Compile different subsets of the fixed arguments into that grid. Compare the same placement with runtime dispatch. | Launch replacement, code size, register allocation, residency and the full decode time |
 | A large read has little reuse and competes with activation data | Vary L1 allocation and streaming eviction per read port. Try an earlier L2 hint for future iterations. | Additional memory traffic, live registers and cache pressure on other warps |
 | A grid has fewer CTAs than can reside on the device | Budget registers for the number of resident CTAs needed to preserve its wave count. Test individual and combined changes. | Extra live values may delay a dependent launch even if the wave count stays fixed |
 | Many lanes update the same output counts | Compare direct global updates, a separate reduction and CTA-private bins. Place prefix calculations across warp lanes independently. | Global contention versus CTA barriers, publication traffic and reduced residency |
@@ -64,6 +65,61 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the launch binding search
+
+A placement's `bind` list can move any subset of `n`, `s` and `flags` into the generated code. These are the size, auxiliary scalar and control bits of each packet. Their meanings depend on the chosen implementation. `flow.constants` uses the actual arguments after the scheduler has assigned the jobs and checked PDL edges. The CTA index, pointers, counters, current position, cutoffs computed from live scores and queue tickets stay dynamic.
+
+The binding search groups repeated launches by operand count, immutable values, CTA width and grid size. It can change one group, several compatible groups or the whole active placement. The native index path uses physical block coordinates and barriers even after specialization. The single-thread update, host sampling and the adapter that creates job packets after partitioning are excluded. Window verification has its own layout. Binding changes the ordinary graph only.
+
+Use the [prefix bank](#prefix-preparation-and-earlier-full-window-passes) and run from the repository root. Each pair of timing and interval measurements below shares a GPU allocation. The search can also start from an existing policy without trials. Save outputs separately when changing the emitter.
+
+```bash
+export model
+export out="$PWD/.agentlog/qwen4-bind"
+export bank="$PWD/.agentlog/qwen4-full/bank"
+export parent="$PWD/experiments/warp_factory/results/inst-qwen4-cutoff-h100.json.gz"
+mkdir -p "$out"
+na run bash -eu <<'RUN'
+common=(--model "$model" --prefix-bank "$bank")
+for i in 0 1 2 3; do
+    case "$i" in
+        0) points=(16 256 1024) ;;
+        1) points=(2048 4096 8192 16384 32768) ;;
+        2) points=(65536 131072 262144) ;;
+        3) points=(524288 786432 1048511) ;;
+    esac
+    probe=(python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$parent"
+        --points "${points[@]}" --seed 124956)
+    "${probe[@]}" --bindings "$i" --output "$out/bind-$i.json.gz"
+    if (( i == 1 || i == 3 )); then
+        python tests/script/warp_qwen4_signals.py "${common[@]}" --trials "$out/bind-$i.json.gz" \
+            --output "$out/bind-$i-signals.json.gz" --arms body-all body-flags body-s \
+            sparse-all sparse-s pc306-all pc308-runtime pc308-flags pc308-s joint \
+            link-stream link-published link-static-264 link-w264-q8-p1 link-static-512 link-w512-q1-p1
+    fi
+    if (( i == 0 || i == 3 )); then
+        "${probe[@]}" --bind-sites "$i" --output "$out/place-$i.json.gz"
+    fi
+done
+RUN
+common=(--model "$model" --prefix-bank "$bank")
+trials=()
+for name in bind-{0..3} place-0 place-3; do trials+=(--trials "$out/$name.json.gz"); done
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" --warm "$parent" --parent "$parent" \
+    "${trials[@]}" --exchange --probe bind --width 10 --epochs 28 --seed 231954 --output "$out/flow.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --seed 52819 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" --policy "$out/flow.json.gz" \
+    --output "$out/exposure.json.gz"
+python -m qwen4.flow_report --timeline --queues --resources "$out/flow.json.gz" "$out"/bind-?.json.gz
+python -m qwen4.flow_report --relative-to joint "$out/bind-3.json.gz"
+python -m qwen4.flow_report --relative-to pc308-runtime --resources "$out/bind-3.json.gz"
+```
+
+The control names identify sites by the first instruction address in a repeated group. Compare the original launch with the generated runtime version before attributing a cost to a scalar. The default search prioritizes measurements covering every length in its current region. It keeps proposals from other regions through exchange. See the [dispatch controls](RESULTS.md#static-and-runtime-dispatch) and the [wall benchmark](#matched-full-window-and-ordinary-text-runs).
 
 ### Reproduce cutoff refinement
 
@@ -123,11 +179,11 @@ The optimizer only transfers timing evidence for an option when its dispatch pat
 
 #### Measure one change on two schedules
 
-Use `--marginals REGION` to price each edit in a region's first promotion alone and as the last addition. It groups repeated changes by field and before/after values. Register coordinates are relative to their owner. The two plans must cover the same instruction ranges and the tested edits must be legal separately. The cost grows linearly with the number of edits. Use `--factor-first` for all combinations of up to six placement groups. These commands use the checked-in promotion history.
+Use `--marginals REGION` to price each edit in a region's first promotion alone and as the last addition. It groups repeated changes by field and before/after values. Register coordinates are relative to their owner. The two plans must cover the same instruction ranges and the tested edits must be legal separately. The cost grows linearly with the number of edits. Use `--factor-first` for all combinations of up to six placement groups. These commands use the archived cutoff promotion history.
 
 ```bash
 trial=(python tests/script/warp_qwen4_connections.py --model "$model" --prefix-bank "$bank" \
-    --parent experiments/warp_factory/results/inst-qwen4-flow-h100.json.gz)
+    --parent experiments/warp_factory/results/inst-qwen4-cutoff-h100.json.gz)
 na run "${trial[@]}" --marginals 0 --points 16 256 1024 --steps 16 --repeats 13 \
     --seed 41245 --output "$out/marginals-0.json.gz"
 na run "${trial[@]}" --marginals 2 --points 65536 131072 262144 \

@@ -18,7 +18,7 @@ from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
 from .ready import split
-from .runtime import DOMAIN, compile_graph
+from .runtime import DOMAIN, compile_graph, index_stage
 from .tiles import accesses
 
 
@@ -150,6 +150,53 @@ def rank_moves(options, lower, upper, sms):
                 yield dict(rank_reuse=reuse, mask_vote=vote, mask_tiles=batch)
 
 
+def binding_groups(calls, flow):
+    """Group by the actual packets of an owner. Preserve its layout and connections."""
+    groups = defaultdict(dict)
+    i = 0
+    while i < len(calls):
+        c = calls[i]
+        root = str(c.first)
+        spec = flow.get(root, {})
+        extent = spec.get("length", 1)
+        if not 0 < extent <= len(calls) - i:
+            raise ValueError("Invalid binding extent")
+        packets = calls[i : i + extent]
+        i += extent
+        if spec.get("link") == "ready":
+            # A ready set creates independent packets after partitioning.
+            continue
+        if not spec:
+            if index_stage(c):
+                spec = {"link": "indexed"}
+            elif c.name not in natives() or not c.operands or c.threads % 32:
+                continue
+        shape = tuple((len(p.operands), p.n, p.s, p.flags, p.threads, p.grid) for p in packets)
+        groups[index_stage(c), shape][root] = spec
+    return groups
+
+
+def binding_moves(calls, flow, costs):
+    """Test joint placement, single launch families and return to runtime dispatch."""
+    groups = binding_groups(calls, flow)
+    active = [g for g in groups.values() if any(costs[k] for k in g)]
+    if not active:
+        return
+    active.sort(key=lambda g: -sum(costs[k] for k in g))
+    if len(active) > 1:
+        active.insert(0, {pc: cfg for g in active for pc, cfg in g.items()})
+    scalar = ["flags", "n", "s"]
+    for fields in (scalar, ["s"], ["flags"], ["flags", "s"], ["n"], ["n", "s"], ["flags", "n"]):
+        for group in active:
+            delta = {k: dict(v, bind=fields) for k, v in group.items() if v.get("bind") != fields}
+            if delta:
+                yield delta
+    for group in active:
+        unbind = {k: {f: x for f, x in v.items() if f != "bind"} for k, v in group.items() if "bind" in v}
+        if unbind:
+            yield unbind
+
+
 def choices(m, options, profile):
     """Generate moves over repeated operand shapes. Ranges can cross cuts."""
     calls = skeleton(m, options)
@@ -190,6 +237,8 @@ def choices(m, options, profile):
         return Move(kind, weight, patch, {}, set())
 
     sms = profile["sms"]
+    for edits in binding_moves(calls, existing, costs):
+        yield change("bind", edits)
     yield from rebind(m, options, calls, costs, sms)
     for _, _, _, layout in traffic.proposals(existing):
         yield change("cache", layout)
@@ -855,7 +904,10 @@ def round_trip(m, state, points, args, *, donors=(), trials=None):
         # A change to the operand bindings can invalidate an otherwise
         # transferable edit. Bind both layouts before matching the ranges.
         calls = skeleton(m, old)
-        sources = [(skeleton(m, report["parent"]), report) for report in trials]
+        # Prefer direct evidence when present. Cross-region donors still
+        # enter independently through exchange and the restart.
+        matched = [r for r in trials if set(map(int, r["rows"])).issuperset(points)]
+        sources = [(skeleton(m, report["parent"]), report) for report in matched or trials]
         batch = evidence.propose(calls, state, sources, points, args.width // 3)
     if donors:
         from . import exchange
