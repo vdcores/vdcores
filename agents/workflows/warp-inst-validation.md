@@ -90,6 +90,29 @@ Read `evidence` for the loop graph and consumer cycles, `trials` for the signal 
 
 [Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
 
+### Full decode and cross-token placement
+
+Set `SNAPSHOT` to the local BF16 checkpoint and `tag` to `1b` or `8b` on an H100. Use the native build above. The joint profiles remain the fixed control. Capture CUPTI separately from timed runs.
+
+```sh
+W=experiments/warp_factory
+D=.agentlog/cycle-$tag
+mkdir -p "$D"
+python tests/script/warp_cycle_check.py
+CUDA_HOME="$CONDA_PREFIX" na run python "$W/inst_length_profile.py" --model "$SNAPSHOT" \
+  --kv-policy "$W/results/inst-joint-$tag-h100.json.gz" --capacity 131072 \
+  --lengths 128 4096 16384 --replays 5 --output "$D/trace.json"
+na run python "$W/inst_cycle_tune.py" --model "$SNAPSHOT" --trace "$D/trace.json" \
+  --output "$D/run.json.gz" --width 6 --rounds 11 --steps 8 --confirm 7
+na run python "$W/inst_cycle_tune.py" --model "$SNAPSHOT" --output "$D/run.json.gz" \
+  --resume --extend 1 --steps 12 --confirm 9
+na run python tests/script/warp_cycle_check.py --model "$SNAPSHOT" --output "$D/replay.json.gz"
+```
+
+To continue a published population, copy `$W/results/inst-cycle-$tag-h100.json.gz` to a scratch output and use the resume command. Each epoch checkpoints its measured arms and uses a fixed causal prefix outside timing. `--search-only` postpones confirmation. Use `--resume --extend 0` to validate without another screen. Success requires exact state, a mean latency reduction over 0.2%, a majority of improved lengths and no regression over 1%. Check `selection`, `past`, `holdout` and `effects`. The final command tests the deployed auto policy against the joint profile, including all graph transitions, and writes the separate 64-step evidence stored under `replay` in the published archives.
+
+For SM diagnostics inspect `history[].profiles` for occupancy bounds, physical ID snapshots, stripe permutations and the three untimed locality pairs. Always compare ranked to resident and claim to claim_id before attributing a regression to SM ordering. The epoch claims require a private workspace per serial replay stream. The CUDA grid and SM-directed hints retain ordinary dispatch. The cooperative variants check capacity before graph capture.
+
 ### Joint placement search
 
 Use an H100 with the existing native build. Set `SNAPSHOT` and `tag` to the matching BF16 checkpoint and `1b` or `8b`. A fresh search uses `--rounds 5` and a new output file. To replay the recorded proposals with new timings use `--reprofile "$W/results/inst-joint-$tag-h100.json.gz"` instead of resuming. The allocator has evolved since the first rounds. Keep the original `inst-range` reports as controls.

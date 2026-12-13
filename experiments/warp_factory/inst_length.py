@@ -64,7 +64,7 @@ def resolve_policy(model, capacity, policy, *, worker_owned=False, use_range=Tru
         # These mappings own the internal launch edge and the split reduction
         # extent. A smaller allocation can change the number of stripes.
         if size and capacity == 131072 and use_range and not worker_owned:
-            filename = f"inst-joint-{size}-h100.json.gz"
+            filename = f"inst-cycle-{size}-h100.json.gz"
         path = HERE / "results" / filename
         return load_policy(path, model, auto=True) if size and path.exists() else "uniform"
     if isinstance(policy, Path) or (isinstance(policy, str) and policy.endswith((".json", ".json.gz"))):

@@ -87,7 +87,7 @@ class CompiledProgram:
     """Bind external tensors by SSA or binding name, then capture the compiled macro order."""
 
     @torch.inference_mode()
-    def __init__(self, plan, bindings, device=None, *, observe_packet_order=False):
+    def __init__(self, plan, bindings, device=None, *, observe_packet_order=False, packet_source=None):
         self.plan = plan
         self.batch, self.context = plan["batch"], plan["context"]
         self.model_shape = plan.get("model", {})
@@ -131,7 +131,7 @@ class CompiledProgram:
                         t = self.buffers[name]
                         t.view(t.shape[-1] // 16, 8, 4, 2, 2)[:, self.batch :].zero_()
         with torch.cuda.device(self.device):
-            self._bind_calls(observe_packet_order)
+            self._bind_calls(observe_packet_order, packet_source)
         self._bind_cycle()
         self.outputs = {
             role: self.buffers[name] for role, name in plan["outputs"].items()
@@ -213,7 +213,7 @@ class CompiledProgram:
         for name in required:
             resolve(name)
 
-    def _bind_calls(self, observe_packet_order):
+    def _bind_calls(self, observe_packet_order, packet_source=None):
         grouped = {"dense": [], "donor": [], "misc": [], "retire": [], "lane": [], "ready":[]}
         for macro in self.macros:
             grouped[macro_provider(macro)].append(macro)
@@ -283,7 +283,11 @@ class CompiledProgram:
             self.dense_resources = {str(m["id"]): resources[specs[m["id"]]]
                                     for m in grouped["dense"] if m["kind"] == "dense"}
             self.libraries["dense"] = self.dense_lib
-        codec = packed.build_library() if lists else None
+        # A cycle variant may change the macro order, launch shapes or
+        # token cut. Reuse only identical immutable weight representations.
+        codec = packed.build_library() if lists and packet_source is None else None
+        self.packet_bindings = {}
+
         complete = set()
         for macro in self.macros:
             mid = macro["id"]
@@ -325,11 +329,23 @@ class CompiledProgram:
             ]
             # The two preparation permutations depend only on the operands and the compiled warp width.
             gamma = weights.pop() if spec.norm_ranks else None
-            lane = lane_weight(weights, spec.gated)
-            encoded = packed_packet.prepare_from_dense(
-                codec, lane, min(spec.warps, 8), lane_repair=True
+            key = (
+                tuple(t.data_ptr() for t in weights),
+                spec.gated,
+                spec.rows,
+                spec.cols,
+                spec.warps,
+                spec.weight_layout,
             )
-            encoded = inst_dense.prepare_weight(encoded, spec)
+            if packet_source is not None:
+                if key not in packet_source.packet_bindings:
+                    raise ValueError("This cycle placement requires repacking the weights")
+                encoded = packet_source.packet_bindings[key]
+            else:
+                lane = lane_weight(weights, spec.gated)
+                encoded = packed_packet.prepare_from_dense(codec, lane, min(spec.warps, 8), lane_repair=True)
+                encoded = inst_dense.prepare_weight(encoded, spec)
+            self.packet_bindings[key] = encoded
             self.weights.append(encoded)
             self.buffers[("weight_packets", mid)] = encoded.packets
             split = spec.global_partials

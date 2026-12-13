@@ -13,6 +13,8 @@ def launch(program, plan, grid, block, lines):
     args = ", ".join(f"{kind} p{i}" for i, kind in enumerate(program.ports))
     n = len(program.ports)
     code = [f"__global__ void __launch_bounds__({plan['threads']}) KERNEL({args}) {{"]
+    if program.entry:
+        code.append(program.entry)
     if lines[0] == "cudaGridDependencySynchronize();":
         code.append(lines.pop(0))
     if plan["trigger"]:

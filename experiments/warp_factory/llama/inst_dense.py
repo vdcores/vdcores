@@ -76,8 +76,40 @@ class DenseSpec:
     successor_bytes: int = 0
     successor_chunk: int = 16384
     successor_workers: int = 0
+    residency: str = field(default="cuda", kw_only=True)
+    hint_route: str = field(default="cta", kw_only=True)
+    hint_warp: int = field(default=0, kw_only=True)
+    hint_phase: str = field(default="entry", kw_only=True)
+    hint_tail: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
+        if self.residency not in (
+            "cuda",
+            "resident",
+            "ranked",
+            "resident_shared",
+            "ranked_shared",
+            "claim",
+            "claim_id",
+        ):
+            raise ValueError("Unknown SM placement")
+        if self.residency != "cuda" and (
+            self.splits != 1
+            or self.tiles_per_cta != 1
+            or self.atom != "mma"
+            or self.packet_delivery != "register"
+            or self.norm_ranks > 1
+            or self.worker_ctas <= 0
+            or self.a_stages
+            or self.preload_warps
+            or self.argmax_pairs
+            or self.prefetch not in ("l2", "none")
+            or self.release_at != "entry"
+        ):
+            raise ValueError("SM workers require independent complete MMA tiles")
+        retirement = "before_reduce" if self.residency == "cuda" else "worker_tail"
+        if self.hint_phase not in ("entry", retirement) or not 0 <= self.hint_warp < self.warps:
+            raise ValueError("Invalid prefetch placement")
         if (
             self.successor_bytes < 0
             or self.successor_bytes % 16
@@ -86,6 +118,7 @@ class DenseSpec:
             or self.successor_workers < 0
             or self.successor_bytes
             and self.worker_ctas
+            and self.residency == "cuda"
         ):
             raise ValueError(
                 "Successor packet prefetch needs aligned bytes and a static grid"
@@ -223,7 +256,7 @@ class DenseSpec:
             or self.residual
             or self.cols > 8192
             or self.rows // 16 % self.norm_ranks
-            or self.worker_ctas
+            or (self.worker_ctas and self.residency == "cuda")
             or (self.tiles_per_cta != 1 and (self.norm_ranks > 1 or self.norm_delivery != "shared"))
             or self.packet_delivery != "register"
         ):
@@ -411,6 +444,11 @@ class DenseSpec:
             prefetch=a.get("prefetch", "l2"),
             cluster_reduce=a.get("cluster_reduce", False),
             worker_ctas=a.get("worker_ctas", 0),
+            residency=a.get("residency", "cuda"),
+            hint_route=a.get("hint_route", "cta"),
+            hint_warp=a.get("hint_warp", 0),
+            hint_phase=a.get("hint_phase", "entry"),
+            hint_tail=a.get("hint_tail", False),
             packet_delivery=a.get("packet_delivery", "register"),
             successor_bytes=a.get("successor_bytes", 0),
             successor_chunk=a.get("successor_chunk", 16384),
@@ -703,11 +741,15 @@ def instruction_lists(spec_or_attrs):
     if s.successor_bytes:
         seq = lists["dense"]
         start = int(seq[0]["op"] == "pdl.trigger")
+        if s.hint_phase == "worker_tail":
+            start = len(seq)
+        if s.hint_phase == "before_reduce":
+            start = next(i for i, op in enumerate(seq) if op["op"] == "loop.k.end") + 1
         seq.insert(
             start,
             dict(
                 instruction("successor.prefetch.l2", ["successor_weight"], ["hint"]),
-                execution=dict(first_warp=0, warp_count=1, collective_threads=32),
+                execution=dict(first_warp=s.hint_warp, warp_count=1, collective_threads=32),
             ),
         )
     if s.trigger and s.release_at != "entry":
@@ -946,13 +988,16 @@ def _emit_inst(s, i):
             return f"packed_packet::Quartet resident[{count}];\n#pragma unroll\nfor(int k=0;k<{count};++k) resident[k]=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,first+k,warp,lane);"
         return f'asm volatile("prefetch.global.L2 [%0];" :: "l"(weight + (packet_address<{s.tile_group},{s.packets}>(tile,first)*{w}+warp)*96+lane));'
     if kind == "successor.prefetch.l2":
-        return (
-            f"int hint_rank=blockIdx.y*gridDim.x+blockIdx.x; "
-            f"int hint_workers={s.successor_workers} ? min(int(gridDim.x*gridDim.y),{s.successor_workers}):int(gridDim.x*gridDim.y); "
-            f"if(!threadIdx.x && hint_rank<hint_workers) for(size_t off=size_t(hint_rank)*{s.successor_chunk};"
-            f"off<{s.successor_bytes};off+=size_t(hint_workers)*{s.successor_chunk}) {{"
-            f'int count=int(min(size_t({s.successor_chunk}),size_t({s.successor_bytes})-off)); asm volatile("cp.async.bulk.prefetch.L2.global [%0],%1;"'
-            ' :: "l"(successor_weight+off),"r"(count) : "memory");}'
+        from inst_sm import prefetch
+
+        return prefetch(
+            "successor_weight",
+            s.successor_bytes,
+            s.successor_chunk,
+            s.successor_workers,
+            route=s.hint_route,
+            warp=s.hint_warp,
+            late=s.hint_tail,
         )
     if kind == "weight.prime.packet":
         return f"auto {v[0]}=early_packet<{w},{s.tile_group},{s.packets}>(weight,tile,first+{attrs['packet']},warp,lane);"
@@ -1099,6 +1144,13 @@ def emit(s, lists=None):
             threads = (4*s.k_groups if s.atom == "wgmma_rs" else s.warps*s.tiles_per_cta)*32
             code.append(f"__shared__ volatile unsigned order_scratch[{threads}];")
         for inst in lists[kind]:
+            if s.residency != "cuda" and inst["op"] in (
+                "pdl.trigger",
+                "pdl.acquire",
+                "load.weight.prefetch",
+                "successor.prefetch.l2",
+            ):
+                continue
             args = {}
             if "order_wait" in inst and s.warp_order.phase == "operand":
                 packet = inst["inputs"][0]
@@ -1160,7 +1212,14 @@ int tile={tile_rank("blockIdx.x")}*4+group, split=blockIdx.y;
 int first={s.work_packets}*split/{s.splits}, end={s.work_packets}*(split+1)/{s.splits};
 {body("dense")}
 }}"""
-    if s.worker_ctas and s.worker_ctas < s.rows // (16 * s.tiles_per_cta):
+    if s.residency != "cuda":
+        import inst_sm
+
+        formals = "weight,fallback,activation,output,partials," + ("gamma" if s.norm_ranks else "residual")
+        if s.successor_bytes:
+            formals += ",successor_weight"
+        kernel = inst_sm.worker(s, key, args, formals, body("dense"), tile_rank, groups)
+    elif s.worker_ctas and s.worker_ctas < s.rows // (16 * s.tiles_per_cta):
         # A device call can retire its compute warps locally. Every worker
         # rejoins before another tile reuses this CTA's partial-sum storage.
         formals = "weight,fallback,activation,output,partials,residual" + (
@@ -1209,6 +1268,12 @@ return cudaLaunchKernelEx(&cfg,{kernel_name},{arguments});"""
     threads = (cta_tiles*s.k_groups + s.loader_warps + int(bool(s.a_stages)) + int(s.packet_delivery=="loader_warp"))*32
     dense_launch = launch("dense_" + key, args6, "grid", threads, s.acquire)
     probe = ""
+    reservation = 0
+    if s.residency != "cuda":
+        reservation = inst_sm.reservation(s)
+        args += ",unsigned* placement"
+        dense_launch = inst_sm.launch(s, key, threads, args6)
+        probe = f'extern "C" int setup_{key}() {{return cudaFuncSetAttribute(dense_{key},cudaFuncAttributeMaxDynamicSharedMemorySize,{reservation});}}'
     if s.norm_ranks > 1:
         threads = s.warps * 32
         addresses = ",".join("&" + arg for arg in args6.split(","))
@@ -1256,7 +1321,7 @@ cudaFuncAttributes attrs{{}};
 auto rc = cudaFuncGetAttributes(&attrs,dense_{key});
 if(rc != cudaSuccess) return rc;
 *regs=attrs.numRegs; *shared=attrs.sharedSizeBytes; *threads={threads};
-return cudaOccupancyMaxActiveBlocksPerMultiprocessor(active,dense_{key},{threads},0);
+return cudaOccupancyMaxActiveBlocksPerMultiprocessor(active,dense_{key},{threads},{reservation});
 }}
 """
     return key, source
@@ -1268,6 +1333,7 @@ class Library:
         self._so = ctypes.CDLL(str(path))
         self.keys = entries
         self.entries = {}
+        self.placements = {}
         self.collectors = {}
         self.cluster_info = {}
         self.epilogues = {}
@@ -1276,9 +1342,28 @@ class Library:
                 from inst_cluster import inspect
 
                 self.cluster_info[key] = inspect(self._so, f"probe_{key}", s.norm_ranks)
+            if s.residency != "cuda":
+                import torch
+
+                count = min(s.worker_ctas, s.rows // 16)
+                rc = getattr(self._so, f"setup_{key}")()
+                if rc:
+                    raise RuntimeError(f"Worker SM reservation failed with CUDA error {rc}")
+                capacity = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+                if s.residency in ("claim", "claim_id"):
+                    # Two rows of observations, a 64-bit launch ticket, and
+                    # one epoch per slot. Keep the backing allocation alive.
+                    storage = torch.zeros(3 * count + 2, dtype=torch.int32, device="cuda")
+                    self.placements[s] = storage[: 2 * count].view(2, count)
+                else:
+                    if count > capacity * self.resources(s)["active_cta_bound_per_sm"]:
+                        raise ValueError("Cooperative worker grid exceeds simultaneous residency")
+                    self.placements[s] = torch.empty((2, count), dtype=torch.int32, device="cuda")
             f = getattr(self._so, f"wf_{key}")
             f.restype = ctypes.c_int
-            f.argtypes = [ctypes.c_void_p] * (7 + int(s.argmax_pairs) + int(bool(s.successor_bytes)))
+            f.argtypes = [ctypes.c_void_p] * (
+                7 + int(s.argmax_pairs) + int(bool(s.successor_bytes)) + int(s.residency != "cuda")
+            )
             self.entries[s] = f
 
             if s.materialize == "rounded":
@@ -1381,6 +1466,8 @@ class Library:
         if spec.successor_bytes:
             self._bound(successor, spec.successor_bytes // 4, torch.int32, device)
             extra.append(successor.data_ptr())
+        if spec.residency != "cuda":
+            extra.append(self.placements[spec].data_ptr())
         result = self.entries[spec](
             self._ptr(weight.packets),
             self._ptr(weight.fallback),

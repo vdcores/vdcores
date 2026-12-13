@@ -112,6 +112,9 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
         raise ValueError("Generation requires bias-free Llama SiLU projections and static rotary frequencies")
     kv_policy = resolve_policy(model_shape(config), capacity, kv_policy, worker_owned=attention_link == "queue",
                                use_range=attention_link == "auto")
+    cycle_policy = kv_policy.get("cycle_schedule") if isinstance(kv_policy, dict) else None
+    if cycle_policy and token_link == "auto":
+        token_link = cycle_policy.get("token_link", "auto")
     if attention_link == "auto" and isinstance(kv_policy, dict):
         attention_link = kv_policy.get("attention_link", "auto")
     dispatch, regions = compile_regions(model_shape(config), capacity, kv_policy)
@@ -218,6 +221,10 @@ def compile_generation(config, capacity, *, token_link="auto", kv_policy="auto",
     if not plan["macros"][-1]["attrs"].get("advance_decode"):
         raise ValueError("A generation step must end with greedy token retirement")
     _connect_tokens(plan, token_link)
+    if cycle_policy:
+        from inst_cycle import apply, cycle_ir
+
+        apply(plan, cycle_policy, cycle_ir(config, plan), binding[0] if binding else None, active[0])
     plan["generation"]["base_program_sha256"] = plan["program_sha256"]
     plan["program_sha256"] = hashlib.sha256(json.dumps(
         {"generation": plan["generation"], "values": values, "macros": plan["macros"]},
@@ -326,6 +333,8 @@ class GenerationSession:
         runner.buffers = {k: v for k, v in runner.buffers.items()
                           if not (isinstance(k, str) and k.startswith("$fragments."))}
         self._bind_partials(plan, runner.buffers)
+        if plan["generation"].get("cycle_schedule") or self.program.plan["generation"].get("cycle_schedule"):
+            return CompiledProgram(plan, runner.buffers, self.device, packet_source=self.program)
         runner.graph = None
         runner.libraries = dict(runner.libraries)
         if plan["generation"]["attention_link"] == "queue":
@@ -377,6 +386,7 @@ class GenerationSession:
                                           token_link=generation["token_link"],
                                           kv_policy=dict(dispatch="graph", regions=[[1, region["name"]]],
                                                          projection_choices=generation.get("projection_choices"),
+                                                         cycle_schedule=generation.get("cycle_schedule"),
                                                          mappings={region["name"]: region["mapping"]}
                                                          if "mapping" in region else {},
                                                          composition={region["name"]: region["placement"]}

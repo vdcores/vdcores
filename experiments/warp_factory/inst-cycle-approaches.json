@@ -1,0 +1,30 @@
+{
+  "snapshot": {
+    "signal": "Work needs repeatable per-SM stripes across launches. The CTA grid can be simultaneously resident.",
+    "approach": "Use the rank of (sampled SM ID, worker) to own a strided tile sequence. Compare one exclusive worker with shared residency.",
+    "tradeoff": "Cooperative launch, a snapshot and one grid barrier. Exclusive residency also removes other active CTAs.",
+    "pairs": [["ranked", "resident"], ["ranked_shared", "resident_shared"], ["pair_ranked_hint", "pair_resident_hint"]]
+  },
+  "claim": {
+    "signal": "Grid synchronization is costly or more workers are needed than can be simultaneously resident.",
+    "approach": "Start at an SM-derived slot and claim an unowned stripe for this epoch, with bounded probing.",
+    "tradeoff": "One global ticket and possible atomic collisions. Stripe locality depends on arrivals.",
+    "pairs": [["claim", "claim_id"], ["claim_hint", "claim_id_hint"], ["pair_claim_hint", "pair_claim"]]
+  },
+  "routing": {
+    "signal": "An immutable operand can be issued before activation readiness. Test whether scattered placement beats CTA order.",
+    "approach": "Move a byte-bounded L2 request to an earlier warp, including the previous token. Match issuer counts and request sizes.",
+    "tradeoff": "No synchronization for hints. SM aliases can duplicate stripes and skip others. L2 is shared across SMs.",
+    "pairs": [["cap0_sm", "cap0_cta"], ["cap1_sm", "cap1_cta"], ["sample_sm", "sample_cta"], ["future_sm", "future_cta"]]
+  },
+  "feedback": {
+    "signal": "The last reduction, embedding or first immutable load is exposed across replays.",
+    "approach": "Vary the reduction shards, last-arrival delivery, PDL, CUDA ordering and read distance independently.",
+    "tradeoff": "Extra work before sample publication can delay the next token. Keep ID, position and cache dependencies."
+  },
+  "delivery": {
+    "signal": "An expensive consumer has immutable packet reads and activation-dependent arithmetic.",
+    "approach": "Search the handoff, weight delivery, issue order and reduction scratch together, then combine successful transitions.",
+    "tradeoff": "Earlier issuance can occupy registers, displace cached data or delay the producer."
+  }
+}

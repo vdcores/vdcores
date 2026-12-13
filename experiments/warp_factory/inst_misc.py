@@ -42,7 +42,10 @@ def signature(m):
         attrs.get("gather_width", 0),
         attrs.get("feedback_trigger", False),
         attrs.get("acquire", False),
-        tuple((load["bytes"], load["chunk"]) for load in m.get("early_loads", [])),
+        tuple(
+            (r["bytes"], r["chunk"], r.get("route", "cta"), r.get("warp", 0), r.get("workers", 0))
+            for r in m.get("early_loads", [])
+        ),
         attrs.get("pair_body", "packed"),
         tuple(attrs.get("advance_decode", ())),
     )
@@ -81,7 +84,7 @@ def emit(key, batch, index):
         if acquire:
             prefetch = ""
             if loads:
-                (size, stride), = loads
+                ((size, stride, *_),) = loads
                 prefetch = f"""
     for(int i=threadIdx.x*{stride};i<{size};i+=blockDim.x*{stride}) {{
         unsigned bytes=min({stride},{size}-i);
@@ -131,6 +134,14 @@ __global__ void k_{index}(const Pair* pairs,int64_t* out{extra}) {{
     if combined and transport not in ("atomic", "live_queue"):
         raise ValueError("A cross-CTA merge needs an atomic handoff or a queue")
     queue = transport == "live_queue"
+    hint = ""
+    if loads:
+        from inst_sm import prefetch
+
+        if not combined or queue:
+            raise ValueError("An immutable packet hint needs the unused atomic-sampler ticket slot")
+        ((size, chunk_bytes, route, warp, workers),) = loads
+        hint = prefetch("ticket", size, chunk_bytes, workers, route=route, warp=warp)
     pick = (
         f"""if(threadIdx.x==0) tile=Atomic(*ticket).fetch_add(1,cuda::memory_order_relaxed);
         __syncthreads();
@@ -166,6 +177,7 @@ __global__ void k_{index}(const Pair* pairs,int64_t* out{extra}) {{
     return f"""
 __global__ void k_{index}(const BF* input,Pair* partials,int64_t* out,unsigned* counts,unsigned* ticket{extra}) {{
     {"cudaTriggerProgrammaticLaunchCompletion();" if trigger else ""}
+    {hint}
     __shared__ unsigned shared[8],last;
     __shared__ Pair scratch[8];
     {"__shared__ unsigned tile;" if queue else ""}
@@ -274,7 +286,10 @@ class Library:
             packets = buffers["weight_packets", load["consumer"]]
             if packets.nbytes < load["bytes"]:
                 raise ValueError("Prefetch exceeds the packed weight buffer")
-            aux.append(packets.data_ptr())
+            if m["kind"] == "argmax":
+                aux[2] = packets.data_ptr()
+            else:
+                aux.append(packets.data_ptr())
         step = []
         if m["attrs"].get("advance_decode"):
             names = ("decode.position", "decode.history", "decode.rotary_table", "decode.rotary_row")

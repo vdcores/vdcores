@@ -27,6 +27,7 @@ class Program:
     rescale: bool = False
     retile: object = None
     tiles: dict = field(default_factory=dict)
+    entry: str = ""
 
     def add(
         self,
@@ -171,6 +172,8 @@ def emit(program, mapping, stage):
             lines.append("cudaGridDependencySynchronize();")
         else:
             lines.append(f"{{int it=0; if(!({program.repeat})) cudaGridDependencySynchronize();}}")
+    if program.entry:
+        lines.insert(1, program.entry)
     if plan["trigger"]:
         lines.insert(1, "cudaTriggerProgrammaticLaunchCompletion();")
     lines.append("}")
