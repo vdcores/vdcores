@@ -276,6 +276,21 @@ def encoded(model, w, band):
     return model.packets[key]
 
 
+def single_hint(hp, size, conf, link, phases, calls):
+    w = hp.get("warp", 0)
+    if w >= (conf["warps"] if link == "contract" else phases[0].warps) or len(calls[0].operands) > 11:
+        raise ValueError("Missing issuer")
+    return prefetch(
+        "a0.get(11)",
+        size,
+        hp.get("packet", 16384),
+        hp.get("issuers", 132),
+        route=hp.get("route", "cta"),
+        late=hp.get("late", True),
+        warp=w,
+    )
+
+
 def lower(model, calls, conf, prepare, operand=None):
     link = conf.get("link", "none")
     phases = resolve(model, calls, conf)
@@ -286,18 +301,11 @@ def lower(model, calls, conf, prepare, operand=None):
         hp = conf["hint"]
         size = operand.numel() * operand.element_size()
         size = min(size, hp.get("bytes", size)) // 16 * 16
-        w = hp.get("warp", 0)
-        if w >= (conf["warps"] if link == "contract" else phases[0].warps) or len(calls[0].operands) > 11:
-            raise ValueError("Missing issuer")
-        hint = prefetch(
-            "a0.get(11)",
-            size,
-            hp.get("packet", 16384),
-            hp.get("issuers", 132),
-            route=hp.get("route", "cta"),
-            late=hp.get("late", True),
-            warp=w,
-        )
+        if "at" in hp:
+            if len(calls[0].operands) > 11:
+                raise ValueError("Missing transfer operand")
+        else:
+            hint = single_hint(hp, size, conf, link, phases, calls)
     shape_blocks = None
     if conf.get("packet"):
         if link != "none" or len(calls) != 1 or phases[0].quantum or phases[0].fragment:
@@ -313,13 +321,32 @@ def lower(model, calls, conf, prepare, operand=None):
         threads = conf.get("warps", c.threads // 32) * 32
         if not 32 <= threads <= 1024 or threads // 32 % parts or desc[1] % (threads // 32):
             raise ValueError("Expected a full grid")
+        group = conf.get("writers", 0)
+        order = conf.get("mapping", 0)
+        if (
+            type(group) is not int
+            or type(order) is not int
+            or order not in (0, 1, 2)
+            or (order and not group)
+            or group
+            and (
+                group < 2
+                or group % 2
+                or (threads // 32) % group
+                or parts != 2
+                or c.s != 2
+                or len(c.operands) < 5
+            )
+        ):
+            raise ValueError("Output handoff needs aligned two-warp rows")
+        tail = f",{group},{order}" if group else ""
         band = conf.get("band", 108)
         base = packets.constant(band)
         early = int(bool(conf.get("early")))
         src = (
             "__global__ void ENTRY(Args a0,unsigned *sync){"
             + hint
-            + f"start(a0);packet_dot<{parts},{base}u,{early},{stage}>(a0);}}"
+            + f"start(a0);packet_dot<{parts},{base}u,{early},{stage}{tail}>(a0);}}"
         )
     elif link in ("local", "history", "interleave", "retain", "reuse", "stripe_front", "stripe_back"):
         if any(p.quantum or p.fragment for p in phases):
@@ -415,6 +442,14 @@ def lower(model, calls, conf, prepare, operand=None):
     else:
         threads = max(p.threads for p in phases)
         src = emit(phases, link, hint)
+    if operand is not None and "at" in hp:
+        from .movement import insert
+
+        src = insert(src, hp, size, threads, link)
+    if "registers" in conf:
+        from .registers import annotate
+
+        src = annotate(src, threads, calls[0].first, conf["registers"])
     if prepare is not None:
         prepare.add(src)
         return calls[0]

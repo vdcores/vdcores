@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-**Ordinary WarpFactory (WF) missed the 40% latency reduction target at all 14 measured lengths.** Its geometric mean latency was 34.0% lower than ordinary vLLM. With up to seven n-gram drafts on both engines, WF latency was 3.5% lower. At 16 prompt tokens the target is 2.278 ms. WF ran 0.014 ms above it. At 1,048,511 prompt tokens the target is 2.387 ms. WF ran 0.429 ms above it.
+**Ordinary WarpFactory (WF) reached the 40% latency reduction target at 3 of 14 measured lengths.** Its geometric mean latency was 37.2% lower than ordinary vLLM. With up to seven n-gram drafts on both engines, WF latency was 5.8% lower. At 16 prompt tokens the target is 2.278 ms. WF ran 0.080 ms below it. At 1,048,511 prompt tokens the target is 2.387 ms. WF ran 0.279 ms above it.
 
 ## How to read the measurements
 
@@ -12,48 +12,67 @@ WF uses synchronized wall time through output transfer. The verified mode includ
 
 | Prompt tokens | Ordinary WF | Ordinary vLLM | Reduction | Verified WF | vLLM n-gram | Reduction | Verified WF vs ordinary vLLM |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 16 | 2.292 | 3.796 | 39.6% | 1.589 | 1.243 | -27.8% | 58.2% |
-| 256 | 2.302 | 3.801 | 39.5% | 1.380 | 1.251 | -10.3% | 63.7% |
-| 1,024 | 2.341 | 3.806 | 38.5% | 1.311 | 0.968 | -35.5% | 65.5% |
-| 2,048 | 2.471 | 3.847 | 35.8% | 1.683 | 1.378 | -22.1% | 56.3% |
-| 4,096 | 2.482 | 3.859 | 35.7% | 1.744 | 2.155 | 19.1% | 54.8% |
-| 8,192 | 2.484 | 3.863 | 35.7% | 1.688 | 1.976 | 14.6% | 56.3% |
-| 16,384 | 2.506 | 3.887 | 35.5% | 1.725 | 2.282 | 24.4% | 55.6% |
-| 32,768 | 2.552 | 3.909 | 34.7% | 1.719 | 1.689 | -1.8% | 56.0% |
-| 65,536 | 2.561 | 3.703 | 30.8% | 1.729 | 2.099 | 17.6% | 53.3% |
-| 131,072 | 2.583 | 3.730 | 30.7% | 1.737 | 1.802 | 3.6% | 53.4% |
-| 262,144 | 2.641 | 3.762 | 29.8% | 1.783 | 2.431 | 26.7% | 52.6% |
-| 524,288 | 2.701 | 3.837 | 29.6% | 1.831 | 1.777 | -3.0% | 52.3% |
-| 786,432 | 2.762 | 3.923 | 29.6% | 1.781 | 1.930 | 7.8% | 54.6% |
-| 1,048,511 | 2.816 | 3.978 | 29.2% | 1.932 | 2.194 | 11.9% | 51.4% |
-| **Geometric mean** | 2.531 | 3.835 | 34.0% | 1.680 | 1.741 | 3.5% | 56.2% |
+| 16 | 2.198 | 3.796 | 42.1% | 1.562 | 1.243 | -25.6% | 58.9% |
+| 256 | 2.208 | 3.801 | 41.9% | 1.371 | 1.251 | -9.6% | 63.9% |
+| 1,024 | 2.246 | 3.806 | 41.0% | 1.301 | 0.968 | -34.5% | 65.8% |
+| 2,048 | 2.359 | 3.847 | 38.7% | 1.644 | 1.378 | -19.3% | 57.3% |
+| 4,096 | 2.363 | 3.859 | 38.8% | 1.702 | 2.155 | 21.0% | 55.9% |
+| 8,192 | 2.372 | 3.863 | 38.6% | 1.646 | 1.976 | 16.7% | 57.4% |
+| 16,384 | 2.394 | 3.887 | 38.4% | 1.680 | 2.282 | 26.4% | 56.8% |
+| 32,768 | 2.426 | 3.909 | 37.9% | 1.671 | 1.689 | 1.1% | 57.3% |
+| 65,536 | 2.429 | 3.703 | 34.4% | 1.680 | 2.099 | 20.0% | 54.6% |
+| 131,072 | 2.453 | 3.730 | 34.2% | 1.690 | 1.802 | 6.2% | 54.7% |
+| 262,144 | 2.485 | 3.762 | 33.9% | 1.726 | 2.431 | 29.0% | 54.1% |
+| 524,288 | 2.552 | 3.837 | 33.5% | 1.776 | 1.777 | 0.0% | 53.7% |
+| 786,432 | 2.605 | 3.923 | 33.6% | 1.731 | 1.930 | 10.3% | 55.9% |
+| 1,048,511 | 2.666 | 3.978 | 33.0% | 1.872 | 2.194 | 14.7% | 52.9% |
+| **Geometric mean** | 2.407 | 3.835 | 37.2% | 1.640 | 1.741 | 5.8% | 57.2% |
 
-The [previous run](../results/inst-qwen4-fuse-full-window-h100.json.gz) measured 2.595 ms geometric mean for ordinary WF. The new schedule reduced it by 2.5%, had a lower median at 14 of 14 lengths and reproduced all 42 ordinary WF output sequences.
+The [previous run](../results/inst-qwen4-prefetch-full-window-h100.json.gz) measured 2.531 ms geometric mean for ordinary WF. The new schedule reduced it by 4.9%, had a lower median at every length and reproduced all 42 ordinary WF output sequences.
 
-Repeated records make draft acceptance unusually high. Verified WF had 56.2% lower latency than ordinary vLLM. That comparison changes decoding methods. With vLLM's learned embedding on the CPU, ordinary WF had 35.4% lower latency. See the [samples, prompt hashes, commit traces and generated IDs](../results/inst-qwen4-full-window-h100.json.gz).
+Repeated records make draft acceptance unusually high. Verified WF had 57.2% lower latency than ordinary vLLM. That comparison changes decoding methods. With vLLM's learned embedding on the CPU, ordinary WF had 38.6% lower latency. See the [samples, prompt hashes, commit traces and generated IDs](../results/inst-qwen4-full-window-h100.json.gz).
 
 ### Independent short prompts
 
 | Prompt tokens | Ordinary WF | Ordinary vLLM | Reduction | Verified WF | vLLM n-gram | Reduction | Verified WF vs ordinary vLLM |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 5 | 2.291 | 3.800 | 39.7% | 2.505 | 3.560 | 29.6% | 34.1% |
-| 24 | 2.292 | 3.802 | 39.7% | 2.742 | 5.220 | 47.5% | 27.9% |
-| 30 | 2.291 | 3.801 | 39.7% | 2.746 | 2.215 | -24.0% | 27.8% |
-| 28 | 2.293 | 3.801 | 39.7% | 2.064 | 3.601 | 42.7% | 45.7% |
-| 31 | 2.291 | 3.801 | 39.7% | 2.474 | 5.007 | 50.6% | 34.9% |
-| **Geometric mean** | 2.292 | 3.801 | 39.7% | 2.493 | 3.751 | 33.5% | 34.4% |
+| 5 | 2.198 | 3.800 | 42.2% | 2.420 | 3.560 | 32.0% | 36.3% |
+| 24 | 2.197 | 3.802 | 42.2% | 2.671 | 5.220 | 48.8% | 29.7% |
+| 30 | 2.197 | 3.801 | 42.2% | 2.695 | 2.215 | -21.7% | 29.1% |
+| 28 | 2.198 | 3.801 | 42.2% | 2.010 | 3.601 | 44.2% | 47.1% |
+| 31 | 2.196 | 3.801 | 42.2% | 2.377 | 5.007 | 52.5% | 37.5% |
+| **Geometric mean** | 2.197 | 3.801 | 42.2% | 2.421 | 3.751 | 35.4% | 36.3% |
 
-The [five prompts](holdout.json) include prose, arithmetic, code and Chinese. Ordinary WF latency was 39.7% lower than ordinary vLLM. Verified WF latency was 33.5% lower than speculative vLLM. [Raw samples](../results/inst-qwen4-holdout-h100.json.gz) include the number of outputs accepted per WF call.
+The [five prompts](holdout.json) include prose, arithmetic, code and Chinese. Ordinary WF latency was 42.2% lower than ordinary vLLM. Verified WF latency was 35.4% lower than speculative vLLM. [Raw samples](../results/inst-qwen4-holdout-h100.json.gz) include the number of outputs accepted per WF call.
 
 ### Correctness and scope
 
-* The two searches each matched every logit of the previous policy over 16 consecutive decode steps at all 14 lengths. During verification of the second search, event latency moved from 2.324 to 2.299 ms at 16 tokens and from 2.847 to 2.830 ms at 1,048,511. The table above uses wall time.
+* The two searches each matched every logit of the previous policy over 16 consecutive decode steps at all 14 lengths. During verification of the second search, event latency moved from 2.273 to 2.200 ms at 16 tokens and from 2.749 to 2.671 ms at 1,048,511. The tables above use wall time.
 * Verified WF reproduced the complete ordinary WF output on every timed request. The rejection test forces early and late mismatches and checks every accepted logit, recovered continuation, recurrent state and appended cache row through the limit.
 * The engines run independently. Their complete 65-ID outputs matched on 2 of 42 ordinary trials across lengths and 3 of 15 on short text. vLLM generated more than one sequence across repeats at 10 of 14 lengths. Different continuations can change expert routes and draft acceptance. These measurements do not establish quality equivalence.
 
 ## What changed the schedule
 
-The [tile search](../results/inst-qwen4-tile-search-h100.json.gz) measured 607 candidates in 38 rounds and promoted 11. The [issuer search](../results/inst-qwen4-flow-h100.json.gz) started with those winners. It measured 503 candidates in 38 rounds and promoted 7. The two restarts contributed 7 of the 18 promotions. Each region stopped after three consecutive rounds without a confirmed win, both before and after the restart. This stop applies to the sampled candidates.
+### Moving reads and writes, then budgeting registers
+
+The [movement search](../results/inst-qwen4-movement-search-h100.json.gz) measured 751 candidates in 44 rounds and promoted 11 changes. The [register search](../results/inst-qwen4-flow-h100.json.gz) started with those winners and added per-launch register limits. It measured 398 candidates in 31 rounds and promoted 7. Restarts contributed 5 of the 18 promotions. Each region stopped after three consecutive rounds without a confirmed gain, exchanged placements with the other regions and reached the same stopping condition again. This is a plateau within a bounded search.
+
+The searches also retimed whole graphs with runtime connections. The first and second searches evaluated 28 and 7 candidates with ticket queues, 8 and 7 with a whole-grid atomic rendezvous and 9 and 12 with a cooperative grid barrier. Counts can overlap. All four winners retained direct work assignment on the routed grids. They issued 4 MiB of packed weight hints before the shared barrier in 30 updates and assigned four adjacent lanes to each final row at 40 sites.
+
+Changes are median differences in GPU event time in µs per token across the listed samples. Each search measured its own parent. Rounds show the counts before and after restart. The score shape gives lanes per key × rows per subgroup. The last column shows requested register ceiling × number of launches per token.
+
+| Sampled prompt range | Movement rounds | Change | Register rounds | Change | Score shape | Register ceilings |
+|---|---:|---:|---:|---:|---|---|
+| 16–1,024 | 4 + 3 | -32.4 | 5 + 3 | -72.0 | inactive | 40 × 3, 64 × 40, 72 × 1, 80 × 80, 96 × 10 |
+| 2,048–32,768 | 4 + 8 | -46.3 | 5 + 3 | -77.2 | 8 × 1 | 40 × 3, 64 × 40, 72 × 1, 80 × 80, 96 × 10 |
+| 65,536–262,144 | 5 + 12 | -75.5 | 4 + 3 | -60.6 | 8 × 1 | 48 × 3, 56 × 40, 64 × 40, 72 × 2, 80 × 40, 96 × 10 |
+| 524,288–1,048,511 | 5 + 3 | -79.4 | 5 + 3 | -78.0 | 8 × 2 | 64 × 80, 80 × 40 |
+
+The compiler can place a future immutable read on an earlier launch, assign output writers independently of the dot products and change subgroup size independently of row reuse. For the sparse gather it can compact each 512-row tile in parallel, publish a count, then find each requested output by binary search over the prefix counts. The old ballot path and the dense bypass remain available. These moves use the registered operand layouts. The compiler still needs an adapter for an unfamiliar collective or storage format. CUDA places the CTAs on physical SMs. Register trials group launches by emitted code, block size and grid size. Edits to two launches can be combined even if a single placement owns both of them.
+
+### Previous tile and issuer searches
+
+The [tile search](../results/inst-qwen4-tile-search-h100.json.gz) measured 607 candidates in 38 rounds and promoted 11. The [issuer search](../results/inst-qwen4-prefetch-h100.json.gz) started with those winners. It measured 503 candidates in 38 rounds and promoted 7. The two restarts contributed 7 of the 18 promotions. Each region stopped after three consecutive rounds without a confirmed win, both before and after the restart. This stop applies to the sampled candidates.
 
 The columns show rounds before + after restart and median paired changes in **µs per decode token** across each region's measurement points. Each search replayed its own parent. Changes from separate runs include timing scatter. The issuer counts refer to weight hints on the four-way mix. The mask column count falls back to 16 whenever a narrower layout lacks capacity. Odd means only CTAs assigned to odd-numbered SMs issue these hints. The assignment itself stays with CUDA.
 
@@ -161,6 +180,74 @@ The [packet and handoff search](../results/inst-qwen4-lift-h100.json.gz) and [ex
 The exchange pass screened 56 single-group transfers, 54 multi-group transfers, 54 fresh partitions built from ready sets and 12 whole-region transfers. The fresh partitions cost a median 121.5 µs more than their own parents. None won alone. A promising transfer can still contribute to a combination. Of the five confirmed changes in this pass, one was a whole-region transfer and four combined changes.
 
 ## Controlled costs of composition and connection
+
+### When to move data and change ownership
+
+The [42 controlled changes](../results/inst-qwen4-movement-h100.json.gz) use the preceding longest-region policy at all four lengths. Each trial replays eight decode positions. Each number is a median of nine paired differences in µs per token against the named control. All logits matched. The benchmarks use the same H100 for each paired comparison. The optimizer retests promising combinations under each region's actual schedule.
+
+| Change | Relative to | 16 | 2,048 | 131,072 | 1,048,511 |
+|---|---|---:|---:|---:|---:|
+| Hint the packed weights before a shared barrier | `incumbent` | -24.4 | -24.8 | -22.6 | -25.8 |
+| Move the same requests to entry | `before-sync` | +23.3 | +24.9 | +24.8 | +23.4 |
+| Move them just after dependency acquire | `before-sync` | +26.9 | +27.6 | +28.0 | +26.0 |
+| Move them to exit | `before-sync` | +29.7 | +31.2 | +28.4 | +29.9 |
+| Increase coverage from 4 to 12 MiB | `before-sync` | +69.3 | +71.6 | +71.3 | +71.7 |
+| One issuing warp per CTA | `before-sync` | +5.2 | +7.5 | +7.2 | +8.5 |
+| Hint the original BF16 allocation | `before-sync` | +29.5 | +29.5 | +28.5 | +29.9 |
+| Four channel writers across both contributors | `incumbent` | -0.3 | +0.0 | +0.1 | -0.7 |
+| Adjacent lanes update the four channels of one row | `writers` | -10.3 | -13.1 | -10.2 | -11.2 |
+| Add the four writers to prefetch | `before-sync` | +3.5 | +3.5 | +1.7 | +4.3 |
+| Eight lanes per key, two keys per subgroup | `incumbent` | +2.7 | +0.0 | +4.5 | -6.1 |
+| Compact four tiles per CTA | `incumbent` | -0.6 | -95.2 | -43.1 | -26.6 |
+| Add both index changes | `joint` | -0.2 | -97.3 | -42.2 | -34.2 |
+| Remove the programmable handoff | `combined` | +27.9 | +29.5 | +26.9 | +31.1 |
+| Publish rank by atomic arrival | `combined` | +137.5 | +139.9 | +138.3 | +139.1 |
+| Limit to 264 cyclic workers | `combined` | +193.2 | +197.6 | +195.2 | +197.4 |
+| One dynamic queue | `cyclic` | +159.4 | +159.5 | +158.3 | +156.5 |
+| Eight queues after one static wave | `cyclic` | +16.8 | +14.1 | +14.3 | +13.5 |
+
+The first change places 8 KiB requests immediately before a shared barrier in 30 recurrent updates. The requests target the following consumer's physical packet. The grid also has a choice of warp range and issue time. Giving each output channel its own writer only helped consistently after changing the mapping to adjacent lanes. The index changes have little work at the short point. A 2,048-token prompt crosses into sparse selection during the timed steps.
+
+The final five comparisons cover 40 routed projections. Compare the cyclic grid against full dispatch before adding the ticket cost. The last row changes both queue count and the static prefix. None of these dynamic choices recovered the cost of limiting this regular grid. In the [interval traces](../results/inst-qwen4-movement-signals-h100.json.gz) at the longest point, the earlier prefetch gave -89 µs of overlap and -25.8 µs per token. Removing the programmable handoff gave -299 µs of overlap and +31.1 µs per token. The direction of the overlap change alone would not predict both outcomes.
+
+### Register budget at fixed geometry
+
+The [98 register trials](../results/inst-qwen4-registers-h100.json.gz) use the longest-region winner from the first plateau of the movement search. Rows give the first instruction address and requested ceiling, the number of affected launches, the compiled resources per thread and the maximum resident CTAs per SM. Latencies are paired changes in µs per token against that placement without the new limit. A ceiling can change register allocation in either direction.
+
+| Arm | Sites | Registers | Local bytes | CTAs per SM | 16 | 1,048,511 |
+|---|---:|---:|---:|---:|---:|---:|
+| `pc18-r40` | 30 | 52 → 40 | 0 → 64 | 18 → 24 | +241.4 | +240.4 |
+| `pc18-r64` | 30 | 52 → 63 | 0 → 0 | 18 → 16 | -13.0 | -12.6 |
+| `pc34-r72` | 40 | 60 → 72 | 0 → 0 | 2 → 1 | +79.2 | +72.8 |
+| `pc54-r72` | 40 | 52 → 72 | 0 → 0 | 2 → 1 | -25.5 | -26.0 |
+| `pc54-r96` | 40 | 52 → 89 | 0 → 0 | 2 → 1 | -29.0 | -28.6 |
+| `pc64-r64` | 40 | 36 → 49 | 0 → 0 | 3 → 2 | -18.0 | -16.4 |
+| `pc3496-r72` | 1 | 54 → 72 | 0 → 0 | 4 → 3 | +4.1 | +1.7 |
+
+At the same two-to-one residency change, the output projection at PC 34 slowed down and the rank projection at PC 54 sped up. PC 64 shares a placement with PC 54 and has its own limit. The [register traces](../results/inst-qwen4-registers-signals-h100.json.gz) also show why the optimizer retimes whole graphs. At the longest prefix applying the low ceilings in `group-6` gave +1074 µs of overlap and +742.5 µs per token.
+
+### How much does the queue itself cost?
+
+The [follow-up experiment](../results/inst-qwen4-queue-costs-h100.json.gz) fixes the launch budgets from the longest region before the second restart. Each of the 40 participating sites has 512 output tiles and one probability job. The table reports median paired changes in µs per decode token at 1,048,511 prompt tokens. All 42 changes produced identical logits on eight positions at all four lengths.
+
+The cap column compares cyclic workers with full dispatch. The next three columns compare a runtime loop with the cyclic grid at the same worker count. The first takes tickets immediately. The second assigns one job per worker ahead of time. The third assigns all jobs offline and retains the terminal claim. The last column directly pairs the one-wave plan with full dispatch. Differences include changes to generated instructions and resource use.
+
+| Workers | Queues | Cap | All dynamic | One offline wave | All offline plus terminal claim | One offline wave vs full dispatch |
+|---:|---:|---:|---:|---:|---:|---:|
+| 132 | 1 | +296.4 | +70.1 | -7.6 | +24.7 | +289.8 |
+| 132 | 8 | +296.4 | +83.4 | -6.0 | +27.7 | +289.9 |
+| 132 | 32 | +296.4 | +80.8 | +0.1 | +28.8 | +296.4 |
+| 264 | 1 | +88.3 | +53.0 | +4.3 | +28.4 | +93.2 |
+| 264 | 8 | +88.3 | +48.4 | -1.0 | +29.0 | +88.2 |
+| 264 | 32 | +88.3 | +48.6 | +5.3 | +28.3 | +94.5 |
+| 396 | 1 | +100.0 | +77.9 | -6.7 | +42.6 | +92.8 |
+| 396 | 8 | +100.0 | +76.6 | -14.3 | +45.8 | +85.2 |
+| 396 | 32 | +100.0 | +73.9 | -15.2 | +46.4 | +84.5 |
+| 512 | 1 | +119.9 | +72.1 | -47.3 | +52.3 | +72.5 |
+| 512 | 8 | +119.9 | +72.4 | -45.0 | +56.8 | +72.8 |
+| 512 | 32 | +119.9 | +72.9 | -42.9 | +58.9 | +77.5 |
+
+At 264 workers and eight queues, assigning the first wave offline saved 48.9 µs. With that wave fixed, moving from one queue to eight saved 5.3 µs. The fastest queued alternative across all four samples left only the probability job dynamic. It still cost 72.5 µs more than the direct grid here. Removing PDL cost 25.1 µs and atomic rank publication cost 103.1 µs. See the [separate traces](../results/inst-qwen4-queue-costs-signals-h100.json.gz).
 
 ### Local edges, rank publication and queue costs
 
@@ -486,23 +573,23 @@ The first six rows cover 30 projections with 12,352 rows. A worker runs eight wa
 
 ### Remaining latency
 
-In the final CUPTI traces at 16 and 1,048,511 tokens, median time outside all kernels was 6.9 and 7.7 µs. Summing concurrent durations counts 1866 and 1933 µs more than once. The traces contain 472 and 502 logical calls with 430 and 430 PDL consumers. One logical call can emit multiple launches.
+In the final CUPTI traces at 16 and 1,048,511 tokens, median time outside all kernels was 7.1 and 7.8 µs. Summing concurrent durations counts 1652 and 1715 µs more than once. The traces contain 472 and 502 logical calls with 430 and 430 PDL consumers. One logical call can emit multiple launches.
 
-The [kernel interval archive](../results/inst-qwen4-exposure-h100.json.gz) compares the second search with its parent. Each busy interval is credited once to the earliest issued active launch. Labels describe the launch owner. The figures in µs per token include stalls. The [previous archive](../results/inst-qwen4-fuse-exposure-h100.json.gz) predates the new partition.
+The [kernel interval archive](../results/inst-qwen4-exposure-h100.json.gz) compares the second search with its parent. Each busy interval is credited once to the earliest issued active launch. Labels describe the launch owner. The figures in µs per token include stalls. The [previous archive](../results/inst-qwen4-prefetch-exposure-h100.json.gz) predates the new partition.
 
 | Launch group | 16 initial | 16 selected | 1,048,511 initial | 1,048,511 selected |
 |---|---:|---:|---:|---:|
-| FP8 expert grids | 554.1 | 544.0 | 554.5 | 554.0 |
-| Input projection | 364.6 | 363.8 | 364.1 | 362.8 |
-| Vocabulary projection | 243.7 | 242.8 | 242.2 | 241.9 |
-| Four-way mix | 208.0 | 198.5 | 196.1 | 215.6 |
-| Normalization with projection | 277.1 | 275.1 | 292.3 | 263.8 |
-| Rank and gate formation | 95.3 | 85.5 | 84.8 | 85.7 |
-| Output projection | 131.4 | 133.1 | 131.7 | 133.5 |
-| Index scores | 0.0 | 0.0 | 304.1 | 305.5 |
-| Selection | 0.0 | 0.0 | 105.4 | 104.7 |
+| FP8 expert grids | 553.1 | 530.2 | 555.7 | 533.7 |
+| Input projection | 367.9 | 362.7 | 369.9 | 358.3 |
+| Vocabulary projection | 241.8 | 242.3 | 242.9 | 242.0 |
+| Four-way mix | 199.7 | 193.6 | 201.5 | 197.0 |
+| Normalization with projection | 279.9 | 264.3 | 277.6 | 265.2 |
+| Rank and gate formation | 81.4 | 69.7 | 81.1 | 70.3 |
+| Output projection | 130.9 | 132.4 | 132.3 | 131.8 |
+| Index scores | 0.0 | 0.0 | 290.5 | 291.1 |
+| Selection | 0.0 | 0.0 | 72.7 | 71.9 |
 
-At the longest prompt, the combined time attributed to scoring and selecting index rows is 410 µs. The gap to the target is 429 µs. The FP8 grids and input projection together account for 917 µs. Recovering launch gaps alone has limited potential here.
+At the longest prompt, the combined time attributed to scoring and selecting index rows is 363 µs. The gap to the target is 279 µs. The FP8 grids and input projection together account for 892 µs. Recovering launch gaps alone has limited potential here.
 
 ### Earlier searches
 
@@ -529,16 +616,16 @@ The [discovery run](../results/inst-qwen4-discovery-h100.json.gz) and [previous 
 
 ## Cross-position composition
 
-The [layout search](../results/inst-qwen4-layout-h100.json.gz) measured 402 candidates over 19 rounds. It skipped 13 infeasible placements. It varies how many positions share an immutable packet, how warps map to projection rows and which position supplies each slot of the convolution history. True recurrent dependencies stay ordered.
+The [layout search](../results/inst-qwen4-layout-h100.json.gz) measured 361 candidates over 17 rounds. It skipped 12 infeasible placements. It varies how many positions share an immutable packet, how warps map to projection rows and which position supplies each slot of the convolution history. True recurrent dependencies stay ordered.
 
 The compiler checks register and shared memory residency after compilation. The table uses effective widths after any adjustment to fit a complete CTA. Times in ms cover a verification graph before drafting and committing tokens. Columns show the incumbent and selected layouts measured on the same causal prefix.
 
 | Positions | Output warps | Mix warps | Vocabulary warps | Split sharing | 16 tokens | 131,072 tokens | 1,048,511 tokens |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 2 | 4 | 16 | 20 | 1 | 4.178 → 4.028 | 4.602 → 4.458 | 4.953 → 4.810 |
-| 3 | 4 | 16 | 4 | 1 | 4.932 → 4.575 | 5.404 → 5.050 | 5.898 → 5.546 |
-| 4 | 4 | 16 | 4 | 2 | 5.822 → 5.230 | 6.316 → 5.726 | 6.959 → 6.361 |
-| 6 | 4 | 16 | 4 | 3 | 7.594 → 6.601 | 8.304 → 7.305 | 9.190 → 8.198 |
-| 8 | 4 | 16 | 4 | 2 | 9.346 → 8.049 | 10.216 → 8.911 | 11.412 → 10.113 |
+| 2 | 4 | 16 | 20 | 1 | 4.197 → 4.047 | 4.584 → 4.432 | 4.922 → 4.780 |
+| 3 | 4 | 16 | 4 | 1 | 4.934 → 4.584 | 5.353 → 5.005 | 5.827 → 5.479 |
+| 4 | 4 | 16 | 4 | 2 | 5.819 → 5.205 | 6.285 → 5.663 | 6.886 → 6.266 |
+| 6 | 4 | 16 | 4 | 2 | 7.630 → 6.657 | 8.168 → 7.201 | 9.085 → 8.124 |
+| 8 | 4 | 16 | 4 | 2 | 9.344 → 8.048 | 10.183 → 8.877 | 11.425 → 10.119 |
 
-See the [reproduction commands](README.md#reproduce-warp-placement-and-cross-cut-prefetch) and the [matched engine benchmark](README.md#matched-full-window-and-ordinary-text-runs).
+See the [reproduction commands](README.md#reproduce-the-movement-and-register-searches) and the [matched engine benchmark](README.md#matched-full-window-and-ordinary-text-runs).

@@ -27,62 +27,81 @@ template <int W> D void read_band(float (&dst)[W], const B *src) {
         dst[j] = float(reinterpret_cast<B *>(&packet)[j]);
 }
 
-template <int Width, bool Reverse = false> D void issue_scores(Args a) {
+// One logical instruction covers Rows adjacent keys. Each lane owns W columns.
+// Expand only the independent axis so even the last partial tile retains
+// the single-row FMA, shuffle and head order.
+template <int Width, bool Reverse = false, int Rows = 1> D void issue_scores(Args a) {
     constexpr int W = 32 / Width;
     int total = (*a.get<int>(2) + 1) / 4;
     if (total <= 512)
         return;
     const B *q = a.get(0);
     auto cache = a.get(1) + 512;
-    for (int i = idx / Width; i < total; i += gridDim.x * nt / Width) {
-        int pos = (lane % Width) * W;
-        U mask = unsigned(0xffffffffu >> (32 - Width)) << (lane / Width * Width);
-        float key[4][W];
+    int pos = (lane % Width) * W;
+    U mask = unsigned(0xffffffffu >> (32 - Width)) << (lane / Width * Width);
+    for (int base = idx / Width * Rows; base < total; base += gridDim.x * nt / Width * Rows) {
+        float key[Rows][4][W] = {};
 #pragma unroll
-        for (int j = 0; j < 4; j++)
-            read_band<W>(key[j], cache + 128 * i + j * 32 + pos);
-        float score = 0;
+        for (int t = 0; t < Rows; t++)
+            if (!t || base + t < total) {
+#pragma unroll
+                for (int j = 0; j < 4; j++)
+                    read_band<W>(key[t][j], cache + 128 * (base + t) + j * 32 + pos);
+            }
+        float score[Rows] = {};
 #pragma unroll
         for (int h = 0; h < 4; h++) {
-            float r[W] = {};
+            float sums[Rows][W] = {};
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float query[W];
                 read_band<W>(query, q + 128 * h + j * 32 + pos);
 #pragma unroll
                 for (int e = 0; e < W; e++)
-                    r[e] += query[e] * key[j][e];
+#pragma unroll
+                    for (int t = 0; t < Rows; t++)
+                        sums[t][e] += query[e] * key[t][j][e];
             }
-            if constexpr (Reverse) {
-                // The original high-bit-first fold now starts inside each
-                // register fragment. Exchange only one sum per lane.
 #pragma unroll
-                for (int step = 1; step < W; step *= 2)
+            for (int t = 0; t < Rows; t++) {
+                auto &r = sums[t];
+                if constexpr (Reverse) {
+                    // The original high-bit-first fold now starts inside each
+                    // register fragment. Exchange only one sum per lane.
 #pragma unroll
-                    for (int e = 0; e < W; e += 2 * step)
-                        r[e] += r[e + step];
+                    for (int step = 1; step < W; step *= 2)
 #pragma unroll
-                for (int d = 1; d < Width; d *= 2)
-                    r[0] += __shfl_xor_sync(mask, r[0], d, Width);
-            } else {
+                        for (int e = 0; e < W; e += 2 * step)
+                            r[e] += r[e + step];
 #pragma unroll
-                for (int d = Width / 2; d > 0; d /= 2)
+                    for (int d = 1; d < Width; d *= 2)
+                        r[0] += __shfl_xor_sync(mask, r[0], d, Width);
+                } else {
 #pragma unroll
-                    for (int e = 0; e < W; e++)
-                        r[e] += __shfl_xor_sync(mask, r[e], d, Width);
+                    for (int d = Width / 2; d > 0; d /= 2)
 #pragma unroll
-                for (int d = W / 2; d > 0; d /= 2)
+                        for (int e = 0; e < W; e++)
+                            r[e] += __shfl_xor_sync(mask, r[e], d, Width);
 #pragma unroll
-                    for (int e = 0; e < d; e++)
-                        r[e] += r[e + d];
+                    for (int d = W / 2; d > 0; d /= 2)
+#pragma unroll
+                        for (int e = 0; e < d; e++)
+                            r[e] += r[e + d];
+                }
+
+                score[t] += fmaxf(0.f, r[0]);
             }
-            score += fmaxf(0.f, r[0]);
         }
         if (!(lane % Width)) {
-            score *= 0.08838834765f;
-            a.get<float>(3)[i] = score;
-            if (!a.flags && total > a.s)
-                atomicAdd(a.get<int>(4) + coarse(__float_as_uint(score)), 1);
+#pragma unroll
+            for (int t = 0; t < Rows; t++) {
+                if (!t || base + t < total) {
+                    float v = score[t] * 0.08838834765f;
+                    a.get<float>(3)[base + t] = v;
+                    if (!a.flags && total > a.s)
+                        atomicAdd(a.get<int>(4) + coarse(__float_as_uint(v)), 1);
+                }
+            }
         }
     }
 }
@@ -109,6 +128,31 @@ KERNEL(index32) {
         issue_scores<32, true>(a);
     else
         issue_scores<32>(a);
+}
+
+KERNEL(index4x2) {
+    issue_scores<4, true, 2>(a);
+}
+KERNEL(index4x4) {
+    issue_scores<4, true, 4>(a);
+}
+KERNEL(index8x2) {
+    issue_scores<8, true, 2>(a);
+}
+KERNEL(index8x4) {
+    issue_scores<8, true, 4>(a);
+}
+KERNEL(index16x2) {
+    issue_scores<16, true, 2>(a);
+}
+KERNEL(index16x4) {
+    issue_scores<16, true, 4>(a);
+}
+KERNEL(index32x2) {
+    issue_scores<32, true, 2>(a);
+}
+KERNEL(index32x4) {
+    issue_scores<32, true, 4>(a);
 }
 
 template <bool Redux = false> D int block_prefix(int v) {
@@ -257,9 +301,74 @@ template <int Items, int Batch> D void select_short(Args a, int n) {
         compact_groups<Items>(a);
 }
 
+// Let a warp publish its hits directly. Each 512-key tile has its own
+// 512-record slice, so even a full bin can never overwrite a neighbor.
+// The consumer doesn't touch the payload until the global acquire.
+template <int Tiles>
+D void publish_pairs(int *scratch, U (&cached)[Tiles], U limit, int n, int blocks, int worker) {
+    __shared__ int counts[Tiles][16];
+    auto dense = reinterpret_cast<uint2 *>(scratch + 1536);
+    U mask[Tiles];
+#pragma unroll
+    for (int j = 0; j < Tiles; j++) {
+        int block = worker * Tiles + j;
+        mask[j] = __ballot_sync(~0u, block * 512 + tid < n && cached[j] >= limit);
+        if (!lane)
+            counts[j][warp] = __popc(mask[j]);
+    }
+    __syncthreads();
+    if (tid < Tiles * 16) {
+        int block = worker * Tiles + tid / 16;
+        int v = counts[tid / 16][tid % 16];
+        int x = v;
+#pragma unroll
+        for (int k = 1; k < 16; k *= 2) {
+            int y = __shfl_up_sync(Tiles == 1 ? 0xffffu : ~0u, x, k, 16);
+            if (lane % 16 >= k)
+                x += y;
+        }
+        counts[tid / 16][tid % 16] = x - v;
+        if (lane % 16 == 15 && block < blocks)
+            scratch[513 + block] = x;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < Tiles; j++) {
+        if (mask[j] & (1u << lane)) {
+            int block = worker * Tiles + j;
+            int pos = counts[j][warp] + __popc(mask[j] & ((1u << lane) - 1));
+            dense[block * 512 + pos] = make_uint2(block * 512 + tid, cached[j]);
+        }
+    }
+}
+
+// Invert the prefix scan. Assign up to two contiguous output slots per
+// thread even when most of the candidates come from a single input tile.
+D void gather_pairs(const int *scratch, int end, int hits, int len, int *ids, U *keys) {
+    auto dense = reinterpret_cast<const uint2 *>(scratch + 1536);
+    __shared__ int lower[512], upper[512];
+    lower[tid] = end - hits;
+    upper[tid] = end;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        int i = tid + 512 * j;
+        if (i < len) {
+            int l = 0;
+#pragma unroll
+            for (int k = 256; k; k /= 2)
+                if (upper[l + k - 1] <= i)
+                    l += k;
+            auto item = dense[l * 512 + i - lower[l]];
+            ids[i] = item.x;
+            keys[i] = item.y;
+        }
+    }
+}
+
 // Batch consecutive mask tiles per CTA. Keep the logical mask layout
 // unchanged for the last arrival, including a partially populated CTA.
-template <int Batch, bool Redux> D void select_masks(Args a) {
+template <int Batch, bool Redux, bool Pairs = false> D void select_masks(Args a) {
     constexpr int Tiles = Batch ? Batch : 1;
     int n = (*a.get<int>(1) + 1) / 4;
     int blocks = (n + 511) / 512;
@@ -281,7 +390,7 @@ template <int Batch, bool Redux> D void select_masks(Args a) {
     }
     // Transpose a linear array of warp ballots. Use all 512 readers
     // when the full grid is live, even across a region boundary.
-    int shift = Redux && blocks <= 32 * a.n ? __ffs(a.n) - 1 : 4;
+    int shift = !Pairs && Redux && blocks <= 32 * a.n ? __ffs(a.n) - 1 : 4;
     int columns = 1 << shift;
     auto slot = [=](int w, int block) {
         int r = block * 16 + w;
@@ -307,12 +416,16 @@ template <int Batch, bool Redux> D void select_masks(Args a) {
     __syncthreads();
     if constexpr (Batch) {
         U limit = cut ? U(cut + 119 * 32) << 18 : 0;
+        if constexpr (Pairs)
+            publish_pairs(scratch, cached, limit, n, blocks, cta);
+        else {
 #pragma unroll
-        for (int j = 0; j < Tiles; j++) {
-            int block = cta * Tiles + j;
-            U mask = __ballot_sync(~0u, block * 512 + tid < n && cached[j] >= limit);
-            if (!lane && block < blocks)
-                scratch[slot(warp, block)] = mask;
+            for (int j = 0; j < Tiles; j++) {
+                int block = cta * Tiles + j;
+                U mask = __ballot_sync(~0u, block * 512 + tid < n && cached[j] >= limit);
+                if (!lane && block < blocks)
+                    scratch[slot(warp, block)] = mask;
+            }
         }
     } else {
         int i = cta * 512 + tid;
@@ -334,10 +447,15 @@ template <int Batch, bool Redux> D void select_masks(Args a) {
         scratch[512] = 0;
     U masks[16];
     int hits = 0;
+    if constexpr (Pairs)
+        hits = tid < blocks ? scratch[513 + tid] : 0;
+    else {
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        masks[j] = j < columns && tid * columns + j < blocks * 16 ? U(scratch[1024 + j * 512 + tid]) : 0;
-        hits += __popc(masks[j]);
+        for (int j = 0; j < 16; ++j) {
+            masks[j] =
+                j < columns && tid * columns + j < blocks * 16 ? U(scratch[1024 + j * 512 + tid]) : 0;
+            hits += __popc(masks[j]);
+        }
     }
     int end = block_prefix<Redux>(hits);
     __shared__ int len, position;
@@ -352,7 +470,9 @@ template <int Batch, bool Redux> D void select_masks(Args a) {
         overflow_select(score, n, a.get<int>(2));
         return;
     }
-    if (hits) {
+    if constexpr (Pairs)
+        gather_pairs(scratch, end, hits, len, ids, keys);
+    else if (hits) {
         int dst = end - hits;
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
@@ -373,8 +493,9 @@ template <int Batch, bool Redux> D void select_masks(Args a) {
             keys[512] = 0;
         }
     }
-    for (int j = tid; j < len; j += 512)
-        keys[j] = score[ids[j]];
+    if constexpr (!Pairs)
+        for (int j = tid; j < len; j += 512)
+            keys[j] = score[ids[j]];
     __syncthreads();
 
     // The unclamped bin fixes the high bits of the winning key. Only
@@ -451,6 +572,22 @@ KERNEL(select_live8) {
 }
 KERNEL(select_live16) {
     select_tiles<16>(a);
+}
+
+KERNEL(select_live1pairs) {
+    select_masks<1, true, true>(a);
+}
+KERNEL(select_live2pairs) {
+    select_masks<2, true, true>(a);
+}
+KERNEL(select_live4pairs) {
+    select_masks<4, true, true>(a);
+}
+KERNEL(select_live8pairs) {
+    select_masks<8, true, true>(a);
+}
+KERNEL(select_live16pairs) {
+    select_masks<16, true, true>(a);
 }
 
 KERNEL(histogram) {

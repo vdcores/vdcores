@@ -146,7 +146,11 @@ template <int G, int Way, int Mode, int K, int Route> D void issue_groups(Args a
 // jobs can occupy any consecutive warp range. Copies read only the three
 // older ring slots. Exactly one CTA commits each current history vector.
 // Acquire before triggering the next grid, which can also read the raw input.
-template <int W, int N, bool Ahead, int Offset> D void restate(Args a, Args d) {
+struct NoMove {
+    D void operator()(int) const {}
+};
+template <int W, int N, bool Ahead, int Offset, class Move = NoMove>
+D void restate(Args a, Args d, Move move = {}) {
     constexpr int Rows = W * N, groups = 128 / Rows;
     int h = blockIdx.x / groups;
     int i = blockIdx.x * Rows;
@@ -158,6 +162,7 @@ template <int W, int N, bool Ahead, int Offset> D void restate(Args a, Args d) {
         for (int j = 0; j < N; j++)
             state[j] = d.get<float4>(0)[(i + j * W + warp) * 32 + lane];
     }
+    move(1);
     int w = warp - Offset;
     int l = (w == 0 ? h / 2 : w == 1 ? h / 2 + 16 : 32 + h);
     int b0 = l * 128 + 4 * lane;
@@ -188,6 +193,7 @@ template <int W, int N, bool Ahead, int Offset> D void restate(Args a, Args d) {
     __shared__ __align__(16) float buf[386];
     wait_in(a);
     start(d);
+    move(2);
     if (w >= 0 && w < 3) {
         uint2 z = *reinterpret_cast<uint2 *>(a.get(0) + b0);
         if (!(blockIdx.x % (w == 2 ? groups : 2 * groups)))
@@ -216,6 +222,7 @@ template <int W, int N, bool Ahead, int Offset> D void restate(Args a, Args d) {
         buf[384] = __expf(-__expf(alpha) * sp);
         buf[385] = b(sig(float(a.get(0)[12320 + h])));
     }
+    move(3);
     __syncthreads();
     if (warp >= W)
         return;

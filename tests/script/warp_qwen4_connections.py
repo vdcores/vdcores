@@ -13,7 +13,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import axes, replica, span, stripe, tiling
+from qwen4 import axes, movement, registers, replica, span, stripe, tiling
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -416,6 +416,120 @@ def tile_controls(m, base, workers):
     return arms, parents
 
 
+def queue_controls(base, sms):
+    """Price the worker cap, queue count and offline prefix independently."""
+    sites = {
+        k: v
+        for k, v in base["flow"].items()
+        if v.get("link") == "ranks"
+        and v.get("columns") == 1
+        and v.get("pair")
+        and v.get("rank")
+        and v.get("handoff")
+        and not v.get("workers")
+    }
+    if not sites:
+        raise ValueError("Expected a full grid of single-column tiles with private ranks")
+    arms, parents = {}, {}
+
+    def add(name, parent="incumbent", **delta):
+        plan = {k: dict(v, **delta) for k, v in sites.items()}
+        arms[name] = dict(base, flow={**base["flow"], **plan})
+        parents[name] = parent
+
+    add("stream", handoff=False)
+    add("published", publish=True, rank=0)
+    # 512 independent output tiles and one probability job. At full
+    # coverage only terminal claims remain. Keep the static loop as the
+    # counterfactual even when all the work has been assigned offline.
+    for count in sorted({min(512, sms * n) for n in (1, 2, 3)} | {512}):
+        ref = f"static-{count}"
+        add(ref, workers=count)
+        for lanes in (1, 8, 32):
+            for prefix in (0, 1, (513 + count - 1) // count):
+                add(
+                    f"w{count}-q{lanes}-p{prefix}",
+                    ref,
+                    workers=count,
+                    lanes=lanes,
+                    prefix=prefix,
+                )
+    return arms, parents
+
+
+def register_controls(base, resources, sms):
+    """Choose independent and joint limits by occupancy, without naming any decoder op."""
+    groups = sorted(resources.values(), key=lambda g: int(g["sites"][0][1]))
+    hot = [g for g in groups if g["registers"] > 32 and registers.ceiling(g) > 64]
+    arms, parents = {}, {}
+
+    def add(name, placements):
+        flow = base["flow"]
+        delta = registers.bind(flow, placements)
+        arms[name] = dict(base, flow={**flow, **delta})
+        parents[name] = "incumbent"
+
+    for group in hot:
+        pc = group["sites"][0][1]
+        for cap in (40, 48, 56, 64, 72, 80, 96):
+            if cap <= registers.ceiling(group):
+                add(f"pc{pc}-r{cap}", [(group, cap)])
+    for i, placements in enumerate(registers.orders(hot, sms)):
+        add(f"group-{i}", placements)
+    return arms, parents
+
+
+def movement_controls(m, base, workers):
+    """Price issue distance, reader and writer ownership, and publication on the same inputs."""
+    calls = skeleton(m, base)
+    original = base["flow"]
+    candidates = movement.clusters(m, calls, original)
+    sites = next(
+        v for (slots, d, _, packed), v in candidates.items() if len(slots) > 2 and d == 1 and packed
+    )
+    arms, parents = {}, {}
+
+    def add(key, parent="incumbent", edits=None, **patch):
+        ref = arms.get(parent, base)
+        arms[key] = dict(ref, flow={**ref["flow"], **(edits or {})}, **patch)
+        parents[key] = parent
+
+    def issue(key, parent="before-sync", **options):
+        add(key, parent, movement.issue(sites, **options))
+
+    issue("before-sync", "incumbent")
+    for slot in (0, 1, 2, 4):
+        issue(f"slot-{slot}", at=slot)
+    for size in (1, 2, 3, 5, 6, 8, 12):
+        issue(f"size-{size}", amount=size * movement.MIB)
+    issue("one-warp", streams=1)
+    issue("late-warps", warp=24, streams=8)
+    issue("wide", chunk=32768)
+    issue("logical", physical=False)
+    for (slots, d, _, _), targets in candidates.items():
+        if len(slots) > 2 and d > 1:
+            add(f"ahead-{d}", edits=movement.issue(targets))
+    add("writers", edits=movement.writers(calls, original))
+    for w, g, order in ((8, 8, 2), (16, 2, 2), (16, 16, 0), (16, 16, 1), (32, 32, 2)):
+        add(f"tail-{w}-{g}-{order}", "writers", movement.writers(calls, original, w, g, order))
+    add("joint", "before-sync", movement.writers(calls, original))
+    for width, rows in ((4, 2), (8, 1), (8, 2), (8, 4), (16, 4)):
+        add(f"rows-{width}-{rows}", index_lanes=width, index_rows=rows)
+    for size in (1, 2, 4, 8, 16):
+        add(f"pairs-{size}", mask_pairs=True, mask_tiles=size)
+    add("combined", "joint", index_rows=2, index_lanes=8, mask_pairs=True, mask_tiles=4)
+    routed = {k: v for k, v in original.items() if v.get("link") == "ranks"}
+    for name, ref, delta in [
+        ("stream", "combined", dict(handoff=False)),
+        ("published", "combined", dict(publish=True, rank=0)),
+        ("cyclic", "combined", dict(workers=workers)),
+        ("queue", "cyclic", dict(workers=workers, lanes=1, prefix=0)),
+        ("queues", "cyclic", dict(workers=workers, lanes=8, prefix=1)),
+    ]:
+        add(name, ref, {k: dict(v, **delta) for k, v in routed.items()})
+    return arms, parents
+
+
 def issuer_controls(m, base, workers):
     """Separate launch width, fold placement, and hint coverage."""
     sms = workers // 2
@@ -599,6 +713,16 @@ def run(args):
     elif args.coupled:
         base = version["validation"]["policy"][-1][1]
         arms, parents = coupled(base, workers)
+    elif args.queue_costs:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = queue_controls(base, workers // 2)
+    elif args.registers:
+        base = version["validation"]["policy"][-1][1]
+        info = registers.inspect(m, base)
+        arms, parents = register_controls(base, info, workers // 2)
+    elif args.movement:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = movement_controls(m, base, workers)
     elif args.issuers:
         base = version["validation"]["policy"][-1][1]
         arms, parents = issuer_controls(m, base, workers)
@@ -664,6 +788,17 @@ def run(args):
         args.output,
         dict(
             backend=flow_version(),
+            **(
+                dict(
+                    sms=workers // 2,
+                    resources={
+                        "incumbent": info,
+                        **{key: registers.inspect(m, options) for key, options in arms.items()},
+                    },
+                )
+                if args.registers
+                else {}
+            ),
             **({"dense": dense} if args.factor_restart is not None else {}),
             checkpoint=checkpoint,
             parent=base,
@@ -682,7 +817,18 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     group = p.add_mutually_exclusive_group()
     group.add_argument(
+        "--queue-costs", action="store_true", help="Factor worker count, queue count and offline coverage"
+    )
+    group.add_argument(
         "--isolate", action="store_true", help="Separate field changes in the last region after restart"
+    )
+    group.add_argument(
+        "--registers", action="store_true", help="Price register budgets with fixed CTA ownership"
+    )
+    group.add_argument(
+        "--movement",
+        action="store_true",
+        help="Measure cross-cut loads, distributed writes and sparse pair publication",
     )
     group.add_argument(
         "--tiles", action="store_true", help="Measure in-CTA handoffs, lane packets and issue edges"

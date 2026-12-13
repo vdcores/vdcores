@@ -105,7 +105,8 @@ def emit(model, calls, conf, hint=""):
             raise ValueError("Cannot rebuild a live or partial row group")
         if bool(calls[0].flags & 1) != bool(conf["early"]):
             raise ValueError("Unmatched replica acquire")
-        body = f"restate<{w},{n},{int(conf['advance'])},{offset}>(a0,a1);"
+        extra = ",move" if "at" in conf.get("hint", {}) else ""
+        body = f"restate<{w},{n},{int(conf['advance'])},{offset}>(a0,a1{extra});"
         return (
             "__global__ void ENTRY(Args a0,Args a1,unsigned*sync){" + body + "}",
             32 * max(w, offset + 4),

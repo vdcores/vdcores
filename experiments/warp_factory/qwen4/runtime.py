@@ -15,6 +15,9 @@ MAX_CONTEXT = 1 << 20
 DOMAIN = {
     "index_lanes": (0, 4, 8, 16, 32),
     "index_tiles": (132, 264, 528, 1056, 2112, 4224, 8448),
+    "index_rows": (1, 2, 4),
+    "index_threads": (64, 128, 256, 512),
+    "mask_pairs": (False, True),
     "mask_columns": (0, 1, 2, 4, 8, 16),
     "mask_tiles": (0, 1, 2, 4, 8, 16),
     "direct_groups": (0, 1024, 2048, 4096, 8192),
@@ -95,14 +98,19 @@ class Call:
             yield from range(lo, hi)
 
 
-def index_stage(call):
-    return call.name.startswith("select_live") or call.name in (
-        "index4",
-        "index8",
-        "index16",
-        "index32",
-        "histogram",
+def key_stage(call):
+    return call.name.startswith(
+        (
+            "index4",
+            "index8",
+            "index16",
+            "index32",
+        )
     )
+
+
+def index_stage(call):
+    return key_stage(call) or call.name.startswith("select_live") or call.name == "histogram"
 
 
 def schedule_edges(ir, calls):
@@ -337,12 +345,19 @@ def compile_graph(model, options):
             if not hasattr(model, "index_lib"):
                 model.index_lib = Library(index=True)
                 model.index_lib.resources = model.lib.resources
-                b["index_work"] = torch.zeros(9216, device="cuda", dtype=torch.int)
+                # Graphs share this address. Reserve one private record per
+                # possible key, rounded up to a complete publication tile.
+                size = 1536 + 1024 * ceil(model.capacity / 2048)
+                b["index_work"] = torch.zeros(max(9216, size), device="cuda", dtype=torch.int)
             hist = o.get("hist_tiles", 132)
+            rows = o.get("index_rows", 1)
+            if rows > 1 and not getattr(model, "reverse_index", False):
+                raise ValueError("Batched keys require reversed columns")
+            suffix = f"x{rows}" if rows > 1 else ""
             add(
-                f"index{o['index_lanes']}",
+                f"index{o['index_lanes']}{suffix}",
                 o.get("index_tiles", 4224),
-                128,
+                o.get("index_threads", 128),
                 x + y + ["index_work"],
                 flags=4 if hist else 0,
                 n=int(getattr(model, "reverse_index", False)),
@@ -362,8 +377,11 @@ def compile_graph(model, options):
                 result[-1].first = r.first + 1
         elif t == "select" and o.get("index_lanes"):
             tiles = o.get("mask_tiles", 0)
+            pairs = o.get("mask_pairs", False)
+            if pairs and not tiles:
+                raise ValueError("Pair publication needs a positive tile count")
             add(
-                f"select_live{tiles or ''}",
+                f"select_live{tiles or ''}{'pairs' if pairs else ''}",
                 512 // (tiles or 1),
                 512,
                 x + ["position"] + y + ["index_work"],

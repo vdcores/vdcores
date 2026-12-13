@@ -80,19 +80,26 @@ def evaluate(model, arms, snapshots, steps, repeats, seed, check_all=False, *, c
                 tokens[key] = y.clone()
                 logits[key] = torch.stack(logits[key]) if check_all else model.buf["logits"].clone()
 
+        # Compare each full logit trace during warmup, keeping only the
+        # reference across candidates. Large screens otherwise retain one
+        # steps x vocabulary FP32 buffer per graph next to the full KV cache.
+        exact, matches = {}, {}
         for key in names:
             run(key, False)
+            matches[key] = int((tokens[key] == tokens["incumbent"]).sum())
+            exact[key] = torch.equal(logits[key], logits["incumbent"])
+            if not logits[key].isfinite().all():
+                raise AssertionError(key)
+            if key != "incumbent":
+                del logits[key]
+                p = arms[key]
+                if (isinstance(p, list) or ordered(p)) and (not exact[key] or matches[key] != steps):
+                    raise AssertionError(f"schedule changed arithmetic {key} {p} at {n}")
+        logits.clear()
         for _ in range(repeats):
             rng.shuffle(names)
             for key in names:
                 run(key, True)
-        matches = {k: int((v == tokens["incumbent"]).sum()) for k, v in tokens.items()}
-        exact = {k: torch.equal(v, logits["incumbent"]) for k, v in logits.items()}
-        for k, p in arms.items():
-            if not logits[k].isfinite().all():
-                raise AssertionError(k)
-            if (isinstance(p, list) or ordered(p)) and (not exact[k] or matches[k] != steps):
-                raise AssertionError(f"schedule changed arithmetic {k} {p} at {n}")
         times = {k: median(v) for k, v in samples.items()}
         rows[str(n)] = dict(samples=samples, median_ms=times, matching_tokens=matches, exact_logits=exact)
         print(n, {k: round(v, 4) for k, v in times.items()}, flush=True)

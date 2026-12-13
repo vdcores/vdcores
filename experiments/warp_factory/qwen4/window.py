@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 
 from .cuda import Args, compile_cuda, flow_version, substitute, virtual_actions
-from .runtime import compile_graph
+from .runtime import compile_graph, key_stage
 
 PROJECTIONS = {
     "mv2048": (2048, 1),
@@ -52,9 +52,7 @@ def code(width, names):
         """
         for(int j=0;j<4;j++)a.get(10)[j*128+tid]=j==p%4?B(x):cache[j*128+tid];""",
     )
-    src = substitute(
-        src, "cache[(4 + p / 4) * 128 + col]", "a.get(11)[(4 + p / 4) * 128 + col]"
-    )
+    src = substitute(src, "cache[(4 + p / 4) * 128 + col]", "a.get(11)[(4 + p / 4) * 128 + col]")
     src += "\nstruct Window { Args values[" + str(width) + "]; };\n"
     src += f"#define WINDOW {width}\n" + Path(__file__).with_suffix(".cuh").read_text()
     for i, (name, serial, striped, share) in enumerate(names):
@@ -168,9 +166,7 @@ class Window:
             self.states.append((t, size))
             size += t.nbytes
         self.rows = (
-            states
-            if states is not None
-            else torch.empty(width + 1, size, device="cuda", dtype=torch.uint8)
+            states if states is not None else torch.empty(width + 1, size, device="cuda", dtype=torch.uint8)
         )
         if self.rows.size(0) <= width or self.rows.size(1) != size:
             raise ValueError("Invalid recurrent storage")
@@ -207,19 +203,16 @@ class Window:
         layout = layout or {}
         specs = []
         for c in calls:
-            order = any(t.data_ptr() in prev for t in c.operands) and c.name not in (
-                "group_scores",
-                "index4",
-                "index8",
-                "index16",
-                "index32",
+            order = (
+                any(t.data_ptr() in prev for t in c.operands)
+                and c.name != "group_scores"
+                and not key_stage(c)
             )
             if order and c.name not in ("conv", "delta", "ple_add", "pool"):
                 raise ValueError(c.name)
             copies = (
                 (share or {}).get(c.n, 1)
-                if c.name
-                in ("mv2048", "mv2048_stage", "mv4096x2", "mv4096_stage", "mv8192x8")
+                if c.name in ("mv2048", "mv2048_stage", "mv4096x2", "mv4096_stage", "mv8192x8")
                 else 1
             )
             name = c.name
@@ -239,9 +232,7 @@ class Window:
                         if not width % f:
                             variants.add((name, ordered, interleave, f))
                 elif name in ("history", "conv"):
-                    variants.update(
-                        (op, ordered, interleave, 1) for op in ("history", "conv")
-                    )
+                    variants.update((op, ordered, interleave, 1) for op in ("history", "conv"))
         mod, fn = library(width, tuple(sorted(variants)))
         launches = []
         sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -255,11 +246,14 @@ class Window:
                 if spec[0] not in PROJECTIONS or not c.n:
                     raise ValueError(f"No resident CTA for {spec} at {threads} threads, {regs} registers")
                 split = PROJECTIONS[spec[0]][1]
+
                 def active_blocks(w, ptr=fn[spec]):
                     return residency(mod, ptr, w * 32)[-1]
 
                 warps = fit_projection(c.n, split, threads // 32, active_blocks, sms)
-                self.resized.append(dict(pc=c.first, rows=c.n, registers=regs, before=threads // 32, after=warps))
+                self.resized.append(
+                    dict(pc=c.first, rows=c.n, registers=regs, before=threads // 32, after=warps)
+                )
                 grid = (c.n * split + warps - 1) // warps
                 threads = 32 * warps
             data = (Args * width)()
@@ -285,11 +279,11 @@ class Window:
 
         def launch():
             for spec, (f, blocks, threads, pdl, params, _) in zip(specs, launches, strict=True):
-                rc = mod.issue(
-                    f, blocks, threads, 0, pdl, params, m.stream.cuda_stream, None
-                )
+                rc = mod.issue(f, blocks, threads, 0, pdl, params, m.stream.cuda_stream, None)
                 if rc:
-                    raise RuntimeError(f"Window launch {spec} failed {rc} with {blocks} CTAs of {threads} threads")
+                    raise RuntimeError(
+                        f"Window launch {spec} failed {rc} with {blocks} CTAs of {threads} threads"
+                    )
             torch.argmax(self.logits, dim=1, out=self.output)
 
         m.reset([42])
@@ -316,9 +310,7 @@ class Window:
         p = self.model.pos
         if len(ids) != self.width or p + self.width > self.model.capacity:
             raise ValueError("Window outside cache")
-        self.model.state["history"][p + 2 : p + 2 + self.width].copy_(
-            torch.tensor(ids, dtype=torch.int)
-        )
+        self.model.state["history"][p + 2 : p + 2 + self.width].copy_(torch.tensor(ids, dtype=torch.int))
         torch.add(self.order, p, out=self.positions[:, 0])
         self.graph.replay()
         return self.output.tolist()
@@ -390,9 +382,7 @@ def placements():
     """Use only verified layouts measured with the active emitter."""
     from .tune import read
 
-    path = (
-        Path(__file__).resolve().parents[1] / "results/inst-qwen4-layout-h100.json.gz"
-    )
+    path = Path(__file__).resolve().parents[1] / "results/inst-qwen4-layout-h100.json.gz"
     if not path.is_file():
         return {}
     record = read(path)
@@ -408,9 +398,7 @@ def window_plan(model, width, policy, placement, states=None, search=False):
     share = {n: factor for n in (12352, 9216, 1281, 640, 2048, 260, 248320)}
     if "split_share" in placement:
         share[2048] = placement["split_share"]
-    win = Window(
-        model, width, opts, share=share, states=states, layout=placement, search=search
-    )
+    win = Window(model, width, opts, share=share, states=states, layout=placement, search=search)
     win.placement = placement
     return win
 
@@ -438,9 +426,7 @@ def verifier(model, policy, widths, reuse=None, *, direct=False):
         for k, t in model.state.items():
             if t.data_ptr() in slots and not k.endswith(".index_cache"):
                 off = slots[t.data_ptr()]
-                model.state[k] = model.buf[k] = (
-                    states[0, off : off + t.nbytes].view(t.dtype).view_as(t)
-                )
+                model.state[k] = model.buf[k] = states[0, off : off + t.nbytes].view(t.dtype).view_as(t)
         for w in result.values():
             w.states = [
                 (t, offset)
@@ -501,11 +487,7 @@ def decode(windows, lookup, count, confidence=0.7, stop=()):
             verified = window.verify(draft[:w])
             tokens = accept(draft[:w], verified)
             if stop:
-                tokens = tokens[
-                    : next(
-                        (i + 1 for i, t in enumerate(tokens) if t in stop), len(tokens)
-                    )
-                ]
+                tokens = tokens[: next((i + 1 for i, t in enumerate(tokens) if t in stop), len(tokens))]
             window.commit(tokens)
             parallel = True
         lookup.extend(tokens)

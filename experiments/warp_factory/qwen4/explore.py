@@ -13,7 +13,7 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import axes, replica, span, stripe, tiling
+from . import axes, movement, registers, replica, span, stripe, tiling
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -127,6 +127,9 @@ def choices(m, options, profile):
 
     sms = profile["sms"]
     yield from rebind(m, options, calls, costs, sms)
+    for layout in movement.proposals(m, calls, existing, costs):
+        kind = "write-team" if "writers" in next(iter(layout.values())) else "movement"
+        yield change(kind, layout)
     for layout in tiling.issuer_plans(m, calls, sms):
         yield change("issue", layout)
     for kind, changes, patch in tiling.proposals(m, calls, sms, max(map(int, profile["rows"]))):
@@ -175,7 +178,11 @@ def choices(m, options, profile):
             starts[axis].append(i)
     active = {}
     if options.get("flow"):
-        for call in compile_graph(m, options):
+        compiled = compile_graph(m, options)
+        slots = registers.groups(m, calls, existing, compiled)
+        for layout in registers.proposals(existing, slots, sms, costs):
+            yield change("registers", layout)
+        for call in compiled:
             active[call.first] = (
                 profile.get("resources", {}).get(f"{call.name}/{call.threads}", {}).get("active", 0)
             )
@@ -484,13 +491,30 @@ def choices(m, options, profile):
         live = max(int(n) for n in profile["rows"]) // 4
         if live > 512 and options.get("index_lanes"):
             tiles = (live + 511) // 512
-            for n in DOMAIN["mask_columns"]:
+            # Score ownership is independent of publication and scan shape.
+            # Start with enough live warps for one device wave. Keep the
+            # other shapes available after a stall or a changed partition.
+            if getattr(m, "reverse_index", False):
+                from itertools import product
+
+                for rows, lanes, threads in product((2, 4, 1), (8, 16, 4, 32), (128, 64, 256, 512)):
+                    yield field(
+                        "reuse-query", dict(index_rows=rows, index_lanes=lanes, index_threads=threads), score
+                    )
+            if live > options.get("direct_groups", 0):
+                for batch in sorted((1, 2, 4, 8, 16), key=lambda n: abs(tiles / n - sms)):
+                    yield field(
+                        "publish-pairs",
+                        dict(mask_pairs=not options.get("mask_pairs"), mask_tiles=batch),
+                        score,
+                    )
+            for n in () if options.get("mask_pairs") else DOMAIN["mask_columns"]:
                 if n != options.get("mask_columns", 0):
                     yield field("scan-columns", dict(mask_columns=n), score)
             for batch in sorted(
                 DOMAIN["mask_tiles"], key=lambda n: abs(tiles / max(1, n) - sms) if n else float("inf")
             ):
-                if batch != options.get("mask_tiles", 0):
+                if (batch or not options.get("mask_pairs")) and batch != options.get("mask_tiles", 0):
                     yield field("mask", dict(mask_tiles=batch), score)
         for lanes, workers, hist in (
             (4, 32, 132),

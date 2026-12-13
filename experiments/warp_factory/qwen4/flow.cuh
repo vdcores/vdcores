@@ -145,12 +145,29 @@ D uint4 restore_fragment(const packed_packet::Quartet &v, const uint4 *repairs, 
                       __byte_perm(d.y, hi1, 0x5140), __byte_perm(d.y, hi1, 0x7362));
 }
 
-template <int Parts, unsigned Base, bool Early, int Stage = 0>
+template <int Parts, unsigned Base, bool Early, int Stage = 0, int Span = 0, int Map = 0>
 D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
     // Two streams are independent of the incoming activation. Limit
     // their register lifetimes separately, including across a launch.
+    // Distribute the scalar tail separately from the producing matrix rows.
+    // Each Span-warp team owns Span/2 rows with four residual streams each.
+    constexpr int Rows = Span ? Span / 2 : 1;
+    int local = Span ? tid % (Rows * 64) : 0;
+    int base = Span ? warp / (2 * Rows) * Rows : 0;
+    int channel = Map == 0 ? local / Rows : Map == 1 ? local % 4 : (warp % 2) * 2 + lane;
+    int row = base + (Map == 0 ? local % Rows : Map == 1 ? local / 4 : warp / 2 % Rows);
+    int index = rank / 2 - warp / 2 + row + 2048 * channel;
+    bool take = Map == 2 ? lane < 2 : local < Rows * 4;
+    float old_value, factor;
     B h[4], coeff[4];
-    if constexpr (Stage) {
+    if constexpr (Span) {
+        if (take) {
+            if constexpr (Stage & 1)
+                old_value = float(a.get(3)[index]);
+            if constexpr (Stage & 2)
+                factor = float(a.get(4)[256 + channel]);
+        }
+    } else if constexpr (Stage) {
 #pragma unroll
         for (int r = 0; r < 4; r++) {
             if constexpr (Stage & 1)
@@ -184,6 +201,21 @@ D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
         __shared__ float partial[32];
         if (!lane)
             partial[warp] = x;
+        if constexpr (Span) {
+            if (Span == blockDim.x / 32)
+                __syncthreads();
+            else
+                asm volatile("bar.sync %0, %1;" ::"r"(warp / Span), "n"(Span * 32) : "memory");
+            if (take) {
+                float y = b(partial[2 * row] + partial[2 * row + 1]);
+                if constexpr (!(Stage & 1))
+                    old_value = float(a.get(3)[index]);
+                if constexpr (!(Stage & 2))
+                    factor = float(a.get(4)[256 + channel]);
+                a.get(3)[index] = B(old_value + b(y * factor));
+            }
+            return;
+        }
         __syncthreads();
         if (!lane && !(warp % 2)) {
             float out = partial[warp] + partial[warp + 1];

@@ -67,6 +67,24 @@ def changes(a, b):
     }
 
 
+def coordinates(config):
+    """Different launches can share an owner but need incompatible register limits."""
+    if "registers" not in config:
+        return config
+    result = config.copy()
+    limits = result.pop("registers")
+    result.update({("registers", p): v for p, v in limits.items()})
+    return result
+
+
+def patch_config(config, diff):
+    revised = revise(coordinates(config), diff)
+    limits = {k[1]: revised.pop(k) for k in list(revised) if isinstance(k, tuple)}
+    if limits:
+        revised["registers"] = limits
+    return revised
+
+
 def revise(old, diff):
     new = old.copy()
     for k, v in diff.items():
@@ -88,7 +106,7 @@ class Edit:
     def apply(self, plan):
         new = revise(plan["flow"], self.replace)
         for pc, delta in self.fields.items():
-            new[pc] = revise(new[pc], delta)
+            new[pc] = patch_config(new[pc], delta)
         return dict(revise(plan, self.options), flow=new)
 
     def compatible(self, other):
@@ -113,14 +131,18 @@ def edits(calls, plan, source, trials, points):
     if live.keys() != components(source, {}).keys():
         return
     for gain, before, after, better in pairs(trials, points):
-        # A private ballot layout is independent of the global launch graph.
-        # Transfer isolated evidence only on live index edges. The combined
-        # candidate still has to win a replay in the destination region.
+        # Retarget private score/reduction placements as a single edit.
+        # Preserve unrelated choices, including the destination grid size.
         delta = changes(before, after)
-        if delta.keys() == {"mask_columns"} and plan.get("index_lanes"):
-            threshold = max(512, plan.get("direct_groups", 0))
-            if max(points) // 4 > threshold and plan.get("mask_columns", 0) == before.get("mask_columns", 0):
-                yield Edit(gain, {}, {}, frozenset(), delta)
+        if delta and plan.get("index_lanes"):
+            for keys, threshold in (
+                ({"mask_columns", "mask_pairs", "mask_tiles"}, max(512, plan.get("direct_groups", 0))),
+                ({"index_lanes", "index_rows", "index_threads"}, 512),
+            ):
+                if delta.keys() <= keys and max(points) // 4 > threshold:
+                    patch = {k: v for k, v in delta.items() if plan.get(k, ABSENT) != v}
+                    if patch and all(plan.get(k, ABSENT) == before.get(k, ABSENT) for k in patch):
+                        yield Edit(gain, {}, {}, frozenset(), patch)
         if delta.keys() - {"flow"}:
             continue
         a, b = before["flow"], after["flow"]
@@ -152,6 +174,7 @@ def edits(calls, plan, source, trials, points):
 
             if not src or not here or ownership(src) != ownership(dst) or ownership(src) != ownership(here):
                 break
+            src, dst, here = map(coordinates, (src, dst, here))
             delta = changes(src, dst)
             # Transfer a field only when its measured starting value
             # still applies. A third value is a different experiment.
@@ -207,7 +230,7 @@ def focus_loads(calls, old, proposal, profile):
     groups = {}
     for pc, new in changes(original, trial).items():
         prev = original.get(pc, {})
-        if new is ABSENT or prev.get("link") != "contract" or new.get("link") != "contract":
+        if new is ABSENT or prev.get("link") != new.get("link"):
             continue
         hint = new.get("hint") or prev.get("hint")
         if not hint or hint["pc"] not in targets:

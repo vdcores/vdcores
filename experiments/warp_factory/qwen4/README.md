@@ -33,6 +33,9 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | A shared reduction feeds several independent dot products | Replicate the producer with each row tile, keep the local edge in shared memory and vary which subgroups can proceed independently | Repeated arithmetic and live weight registers versus launch and synchronization time |
 | Several tiles need the same rank key | Move key formation to the writer, distribute activation words across lanes and overlap them with rank selection | Local rank work versus global arrival cost, plus the tail from extra tiles |
 | A sparse gather leaves most readers idle | Transpose ballots to use more threads and reduce prior warp totals with an integer warp reduction | A full cache requires all mask columns. Time short and long inputs separately |
+| A later load can start during a neighboring fold | Vary placement around the acquire and shared-memory barrier, issuer lanes, target and byte budget | Earlier traffic can compete with demand loads |
+| Register use limits independent loads or causes spilling | Recompile each emitted launch with ceilings near the measured allocation and CTA residency changes. Combine independent limits within a cut | Local traffic, fewer active CTAs and slower overlap with the following grid |
+| Sparse candidates concentrate on a few workers | Compare ballot handoff with local compaction and parallel pair gather | Extra writes and scratch storage versus serial final gather |
 | Prefetch traffic competes with demand reads | Change issuer warp, CTA order, request size, SM parity and encoded target | Cache pressure, missing stripes and redundant requests versus latency hidden |
 | Computation in one lane serializes several independent terms | Split the terms between warps and reconstruct the ordered FP32 fold. Change the distribution of contiguous terms and which values stay in registers. | More shared traffic, register pressure and incomplete rows at the CTA boundary. |
 | A pointwise consumer reads separated pairs of producer rows | Co-locate each pair and complete the gate in the producing CTA. Move the second branch ahead of the next dependency wait when it becomes independent. | Eliding a global output needs exclusive readers. Atomic arrivals and private rank calculations have different costs. |
@@ -58,6 +61,61 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the movement and register searches
+
+Use the environment above, a causal prefix bank and fresh output filenames. Start at the [preceding placement](../results/inst-qwen4-prefetch-h100.json.gz). Keep a copy of the first plateau before restarting. Register controls use that copy, and the second search starts from the winners after restart. A new search can promote a different set of placements. Regenerate controls after emitter changes. The script checks the checkpoint, emitter and sample completeness before transferring evidence.
+
+```bash
+out="$PWD/.agentlog/qwen4-full"
+results="$PWD/experiments/warp_factory/results"
+parent="$results/inst-qwen4-prefetch-h100.json.gz"
+common=(--model "$model" --prefix-bank "$out/bank")
+control=(python tests/script/warp_qwen4_connections.py "${common[@]}")
+trace=(python tests/script/warp_qwen4_signals.py "${common[@]}")
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" --exchange)
+
+na run "${control[@]}" --parent "$parent" --movement --seed 54203 --output "$out/movement.json.gz"
+na run "${trace[@]}" --trials "$out/movement.json.gz" --output "$out/movement-traces.json.gz" \
+    --arms before-sync slot-0 slot-2 size-12 one-warp late-warps logical writers joint \
+    rows-8-2 pairs-4 combined stream published cyclic queue queues
+move=("${search[@]}" --parent "$parent" --warm "$parent" --trials "$out/movement.json.gz" \
+    --probe movement --epochs 16 --seed 130793 --width 16 --output "$out/move-search.json.gz")
+na run "${move[@]}"
+cp "$out/move-search.json.gz" "$out/move-first.json.gz"
+na run "${move[@]}" --resume --extend
+
+na run "${control[@]}" --parent "$out/move-first.json.gz" --registers --seed 94183 \
+    --output "$out/registers.json.gz"
+na run "${trace[@]}" --trials "$out/registers.json.gz" --output "$out/register-traces.json.gz" \
+    --arms group-0 group-2 group-6 pc18-r40 pc18-r64 pc18-r80 pc34-r64 pc34-r72 \
+    pc54-r64 pc54-r72 pc54-r80 pc64-r40 pc64-r64 pc3496-r72
+parent="$out/move-search.json.gz"
+train=("${search[@]}" --parent "$parent" --warm "$parent" --trials "$out/registers.json.gz" \
+    --probe registers --epochs 28 --seed 215771 --width 12 --output "$out/flow.json.gz")
+na run "${train[@]}"
+cp "$out/flow.json.gz" "$out/reg-first.json.gz"
+na run "${train[@]}" --resume --extend
+na run "${control[@]}" --parent "$out/reg-first.json.gz" --queue-costs --seed 262321 \
+    --output "$out/queue-costs.json.gz"
+na run "${trace[@]}" --trials "$out/queue-costs.json.gz" --output "$out/queue-traces.json.gz" \
+    --arms stream published static-132 static-264 static-396 static-512 \
+    w264-q1-p0 w264-q1-p1 w264-q1-p2 w264-q8-p0 w264-q8-p1 w264-q8-p2 \
+    w264-q32-p0 w264-q32-p1 w264-q32-p2 w512-q8-p1 w512-q8-p2
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" --policy "$out/flow.json.gz" \
+    --output "$out/exposure.json.gz"
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --seed 28297 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+python -m qwen4.flow_report --queues --timeline "$out/flow.json.gz" "$out/registers.json.gz"
+```
+
+`--queue-costs` reprices a full grid of 512 independent column tiles and one probability job. A label such as `w264-q8-p1` uses 264 workers, eight queues and one offline wave of 264 jobs. Compare against `static-264` to isolate the additional cost of the runtime loop. With two waves all work is assigned statically and each worker still makes a terminal claim. Worker counts in the trace command assume 132 SMs.
+
+The trace programs require the same physical device as their controls. Register arm labels give the first instruction address of a set of identical launches and the requested register ceiling. Check the report's `arms` if a new placement changes these addresses. The measured `resources` list the actual register count, local bytes, shared bytes, active CTAs per SM and every affected entry point. Use `states[].stop` and the promotions on each side of `isolate_from` to distinguish an exhausted round budget from two plateaus. Resume a budget stop without `--extend` and raise `--epochs`.
+
+`movement.gaps` walks the placement in execution order and can wrap to the next token. Only immutable inputs can be moved ahead by this path. Entry and tail sites work on generated launches. The replicated update also exposes three internal issue points. Each load stream can cover multiple stripes across warps. A prefetch remains advisory and cannot replace an acquire or a required data load. The independent `writers` field sets the number of warps sharing an output fold. The writer mapping must preserve complete two-warp rows.
+
+`index_rows` controls how many independent score rows reuse each query fragment. The live key count comes from the device position. `mask_pairs` changes the handoff from warp ballots to ordered score and ID pairs. Both plans elect the last CTA with a device counter. The pairs reserve a complete 512-record slice per tile, then distribute gather work by inverting the prefix count. Exact threshold selection and ties use the same order on both paths. The dense path still omits this work while the live group count stays at most 512.
 
 ### Reproduce warp placement and cross-cut prefetch
 

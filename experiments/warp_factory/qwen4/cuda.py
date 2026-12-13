@@ -189,6 +189,8 @@ def flow_version():
             "axes.cuh",
             "axes.py",
             "tiling.py",
+            "movement.py",
+            "registers.py",
             "stripe.py",
             "stripe.cuh",
             "program.py",
