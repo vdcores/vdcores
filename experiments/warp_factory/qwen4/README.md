@@ -2,6 +2,8 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM.
+
 ## Reproduce
 
 From the repository root, use the CUDA 13 environment with PyTorch, safetensors, tokenizers and the WarpFactory dependencies. Put the full checkpoint including `tokenizer-compat/tokenizer.json` in `$model`. On the shared host the verified copy is `$HOME/.cache/huggingface/Qwen4-FP8-ms`.
@@ -18,11 +20,58 @@ na run python app/python/warp_factory/generate_qwen4.py --model "$model" \
     --prompt "The capital of France is" --max-new-tokens 33 --ignore-eos
 ```
 
-The demo takes raw text. It preallocates enough positions for this request or accepts `--capacity` through 131072. It prefills sequentially with the same graph. The timer starts after the prompt produces the first output. The fixed-count path has no host token reads inside the timed loop. Omit `--ignore-eos` to check the end-of-turn and end-of-text IDs on the host each step. Pass `--split` to use the control. A larger cache than 2051 positions includes index maintenance from the first token.
+The demo takes raw text. It preallocates enough positions for this request or accepts `--capacity` through 1,048,576. It prefills sequentially by default. With `--verify-window 8` it evaluates eight known prompt positions together where possible and finishes the remainder sequentially. The timer starts after the prompt produces the first output. The ordinary fixed-count path has no host token reads inside the timed loop. Omit `--ignore-eos` to check the end-of-turn and end-of-text IDs on the host each step. Pass `--split` to use the control. A larger cache than 2051 positions includes index maintenance from the first token.
 
-## Optimize to a measured plateau
+## Full-window scheduling
 
-The demo defaults to [the qualified policy](../results/inst-qwen4-converged-h100.json.gz). The previous [246-schedule search](../results/inst-qwen4-fp8-h100.json.gz) supplies a common parent. Reproduce the two passes and fresh validation from the repository root using the environment above.
+The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs one position at a time. A short request reserves at least 2052 physical rows for this policy so that its program counters refer to the same indexed SSA at every length. Application limits still apply. Cached positions below 2051 maintain the compressed keys needed after the transition. A graph whose entire interval is dense can omit selection.
+
+`--verify-window 8` enables a separate greedy decoder. It proposes continuations of suffixes up to eight tokens long from the latest 4096 IDs. A single-token match needs two previous occurrences. At low confidence the decoder calls the ordinary graph. A wider run computes exact model outputs for the proposed positions, including the known first input. It accepts matching drafts and one model prediction, then commits the recurrent state at that position. The emitter shares immutable weight packets among positions, versions recurrent writes and redistributes independent tiles across CTAs. An independent position can read the most recent writer of each convolution slot directly. True recurrent updates stay in order. The protected cache prefix remains unchanged. Later appends replace rejected tail rows before any read. Host proposal, verification, rejection and commit are in the decode time. Report this as time per **emitted** token. It depends on the data and can exceed ordinary latency.
+
+| Measured signal | Search action | Cost to check |
+|---|---|---|
+| A successor consumes disjoint row intervals | Split the SSA ranges at reader endpoints. Move slack between earliest and latest legal issue. Place independent jobs on any warp of a common CTA. | Extra traffic, partial CTAs, pressure on the longest path |
+| A short projection leaves resident slots free | Try private loads, shared asynchronous loads with partial or disjoint warp teams, and double buffering. | Shared storage, named barriers, lost residency |
+| A weight packet has no preceding dynamic writer | Advance a register load or issue a bounded L2 hint from earlier work, including the prior token. | Register lifetime, cache pollution, duplicate SM hints |
+| A successor is ready before a whole grid finishes | Publish per-tile arrivals and let the final producer run the consumer. Also test PDL and independent launches. | Fan-in, counter traffic and launch overlap |
+| Successive phases have different job counts | Compare static assignment, cooperative barriers, atomic rendezvous, and one or several striped queues with variable ticket size. | Cooperative grid limit, queue contention and drain time |
+| Sparse selection scales with unused capacity | Score live keys. Search lane width, grid and histogram geometry. Refine the winning bin with two 9-bit passes where possible. | The overflow path preserves exact top-512 order and ties |
+| Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
+
+The adapters in `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the full-window pass
+
+Use the repository-root setup above. Keep the temporary causal prefix bank outside source control. The full bank takes about 23 GiB beyond the checkpoint and can be resumed. The optional teacher-forced window reads known prompt IDs on the GPU. Omit `--window 8` for single-position prefill.
+
+```bash
+out="$PWD/.agentlog/qwen4-full"
+results="$PWD/experiments/warp_factory/results"
+mkdir -p "$out"
+python tests/script/warp_qwen4_flow_check.py
+na run python tests/script/warp_qwen4_flow_check.py --gpu
+na run python tests/script/warp_qwen4_prefixes.py --model "$model" --output "$out/bank" --window 8
+na run python tests/script/warp_qwen4_flow.py --model "$model" --prefix-bank "$out/bank" \
+    --warm "$results/inst-qwen4-staged-h100.json.gz" --seed 80371 --width 18 --epochs 16 \
+    --output "$out/flow.json.gz"
+python -m qwen4.flow_report "$out/flow.json.gz"
+na run python tests/script/warp_qwen4_layout.py --model "$model" --prefix-bank "$out/bank" \
+    --parent "$results/inst-qwen4-staged-h100.json.gz" --output "$out/layout.json.gz"
+na run python tests/script/warp_qwen4_window_check.py --model "$model" --prefix-bank "$out/bank" \
+    --policy "$out/flow.json.gz"
+na run python tests/script/warp_qwen4_windows.py --model "$model" --prefix-bank "$out/bank" \
+    --parent "$out/flow.json.gz" --output "$out/windows.json.gz"
+```
+
+The single-position search uses CUPTI on the current best graph, shuffles full decode trials, combines parents and confirms improvements on longer paired runs. A promotion requires a 0.15% gain by both aggregate tests, at least two thirds of paired rounds faster, and no sampled length with a median regression of 1% or more. Three misses stop a region. A budget stop is recorded separately. Use `--through 262144` while preparing longer prefixes. Repeat the same invocation with `--resume` and remove `--through` once all snapshots exist. Add `--extend` to open a fresh pass over untested candidates. `--warm` transfers only schedules across code versions. Final qualification checks every logit on 16 serial steps against the original policy.
+
+The [cross-position layout search](../results/inst-qwen4-layout-h100.json.gz) compares warp counts, reuse factors and independent reads of the latest history slots separately at widths 2, 3, 4, 6 and 8. Every screen compares logits to sequential execution. Its unit is the full graph replay, including rejected positions, before draft and commit overhead. It confirms the best two neighbors on fresh paired trials, then tests the isolated winner against the original graph. The application uses the checked-in layout when its emitter hash matches. Use `--resume` to continue from the last completed width. To evaluate a new layout, save the current archive and put the new report at `$results/inst-qwen4-layout-h100.json.gz` before running `warp_qwen4_window_check.py` and the comparison.
+
+The [discovery trials](../results/inst-qwen4-discovery-h100.json.gz), [transfer trials](../results/inst-qwen4-transfer-h100.json.gz), [first full sweep](../results/inst-qwen4-staged-h100.json.gz) and [window pilot](../results/inst-qwen4-windows-h100.json.gz) include unsuccessful choices. These runs used earlier emitter versions. They are evidence for finding candidates. Use the final policy for deployment.
+
+## Earlier single-position search
+
+The earlier [qualified policy](../results/inst-qwen4-converged-h100.json.gz) is the full-window control. The previous [246-schedule search](../results/inst-qwen4-fp8-h100.json.gz) supplies a common parent. Reproduce the two passes and fresh validation from the repository root using the environment above.
 
 ```bash
 out="$PWD/.agentlog/qwen4-convergence"
@@ -73,7 +122,7 @@ Omit the copy, `--resume` and `--reprofile` to start from an instrumented split 
 | A recurrent update blocks gate normalization | Issue independent gate reads and sigmoid before the PDL wait. Also test early normalization weights or E4M3 down-projection tiles | Concurrent residency and longer register lifetimes |
 | A late launch has spare bandwidth | Issue first-layer weight hints from the preceding vocabulary projection by CTA or sampled SM | Duplicate or missing hints and contention with logits. CUDA retains physical SM ownership |
 
-Each routed dot uses four E4M3 m16n8k32 instructions per 128-wide block. The token column is replicated to fit the MMA operand. One activation scale per 128 columns and one weight scale per 128 by 128 tile are applied before the ordered FP32 reduction. The recurrent path uses the FlashInfer value-major state layout. The indexed path pools complete groups of four, scores normalized rotated keys, selects 512 groups, and appends up to three tail tokens. The new single-CTA selector ranks nonnegative scores one byte at a time and compacts larger scores before threshold ties, in index order within each group. It exits early if all groups fit. At capacities above 32771 the graph falls back to PyTorch top-k. PyTorch also supplies the final argmax.
+Each routed dot uses four E4M3 m16n8k32 instructions per 128-wide block. The token column is replicated to fit the MMA operand. One activation scale per 128 columns and one weight scale per 128 by 128 tile are applied before the ordered FP32 reduction. The recurrent path uses the FlashInfer value-major state layout. The indexed path pools complete groups of four, scores normalized rotated keys, selects 512 groups, and appends up to three tail tokens. The earlier single-CTA selector ranks nonnegative scores one byte at a time and compacts larger scores before threshold ties, in index order within each group. It exits early if all groups fit. The earlier control falls back to PyTorch top-k at capacities above 32771. The full-window policy instead uses the live-key selector in `index.cuh` through the context limit. PyTorch also supplies the final argmax.
 
 `observe.py` uses WarpFactory's CUPTI timeline. Individual durations can overlap. `placement.py` uses measured register counts, shared memory and device limits to propose widths by matrix dimensions. The compiler checks actual CUDA occupancy before graph capture. `tune.py` combines cost-weighted mutation with crossover between context leaders and larger mutations after plateaus. `validate.py` fits context intervals with a switch penalty, compares matched prefetch and width controls, then retimes on independent prefixes.
 
@@ -97,3 +146,35 @@ python -m qwen4.compare --warp "$out/warp.json" --vllm "$out/device.json" \
 The benchmark supplies identical tokenized prompts with batch one, 8448 positions, BF16 KV, greedy decoding, no speculative head and no prefix caching. Each request generates 65 IDs, measuring 64 decode steps after prefill and the first ID. Take the median of seven runs after one warmup per length. WarpFactory restores a post-prefill snapshot outside the timer and measures synchronized wall time through the final token transfer. vLLM uses the engine's first-to-last token timestamps. The join checks the GPU UUID, model index, prompt hashes and interval. Pass `--policy "$out/qualified.json.gz"` to the WarpFactory command to compare a freshly tuned policy.
 
 [Recorded samples and generated IDs](../results/inst-qwen4-vllm-h100.json.gz) include the CPU and GPU n-gram placements. vLLM used asynchronous scheduling, FULL_AND_PIECEWISE graphs, FlashInfer autotuning and the default TritonExperts MoE configuration. It logged a missing H100 preset for 256 experts and width 512. Each engine follows its own greedy sequence, so the results measure latency with potentially different expert routes. See the [results and accuracy limitations](../../../agents/knowledge/warp-factory.md#qwen4-fp8-on-sm90a).
+
+### Matched full-window and ordinary-text runs
+
+Use the same vLLM environment above. Keep the policy and the bank from the full-window procedure. The loop compares the two engines both in single-position mode and with up to seven proposals. The separate CPU-offload baseline measures the learned n-gram embedding placement, which is independent of speculative n-gram proposals.
+
+```bash
+export model out vpython
+na run bash -eu <<'RUN'
+bench=tests/script/warp_qwen4_compare.py
+export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4
+base=(--model "$model" --capacity 1048576 --rounds 3 --steps 64)
+sweep=(--lengths 16 256 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 786432 1048511)
+text=(--text-prompts experiments/warp_factory/qwen4/holdout.json)
+for n in 0 7; do
+  "$vpython" "$bench" --engine vllm "${base[@]}" "${sweep[@]}" --gpu-memory-utilization .99 \
+      --ngram "$n" --output "$out/v$n.json"
+  "$vpython" "$bench" --engine vllm "${base[@]}" "${text[@]}" --gpu-memory-utilization .99 \
+      --ngram "$n" --output "$out/text-v$n.json"
+  python "$bench" --engine warp "${base[@]}" "${sweep[@]}" --prefix-bank "$out/bank" \
+      --policy "$out/flow.json.gz" --ngram "$n" --output "$out/w$n.json"
+  python "$bench" --engine warp "${base[@]}" "${text[@]}" --policy "$out/flow.json.gz" \
+      --ngram "$n" --output "$out/text-w$n.json"
+done
+"$vpython" "$bench" --engine vllm "${base[@]}" "${sweep[@]}" --cpu-offload --output "$out/offload.json"
+RUN
+python -m qwen4.compare --warp "$out/w0.json" --vllm "$out/v0.json" --offload "$out/offload.json" \
+    --warp-window "$out/w7.json" --vllm-window "$out/v7.json" --output "$out/full.json.gz"
+python -m qwen4.compare --warp "$out/text-w0.json" --vllm "$out/text-v0.json" \
+    --warp-window "$out/text-w7.json" --vllm-window "$out/text-v7.json" --output "$out/holdout.json.gz"
+```
+
+The benchmark excludes prefix work and the first generated ID. WarpFactory uses synchronized wall time including output transfer. vLLM reports engine first-to-last token time. Each row is the median of three 64-output intervals after warmup. The matched comparisons are `vllm` and `verified`. The diagnostic `verified_vs_direct` changes both engine and decoding method. Inspect the per-trial acceptance trace in `warp_window.results[].samples[].commits`. Each pair gives the number of positions evaluated and outputs committed. Repeated records favor suffix matching. The separate [five text prompts](holdout.json) include prose, code, arithmetic and Chinese.

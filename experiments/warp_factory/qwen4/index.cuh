@@ -1,0 +1,299 @@
+// Hierarchical sparse-index selection. Scores are nonnegative FP32.
+// The high-byte histogram only discards groups strictly below the kth bin.
+// Keep the exact threshold and order of ties in the final pass.
+#include <cuda/atomic>
+
+D int coarse(U u) { return max(0, min(511, int(u >> 18) - 119 * 32)); }
+D int inclusive(int x) {
+#pragma unroll
+    for (int i = 1; i < 32; i *= 2) {
+        int v = __shfl_up_sync(~0u, x, i);
+        if (lane >= i)
+            x += v;
+    }
+    return x;
+}
+
+template <int W> D void read_band(float (&dst)[W], const B *src) {
+    using V = typename std::conditional<
+        W == 1, B,
+        typename std::conditional<W == 2, U,
+                                  typename std::conditional<W == 4, uint2, uint4>::type>::type>::type;
+    V packet = *reinterpret_cast<const V *>(src);
+#pragma unroll
+    for (int j = 0; j < W; ++j)
+        dst[j] = float(reinterpret_cast<B *>(&packet)[j]);
+}
+
+template <int Width> D void issue_scores(Args a) {
+    constexpr int W = 32 / Width;
+    int total = (*a.get<int>(2) + 1) / 4;
+    if (total <= 512)
+        return;
+    const B *q = a.get(0);
+    auto cache = a.get(1) + 512;
+    for (int i = idx / Width; i < total; i += gridDim.x * nt / Width) {
+        int pos = (lane % Width) * W;
+        U mask = unsigned(0xffffffffu >> (32 - Width)) << (lane / Width * Width);
+        float key[4][W];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            read_band<W>(key[j], cache + 128 * i + j * 32 + pos);
+        float score = 0;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float r[W] = {};
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float query[W];
+                read_band<W>(query, q + 128 * h + j * 32 + pos);
+#pragma unroll
+                for (int e = 0; e < W; e++)
+                    r[e] += query[e] * key[j][e];
+            }
+#pragma unroll
+            for (int d = Width / 2; d > 0; d /= 2)
+#pragma unroll
+                for (int e = 0; e < W; e++)
+                    r[e] += __shfl_xor_sync(mask, r[e], d, Width);
+#pragma unroll
+            for (int d = W / 2; d > 0; d /= 2)
+#pragma unroll
+                for (int e = 0; e < d; e++)
+                    r[e] += r[e + d];
+            score += fmaxf(0.f, r[0]);
+        }
+        if (!(lane % Width)) {
+            score *= 0.08838834765f;
+            a.get<float>(3)[i] = score;
+            if (!a.flags && total > a.s)
+                atomicAdd(a.get<int>(4) + coarse(__float_as_uint(score)), 1);
+        }
+    }
+}
+KERNEL(index4) { issue_scores<4>(a); }
+KERNEL(index8) { issue_scores<8>(a); }
+KERNEL(index16) { issue_scores<16>(a); }
+KERNEL(index32) { issue_scores<32>(a); }
+
+D int block_prefix(int v) {
+    __shared__ int totals[16];
+    int x = inclusive(v);
+    if (lane == 31)
+        totals[warp] = x;
+    __syncthreads();
+    int t = inclusive(lane < 16 ? totals[lane] : 0);
+    int prior = __shfl_sync(~0u, t, max(0, warp - 1));
+    __syncthreads();
+    return x + (warp ? prior : 0);
+}
+
+// The overflow path handles arbitrary distributions, including all-equal
+// inputs. It never truncates a histogram bin, even at maximum capacity.
+D void overflow_select(const U *score, int n, int *out) {
+    __shared__ int counts[256];
+    __shared__ U key;
+    __shared__ int rank;
+    if (!tid) {
+        key = 0;
+        rank = 512;
+    }
+    __syncthreads();
+    U mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256)
+            counts[tid] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += 512) {
+            U x = score[i];
+            if ((x & mask) == key)
+                atomicAdd(counts + ((x >> shift) & 255), 1);
+        }
+        __syncthreads();
+        int v = tid < 256 ? counts[255 - tid] : 0;
+        int s = block_prefix(v);
+        bool pick = s >= rank && s - v < rank;
+        __syncthreads();
+        if (pick) {
+            rank -= s - v;
+            key |= U(255 - tid) << shift;
+        }
+        __syncthreads();
+        mask |= 255u << shift;
+    }
+    int greater = 0, equal = 512 - rank;
+    for (int i = 0; i < n; i += 512) {
+        int j = i + tid;
+        U x = j < n ? score[j] : 0;
+        int v = j >= n ? 0 : x > key ? 1 : x == key ? 65536 : 0;
+        int s = block_prefix(v);
+        int dst = x > key ? greater + (s & 65535) - 1 : equal + (s >> 16) - 1;
+        if (v && dst < 512)
+            out[dst] = j;
+        __shared__ int count;
+        if (tid == 511)
+            count = s;
+        __syncthreads();
+        greater += count & 65535;
+        equal += count >> 16;
+        __syncthreads();
+        if (greater == 512 - rank && equal >= 512)
+            break;
+    }
+}
+
+KERNEL(select_live) {
+    int n = (*a.get<int>(1) + 1) / 4;
+    int blocks = (n + 511) / 512;
+    if (n <= 512 || cta >= blocks)
+        return;
+    if (n <= a.s) {
+        if (!cta) {
+            if (n <= 1024)
+                compact_groups<2>(a);
+            else if (n <= 2048)
+                compact_groups<4>(a);
+            else if (n <= 4096)
+                compact_groups<8>(a);
+            else
+                compact_groups<16>(a);
+        }
+        return;
+    }
+    auto scratch = a.get<int>(3);
+    auto score = a.get<U>(0);
+    int c = scratch[511 - tid];
+    int s = block_prefix(c);
+    __shared__ int cut, missing;
+    if (s >= 512 && s - c < 512) {
+        cut = 511 - tid;
+        missing = 512 - s + c;
+    }
+    __syncthreads();
+    int i = cta * 512 + tid;
+    U mask = __ballot_sync(~0u, i < n && coarse(score[i]) >= cut);
+    if (!lane)
+        scratch[1024 + warp * 512 + cta] = mask;
+    __shared__ int last;
+    __syncthreads();
+    if (!tid) {
+        cuda::atomic_ref<int, cuda::thread_scope_device> done(scratch[512]);
+        last = done.fetch_add(1, cuda::memory_order_acq_rel) + 1 == blocks;
+    }
+    __syncthreads();
+    if (!last)
+        return;
+    scratch[tid] = 0;
+    if (!tid)
+        scratch[512] = 0;
+    U masks[16];
+    int hits = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        masks[j] = tid < blocks ? U(scratch[1024 + j * 512 + tid]) : 0;
+        hits += __popc(masks[j]);
+    }
+    int end = block_prefix(hits);
+    __shared__ int len, position;
+    __shared__ int ids[1024], chosen[512];
+    __shared__ U keys[1024];
+    if (tid == 511) {
+        len = end;
+        position = 4 * end - 1;
+    }
+    __syncthreads();
+    if (len > 1024) {
+        overflow_select(score, n, a.get<int>(2));
+        return;
+    }
+    if (hits) {
+        int dst = end - hits;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            U bits = masks[j];
+            while (bits) {
+                ids[dst++] = tid * 512 + 32 * j + __ffs(bits) - 1;
+                bits &= bits - 1;
+            }
+        }
+    }
+    __syncthreads();
+    // Gather is stable in physical group order. The live list contains
+    // every possible winner, including all ties at the boundary.
+    if (len == 512) {
+        // compact_groups skips the all-live case. Include a low sentinel.
+        if (!tid) {
+            position = 4 * 513 - 1;
+            keys[512] = 0;
+        }
+    }
+    for (int j = tid; j < len; j += 512)
+        keys[j] = score[ids[j]];
+    __syncthreads();
+
+    // The unclamped bin fixes the high bits of the winning key. Only
+    // its low 18 bits remain. Two 9-bit passes suffice. Compact all
+    // scores above the exact key in input order, followed by ties.
+    if (cut > 0 && cut < 511) {
+        __shared__ U key;
+        if (!tid)
+            key = U(cut + 119 * 32) << 18;
+        __syncthreads();
+        U val[2] = {keys[tid], tid + 512 < len ? keys[tid + 512] : 0};
+        for (int shift = 9; shift >= 0; shift -= 9) {
+            chosen[tid] = 0;
+            __syncthreads();
+            for (int j = 0; j < 2; j++)
+                if ((val[j] >> (shift + 9)) == (key >> (shift + 9)))
+                    atomicAdd(chosen + ((val[j] >> shift) & 511), 1);
+            __syncthreads();
+            int v = chosen[511 - tid];
+            int rank = block_prefix(v);
+            bool pick = rank >= missing && rank - v < missing;
+            __syncthreads();
+            if (pick) {
+                key |= U(511 - tid) << shift;
+                missing -= rank - v;
+            }
+            __syncthreads();
+        }
+        int base = 512 - missing, offset = 0;
+        __shared__ int count;
+        for (int j = 0; j < 2; j++) {
+            int v = val[j] > key ? 1 : val[j] == key ? 65536 : 0;
+            int rank = block_prefix(v);
+            if (!j && tid == 511)
+                count = rank;
+            __syncthreads();
+            rank += offset;
+            int dst = val[j] > key ? (rank & 65535) - 1 : base + (rank >> 16) - 1;
+            if (v && dst < 512)
+                a.get<int>(2)[dst] = ids[j * 512 + tid];
+            offset = count;
+        }
+        return;
+    }
+    Args b = a;
+    b.p[0] = keys;
+    b.p[1] = &position;
+    b.p[2] = chosen;
+    compact_groups<2>(b);
+    __syncthreads();
+    a.get<int>(2)[tid] = ids[chosen[tid]];
+}
+
+KERNEL(histogram) {
+    int n = (*a.get<int>(1) + 1) / 4;
+    if (n <= max(512, a.s))
+        return;
+    __shared__ int h[512];
+    h[tid] = 0;
+    __syncthreads();
+    for (int i = idx; i < n; i += gridDim.x * nt) {
+        int bucket = coarse(a.get<U>(0)[i]);
+        atomicAdd(h + bucket, 1);
+    }
+    __syncthreads();
+    if (h[tid])
+        atomicAdd(a.get<int>(2) + tid, h[tid]);
+}

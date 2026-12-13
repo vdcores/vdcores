@@ -38,7 +38,18 @@ def prompts(model, lengths):
 def engine_vllm(args, report):
     import vllm
 
+    spec = (
+        dict(
+            method="ngram",
+            num_speculative_tokens=args.ngram,
+            prompt_lookup_min=1,
+            prompt_lookup_max=8,
+        )
+        if args.ngram
+        else None
+    )
     llm = vllm.LLM(
+        speculative_config=spec,
         model=str(args.model),
         dtype="bfloat16",
         max_model_len=args.capacity,
@@ -49,13 +60,15 @@ def engine_vllm(args, report):
         enable_prefix_caching=False,
         disable_log_stats=False,
         engram_config={"cpu_offload": args.cpu_offload},
-        gpu_memory_utilization=0.94,
+        gpu_memory_utilization=args.gpu_memory_utilization,
     )
     cfg = llm.llm_engine.vllm_config
     report.update(
         version=vllm.__version__,
+        gpu_memory_utilization=args.gpu_memory_utilization,
         autotune=cfg.kernel_config.enable_flashinfer_autotune,
         speculative=cfg.speculative_config is not None,
+        ngram=args.ngram,
         graph=str(cfg.compilation_config.cudagraph_mode),
         async_scheduling=cfg.scheduler_config.async_scheduling,
         kv_cache=cfg.cache_config.cache_dtype,
@@ -64,11 +77,15 @@ def engine_vllm(args, report):
         quantization=cfg.model_config.quantization,
         timing="engine first-to-last token timestamps",
     )
-    params = vllm.SamplingParams(temperature=0, max_tokens=args.steps + 1, ignore_eos=True, detokenize=False)
+    params = vllm.SamplingParams(
+        temperature=0, max_tokens=args.steps + 1, ignore_eos=True, detokenize=False
+    )
 
     def run(ids):
         def sample():
-            (output,) = llm.generate([{"prompt_token_ids": ids}], params, use_tqdm=False)
+            (output,) = llm.generate(
+                [{"prompt_token_ids": ids}], params, use_tqdm=False
+            )
             m = output.metrics
             if (
                 m.num_generation_tokens != args.steps + 1
@@ -87,6 +104,8 @@ def engine_vllm(args, report):
 
 def engine_warp(args, report):
     sys.path.insert(0, str(FACTORY))
+    from qwen4.cuda import flow_version
+    from qwen4.prefix import Rewind, restore
     from qwen4.runtime import Decoder
     from qwen4.weights import load
 
@@ -94,38 +113,89 @@ def engine_warp(args, report):
         r = json.load(f)
     if r["checkpoint"] != report["checkpoint"]:
         raise ValueError("Checkpoint mismatch")
+    if r.get("config", {}).get("backend", flow_version()) != flow_version():
+        raise ValueError("Changed flow code since qualification")
     policy = r["validation"]["policy"]
     torch.set_num_threads(4)
-    model = Decoder(load(args.model), args.capacity)
+    w = load(args.model)
+    torch.cuda.empty_cache()
+    model = Decoder(
+        w, max(args.capacity, 2052) if policy[0][1].get("flow") else args.capacity
+    )
+    if args.ngram:
+        from qwen4.window import decode, options_for_window, proposal, verifier
+
+        options = options_for_window(policy)
+        widths = [w for w in (1, 2, 3, 4, 6, 8) if w <= args.ngram + 1]
+        windows = verifier(model, options, widths, direct=True)
+        report["placements"] = {k: v.placement for k, v in windows.items() if v}
+        report.update(
+            windows=widths,
+            window_options={k: v for k, v in options.items() if k != "flow"},
+        )
     model.install(policy)
     if r["validation"].get("implementation", model.lib.version) != model.lib.version:
         raise ValueError("Changed library since qualification")
     report.update(
         policy=policy,
         implementation=model.lib.version,
+        backend=flow_version(),
+        speculative=bool(args.ngram),
+        ngram=args.ngram,
         kv_cache="bfloat16",
         cpu_offload=False,
         timing="synchronized decode wall time including final ID transfer",
     )
     begin, end = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
 
+    cursor = 0
+    report["preparation"] = "causal snapshots" if args.prefix_bank else "inline prefill"
+
     def run(ids):
-        model.reset(ids)
-        first = model.run(len(ids))[-1:].tolist()
-        snap = {k: t.clone() for k, t in model.state.items()}
+        nonlocal cursor
+        if args.prefix_bank:
+            first = [
+                restore(model, args.prefix_bank, ids, report["checkpoint"], cursor)
+            ]
+            cursor = len(ids)
+        else:
+            model.reset(ids)
+            first = model.run(len(ids))[-1:].tolist()
+        snap = Rewind(model)
+        if args.ngram:
+            reference = model.run(args.steps).tolist()
 
         def sample():
-            for k, t in snap.items():
-                model.state[k].copy_(t)
-            model.pos = len(ids)
+            snap.rewind(model)
+            if args.ngram:
+                windows[max(windows)].reset()
+                lookup, confidence = proposal(ids, first)
             torch.cuda.synchronize()
             start = time.perf_counter()
             begin.record()
-            out = model.run(args.steps)
-            end.record()
-            tokens = out.tolist()
+            if args.ngram:
+                tokens, commits = decode(windows, lookup, args.steps, confidence)
+                end.record()
+                end.synchronize()
+            else:
+                out = model.run(args.steps)
+                end.record()
+                tokens = out.tolist()
             elapsed = (time.perf_counter() - start) * 1000
+            if args.ngram and tokens != reference:
+                raise AssertionError("Window changed greedy sequence")
             return first + tokens, {
+                **(
+                    dict(
+                        commits=commits,
+                        exact_serial=True,
+                        confidence=confidence,
+                        support=lookup.support,
+                        unigram=lookup.unigram,
+                    )
+                    if args.ngram
+                    else {}
+                ),
                 "ms": elapsed / args.steps,
                 "cuda_ms": begin.elapsed_time(end) / args.steps,
             }
@@ -137,10 +207,27 @@ def engine_warp(args, report):
 
 @torch.inference_mode()
 def main(args):
-    inputs = prompts(args.model, args.lengths)
+    if args.text_prompts:
+        if args.prefix_bank:
+            raise ValueError("Use inline prefill for independent prompts")
+        encoder = Tokenizer.from_file(
+            str(args.model / "tokenizer-compat/tokenizer.json")
+        )
+        inputs = []
+        for text in json.loads(args.text_prompts.read_text()):
+            ids = encoder.encode(text, add_special_tokens=False).ids
+            if not ids or len(ids) + args.steps + 1 > args.capacity:
+                raise ValueError("Invalid prompt length")
+            inputs.append((len(ids), ids))
+        if not inputs:
+            raise ValueError("Provide at least one text prompt")
+    else:
+        inputs = prompts(args.model, args.lengths).items()
     report = dict(
         engine=args.engine,
-        checkpoint=fingerprint(json.loads((args.model / "model.safetensors.index.json").read_text())),
+        checkpoint=fingerprint(
+            json.loads((args.model / "model.safetensors.index.json").read_text())
+        ),
         torch=torch.__version__,
         capacity=args.capacity,
         steps=args.steps,
@@ -151,7 +238,7 @@ def main(args):
     gpu = torch.cuda.get_device_properties(0)
     report.update(gpu=gpu.name, uuid=str(gpu.uuid))
     args.output.parent.mkdir(exist_ok=True, parents=True)
-    for n, ids in inputs.items():
+    for n, ids in inputs:
         sample = run(ids)
         warmup, _ = sample()
         times = []
@@ -172,7 +259,9 @@ def main(args):
             consistent=all(y == warmup for y in sequences),
         )
         report["results"].append(row)
-        print(args.engine, n, row["median_ms"], tokens[:5], row["consistent"], flush=True)
+        print(
+            args.engine, n, row["median_ms"], tokens[:5], row["consistent"], flush=True
+        )
         args.output.write_text(json.dumps(report, indent=2) + "\n")
 
 
@@ -181,11 +270,23 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--engine", choices=("vllm", "warp"), required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--policy", type=Path, default=FACTORY / "results/inst-qwen4-converged-h100.json.gz")
-    parser.add_argument("--lengths", nargs="+", type=int, default=[16, 256, 1024, 2048, 4096, 8192])
+    parser.add_argument(
+        "--policy",
+        type=Path,
+        default=FACTORY / "results/inst-qwen4-converged-h100.json.gz",
+    )
+    parser.add_argument(
+        "--lengths", nargs="+", type=int, default=[16, 256, 1024, 2048, 4096, 8192]
+    )
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--capacity", type=int, default=8448)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.94)
+    parser.add_argument(
+        "--text-prompts", type=Path, help="JSON array of raw text prompts"
+    )
+    parser.add_argument("--prefix-bank", type=Path)
+    parser.add_argument("--ngram", type=int, default=0, choices=(0, 1, 2, 3, 5, 7))
     parser.add_argument("--cpu-offload", action="store_true")
     args = parser.parse_args()
     if (

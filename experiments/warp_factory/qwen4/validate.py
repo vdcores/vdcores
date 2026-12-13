@@ -12,7 +12,7 @@ from inst_population import scores
 
 from .donors import manifest
 from .reference import verify
-from .runtime import Decoder, compile_graph, schedule_edges
+from .runtime import MAX_CONTEXT, Decoder, compile_graph, schedule_edges
 from .tune import canonical, evaluate, ordered, read, screen
 from .weights import load
 
@@ -187,6 +187,6 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--repeats", type=int, default=7)
     args = p.parse_args()
-    if min(args.repeats, args.steps, *args.lengths) < 1 or max(args.lengths) + args.steps > 131072:
+    if min(args.repeats, args.steps, *args.lengths) < 1 or max(args.lengths) + args.steps > MAX_CONTEXT:
         p.error("Invalid evaluation range")
     run(args)

@@ -17,13 +17,41 @@ class Args(C.Structure):
     _fields_ = [("p", C.c_void_p * 12), ("n", C.c_int), ("k", C.c_int), ("s", C.c_int), ("flags", C.c_int)]
 
 
-def build():
+def actions():
     src = (HERE / "decoder.cu").read_text()
     for route in ("cta", "sm"):
         src = src.replace(
             "/* next_" + route + " */",
             prefetch("a.get(3)", 260 * 8192 * 2, 16384, 132, route=route, late=True),
         )
+    return src
+
+
+def substitute(src, match, replacement):
+    if src.count(match) != 1:
+        raise ValueError(f"Expected one device source fragment {match}")
+    return src.replace(match, replacement)
+
+
+def virtual_actions():
+    src = substitute(actions(), "#define cta int(blockIdx.x)", "#define cta a.k")
+    return substitute(
+        src,
+        "#define KERNEL(name) __global__ void name(Args a)",
+        "#define KERNEL(name) D void run_##name(Args a)",
+    )
+
+
+def build(index=False):
+    src = actions()
+    if index:
+        src = substitute(
+            src,
+            "#define KERNEL(name) __global__ void name(Args a)",
+            "#define KERNEL(name) __device__ void name(Args a)",
+        )
+        src = "#include <cuda/atomic>\n" + src.replace("KERNEL(", "NATIVE(")
+        src += "\n#define KERNEL(name) __global__ void name(Args a)\n" + (HERE / "index.cuh").read_text()
     names = re.findall(r"^KERNEL\((\w+)\)", src, re.M)
     src += (
         """
@@ -54,6 +82,10 @@ extern "C" int launch(int id,int grid,int threads,Args* args,cudaStream_t stream
 }
 """
     )
+    return compile_cuda(src), names
+
+
+def compile_cuda(src):
     flags = [
         "nvcc",
         "-O3",
@@ -77,7 +109,7 @@ extern "C" int launch(int id,int grid,int threads,Args* args,cudaStream_t stream
             code.write_text(src)
             subprocess.run([*flags, str(code), "-o", d + "/actions.so"], check=True)
             os.replace(d + "/actions.so", path)
-    return path, names
+    return path
 
 
 class InfeasiblePlacement(ValueError):
@@ -85,8 +117,8 @@ class InfeasiblePlacement(ValueError):
 
 
 class Library:
-    def __init__(self):
-        path, self.names = build()
+    def __init__(self, index=False):
+        path, self.names = build(index)
         self.version = path.stem
         self.fn = C.CDLL(str(path)).launch
         self.fn.argtypes = [C.c_int, C.c_int, C.c_int, C.POINTER(Args), C.c_void_p, C.POINTER(C.c_int)]
@@ -116,3 +148,28 @@ class Library:
 
 if __name__ == "__main__":
     print(build())
+
+
+def flow_version():
+    """Fingerprint the extra code paths that are outside the native library."""
+    parent = HERE.parent
+    files = [
+        HERE / name
+        for name in (
+            "decoder.cu",
+            "flow.py",
+            "flow.cuh",
+            "tiles.py",
+            "ready.py",
+            "runtime.py",
+            "cuda.py",
+            "packets.py",
+            "window.py",
+            "window.cuh",
+            "launch.cuh",
+            "index.cuh",
+            "program.py",
+        )
+    ]
+    files.extend([parent / "inst_sm.py", parent / "llama/packed.cuh", parent / "llama/packed_packet.cuh"])
+    return hashlib.sha256(b"".join(p.read_bytes() for p in files)).hexdigest()

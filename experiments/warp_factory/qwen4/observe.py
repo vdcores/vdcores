@@ -10,7 +10,7 @@ import torch
 from .runtime import compile_graph
 
 
-def observe(model, policy, points=(16, 1024), repeats=3):
+def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None):
     from inst_bench import instrument, trace_summaries
     from profile_plan import build_tracer, check
 
@@ -23,6 +23,8 @@ def observe(model, policy, points=(16, 1024), repeats=3):
     for i, c in enumerate(calls):
         incoming = [dict(source=i - 1, transport="pdl" if c.flags & 1 else "cuda")] if i else []
         role = "pv_dense" if c.name == "dense_values" else c.name
+        if snapshots is not None:
+            role = str(c.first)
         if role.startswith("mv"):
             m, k = model.buf[model.regions_by_pc[c.first].reads[0]].shape
             role += "/" + str(m)
@@ -39,9 +41,12 @@ def observe(model, policy, points=(16, 1024), repeats=3):
     rows = {}
     with tempfile.TemporaryDirectory() as tmp:
         for point in sorted(set(points)):
-            if point < model.pos:
-                model.reset([42])
-            model.run(point - model.pos)
+            if snapshots is not None:
+                snapshots[point].rewind(model)
+            else:
+                if point < model.pos:
+                    model.reset([42])
+                model.run(point - model.pos)
             samples = []
             for _ in range(min(repeats, model.capacity - point)):
                 torch.cuda.synchronize()
@@ -58,7 +63,9 @@ def observe(model, policy, points=(16, 1024), repeats=3):
             costs = {k: median(s["roles"][k] for s in samples) for k in roles}
             rows[point] = dict(cost=costs, samples=samples)
             print(
-                point, {k: round(costs[k], 1) for k in sorted(costs, key=costs.get, reverse=True)}, flush=True
+                point,
+                {k: round(costs[k], 1) for k in sorted(costs, key=costs.get, reverse=True)[:12]},
+                flush=True,
             )
     return dict(
         policy=policy,

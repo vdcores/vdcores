@@ -54,8 +54,11 @@ def evaluate(model, arms, snapshots, steps, repeats, seed, check_all=False, *, c
         logits = {}
 
         def run(key, timed):
-            for v, t in snap.items():
-                model.state[v].copy_(t)
+            if isinstance(snap, dict):
+                for v, t in snap.items():
+                    model.state[v].copy_(t)
+            else:
+                snap.rewind(model)
             model.schedule = graphs[key]
             model.graph = model.schedule[0][1]
             model.pos = n

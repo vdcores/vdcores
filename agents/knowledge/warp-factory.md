@@ -634,3 +634,13 @@ In the final nine-round CUDA-event comparison against the previous winner, seed 
 | 8192 | 3.565 | 3.849 | 3.834 |
 
 Geometric mean latency was 9.2% lower than GPU-resident vLLM and 9.9% lower than CPU-offloaded vLLM. The GPU-resident runs shared 0–8 initial generated IDs across engines. No complete continuations matched. Repeated vLLM outputs varied at 4096 and 8192. These timings compare independent greedy runs with different possible expert routes. Quality parity remains unverified.
+
+### Qwen4 full-window scheduling
+
+`qwen4/ready.py` lowers supported tiles to warp ranges. Splits follow intersecting read and write intervals. Jobs can move between earliest and latest legal launches and share a CTA. `flow.py` supplies static register issue, asynchronous shared staging, named barriers, cooperative phases and striped work queues. `tiles.py` gives the sets of producers that publish to each continuation. Before advancing a PDL load, check every outstanding writer in the chain. A trigger two launches earlier can still precede the write.
+
+`index.cuh` scores only completed groups and refines a histogram bin to obtain the exact threshold. Keep the strictly greater group IDs in physical order, followed by boundary ties. `window.py` schedules independent position tiles together and serializes writes to the same recurrent tile. Each candidate position has its own functional state. Rejection commits only the verified prefix. Scalar graphs alias row zero. Only the ten index headers need copying at a transition. See [the full-window procedure](../../experiments/warp_factory/qwen4/README.md#full-window-scheduling).
+
+The [H100 measurements](../../experiments/warp_factory/qwen4/RESULTS.md) separate the ordinary, speculative and mixed comparisons. The search retained nonblocking last arrivals, register preloads, disjoint shared staging and selected PDL edges. Whole-grid atomic waits and ticket queues were generally expensive on the regular work tested here. The result depends on occupancy and fan-in. A cost for a whole plan cannot be assigned to the atomic instruction alone.
+
+The cross-position layout table is keyed by verification width and emitter hash. In the current plans each warp shares the four-stream projection packet across positions. Split outputs each load their own packet. The history gather computes the latest writer for each convolution slot from the input positions. True recurrent updates still use a serial path. The final [policy](../../experiments/warp_factory/results/inst-qwen4-flow-h100.json.gz) has four ordinary decode regions. Speculative verification is opt-in.

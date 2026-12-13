@@ -72,7 +72,8 @@ def audit(report):
     # Repeated shapes reuse one graph and switches occur at device positions.
     events = []
 
-    def capture(policy):
+    def capture(policy, *, _dense=False):
+        assert not _dense
         return SimpleNamespace(replay=lambda: events.append(policy.get("tile_warps", {})))
 
     dummy = SimpleNamespace(capture=capture, capacity=8, pos=0, buf={"history": torch.zeros(11)})

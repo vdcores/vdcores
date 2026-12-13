@@ -12,12 +12,19 @@ def common_prefix(a, b):
     return next((i for i, (x, y) in enumerate(zip(a, b, strict=True)) if x != y), len(a))
 
 
-def compare(warp, vllm):
+def compare(warp, vllm, *, mode="direct"):
     for k in ("gpu", "uuid", "checkpoint", "capacity", "steps", "rounds"):
         if warp[k] != vllm[k]:
             raise ValueError(f"Unmatched {k}")
-    if warp["engine"] != "warp" or vllm["engine"] != "vllm" or vllm["speculative"] or vllm["prefix_cache"]:
-        raise ValueError("Expected non-speculative runs without prefix caching")
+    if warp["engine"] != "warp" or vllm["engine"] != "vllm" or vllm["prefix_cache"]:
+        raise ValueError("Expected WarpFactory and vLLM without prefix caching")
+    flags = dict(direct=(False, False), verified=(True, True), mixed=(True, False))
+    if (warp.get("speculative", False), vllm["speculative"]) != flags.get(mode):
+        raise ValueError("Incompatible decode modes")
+    if mode == "verified" and (not warp.get("ngram") or warp["ngram"] != vllm["ngram"]):
+        raise ValueError("Different maximum proposal length")
+    if mode != "direct" and not all(t.get("exact_serial") for r in warp["results"] for t in r["samples"]):
+        raise ValueError("Unchecked verification result")
     if (
         warp["kv_cache"] != "bfloat16"
         or vllm["kv_cache"] not in ("auto", "bfloat16")
@@ -57,7 +64,13 @@ def compare(warp, vllm):
 def main(args):
     report = {
         k: json.loads(path.read_text())
-        for k, path in (("warp", args.warp), ("vllm", args.vllm), ("offload", args.offload))
+        for k, path in (
+            ("warp", args.warp),
+            ("vllm", args.vllm),
+            ("offload", args.offload),
+            ("warp_window", args.warp_window),
+            ("vllm_window", args.vllm_window),
+        )
         if path
     }
     summary = {}
@@ -67,6 +80,20 @@ def main(args):
         if report[key]["cpu_offload"] != (key == "offload"):
             raise ValueError("Wrong n-gram table placement")
         summary[key] = compare(report["warp"], report[key])
+    if "warp_window" in report or "vllm_window" in report:
+        if not {"warp_window", "vllm_window"} <= report.keys():
+            raise ValueError("Both speculative runs are required")
+        adaptive = report["warp_window"]
+        if report["vllm_window"]["cpu_offload"]:
+            raise ValueError("Expected device-resident n-gram table")
+        summary["verified"] = compare(adaptive, report["vllm_window"], mode="verified")
+        summary["verified_vs_direct"] = compare(adaptive, report["vllm"], mode="mixed")
+        for key in ("backend", "policy"):
+            if adaptive[key] != report["warp"][key]:
+                raise ValueError(f"Changed {key}")
+        for a, b in zip(adaptive["results"], report["warp"]["results"], strict=True):
+            if a["sequences"] != b["sequences"] or not a["consistent"] or not b["consistent"]:
+                raise ValueError("Verification and serial greedy sequences differ")
     save(args.output, dict(summary=summary, **report))
     print(json.dumps(summary))
 
@@ -76,5 +103,7 @@ if __name__ == "__main__":
     p.add_argument("--warp", type=Path, required=True)
     p.add_argument("--vllm", type=Path, required=True)
     p.add_argument("--offload", type=Path)
+    p.add_argument("--warp-window", type=Path)
+    p.add_argument("--vllm-window", type=Path)
     p.add_argument("--output", type=Path, required=True)
     main(p.parse_args())

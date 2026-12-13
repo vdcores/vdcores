@@ -9,8 +9,14 @@ import torch
 from .cuda import Library
 from .program import program, tile_dataflow
 
+MAX_CONTEXT = 1 << 20
+
 # Candidate dimensions are independent. A missing field is the split control.
 DOMAIN = {
+    "index_lanes": (0, 4, 8, 16, 32),
+    "index_tiles": (132, 264, 528, 1056, 2112, 4224, 8448),
+    "direct_groups": (0, 1024, 2048, 4096, 8192),
+    "hist_tiles": (0, 32, 64, 132, 264, 512),
     "pv_window": (0, 32, 64, 128),
     "pv_pdl": (False, True),
     "select_cta": (False, True),
@@ -78,6 +84,9 @@ class Call:
     end: int
     flags: int = 0
     extra: tuple = ()
+    operands: tuple = ()
+    n: int = 0
+    s: int = 0
 
     def instructions(self):
         for lo, hi in ((self.first, self.end), *self.extra):
@@ -109,6 +118,10 @@ def schedule_edges(ir, calls):
 
 
 def compile_graph(model, options):
+    if "flow" in options:
+        from .flow import compose
+
+        return compose(model, {k: v for k, v in options.items() if k != "flow"}, options["flow"])
     overrides = options.get("tile_warps", {})
     options = {k: v for k, v in options.items() if k != "tile_warps"}
     if any(type(n) is not int or not 1 <= n <= 32 for n in overrides.values()):
@@ -123,10 +136,14 @@ def compile_graph(model, options):
     result = []
     regions = model.regions
 
-    def add(name, grid, threads, ports, *, flags=0, n=0, s=0):
+    def add(name, grid, threads, ports, *, flags=0, n=0, s=0, lib=None):
         tensors = [b[p] if isinstance(p, str) else p for p in ports]
-        run = model.lib.bind(name, grid, threads, *tensors, n=n, s=s, flags=flags)
-        result.append(Call(name, run, grid, threads, r.first, regions[last].end, flags))
+        run = (lib or model.lib).bind(name, grid, threads, *tensors, n=n, s=s, flags=flags)
+        result.append(
+            Call(
+                name, run, grid, threads, r.first, regions[last].end, flags, operands=tuple(tensors), n=n, s=s
+            )
+        )
 
     consumed = set()
 
@@ -292,6 +309,41 @@ def compile_graph(model, options):
             add(t, 18, 256, x[:3] + y[:1] + x[3:])
         elif t == "pool":
             add(t, 5, 128, x + y[:1])
+        elif t == "group_scores" and o.get("index_lanes"):
+            if not hasattr(model, "index_lib"):
+                model.index_lib = Library(index=True)
+                model.index_lib.resources = model.lib.resources
+                b["index_work"] = torch.zeros(9216, device="cuda", dtype=torch.int)
+            hist = o.get("hist_tiles", 132)
+            add(
+                f"index{o['index_lanes']}",
+                o.get("index_tiles", 4224),
+                128,
+                x + y + ["index_work"],
+                flags=4 if hist else 0,
+                s=o.get("direct_groups", 0),
+                lib=model.index_lib,
+            )
+            if hist:
+                result[-1].end = r.first + 1
+                add(
+                    "histogram",
+                    hist,
+                    512,
+                    y + ["position", "index_work"],
+                    s=o.get("direct_groups", 0),
+                    lib=model.index_lib,
+                )
+                result[-1].first = r.first + 1
+        elif t == "select" and o.get("index_lanes"):
+            add(
+                "select_live",
+                512,
+                512,
+                x + ["position"] + y + ["index_work"],
+                s=o.get("direct_groups", 0),
+                lib=model.index_lib,
+            )
         elif t == "group_scores":
             groups = b[y[0]].numel()
             add(t, ceil(groups / 4), 128, x + y, n=groups)
@@ -504,14 +556,15 @@ def buffers(capacity):
 
 class Decoder:
     def __init__(self, w, capacity=2048):
-        if not 1 <= capacity <= 131072:
-            raise ValueError("Expected 1 to 131072 text positions")
+        if not 1 <= capacity <= MAX_CONTEXT:
+            raise ValueError("Expected 1 to 1048576 text positions")
         self.ir, self.regions = program(capacity > 2051)
         self.actions = tile_dataflow(self.ir, self.regions)
         self.regions_by_pc = {r.first: r for r in self.regions}
         self.lib = Library()
         self.capacity = capacity
         self.buf, self.state = buffers(capacity)
+        self.weights = w
         self.buf.update(w)
         self.graph = None
         self.schedule = ()
@@ -523,6 +576,11 @@ class Decoder:
         for k, t in self.state.items():
             if k.endswith(".kv"):
                 continue
+            # Completed index rows, like KV rows, are append-only. The
+            # four raw keys in the ring are the only mutable prefix.
+            if k.endswith(".index_cache"):
+                t[:4].zero_()
+                continue
             if k == "history":
                 t.fill_(248044)
             else:
@@ -531,8 +589,16 @@ class Decoder:
         self.state["position"][1] = len(ids)
         self.pos = 0
 
-    def capture(self, options):
+    def capture(self, options, *, _dense=False):
         calls = compile_graph(self, options)
+        if _dense:
+            # key_at uses identity indices through length 2051. Maintain
+            # pool and KV writes for later runs but remove dead selection.
+            calls = [
+                c
+                for c in calls
+                if c.name not in ("index4", "index8", "index16", "index32", "histogram", "select_live")
+            ]
         self.reset([42])
         stream = self.stream
         stream.wait_stream(torch.cuda.current_stream())
@@ -553,12 +619,24 @@ class Decoder:
         """Capture once per unique body. The cursor stays on the device."""
         graphs = {}
         installed = []
-        for cut, options in policy:
+        if any(options.get("flow") for _, options in policy):
+            from .flow import build, compose
+
+            programs = set()
+            for _, options in policy:
+                if options.get("flow"):
+                    compose(
+                        self, {k: v for k, v in options.items() if k != "flow"}, options["flow"], programs
+                    )
+            build(programs)
+        for i, (cut, options) in enumerate(policy):
             if cut < 0 or (installed and installed[-1][0] >= cut):
                 raise ValueError("Unordered cuts")
-            key = json.dumps(options, sort_keys=True)
+            upper = policy[i + 1][0] if i + 1 < len(policy) else self.capacity
+            dense = bool(options.get("index_lanes") and upper <= 2051)
+            key = json.dumps((options, dense), sort_keys=True)
             if key not in graphs:
-                graphs[key] = self.capture(options)
+                graphs[key] = self.capture(options, _dense=dense)
             installed.append((cut, graphs[key]))
         if not installed or installed[0][0] != 0:
             raise ValueError("Policy must start at zero")
