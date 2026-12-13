@@ -498,3 +498,11 @@ done
 ```
 
 The trace records whether every consumer warp has reached admission and whether its bulk transfer is complete. The elected loader accumulates four counts locally and writes once per CTA. The host checks that the counts cover every contested packet. Use the separate, uninstrumented randomized timing runs for selection. `next-round-decision.json` records the observations and why the compiler proposed those arms. `incumbent` in the packet sweep is the free-running two-slot ring with the same four compute warps and one loader. `selected` is the existing full-decoder profile. `progress-profile.json` can be passed directly to `inst_bench.py --schedule-profile`. To expose all four families to the general optimizer, add `--catalog experiments/warp_factory/inst-warp-order-approaches.json` to `inst_evolve.py`.
+
+## Profile and resume Qwen4 FP8
+
+Use the [Qwen4 procedure](../../experiments/warp_factory/qwen4/README.md) from the repository root. The demo uses a local checkpoint directory containing all 33 safetensors shards and the compatible tokenizer. The in-tree report contains no model tensors.
+
+1. Run `python tests/script/warp_qwen4_check.py` to resolve archived layouts against the current SSA and verify that the next epoch can propose novel candidates. Add `--gpu` under `na run` for FP8, grouped key selection and ordered PV checks.
+2. Copy the validated report into `.agentlog/` before using `python -m qwen4.tune --resume --reprofile` with the same model, GPU, lengths and capacity. New launches are checked against actual register and shared memory residency. The search file is resumable after each epoch. Continuing invalidates its deployment selection.
+3. Run `python -m qwen4.validate` under `na run` with a fresh seed and separate output. Inspect `validation.measurements`, `validation.reference` and any experimental reduction separately. Use only the new validated file with the demo's `--policy`. Keep prefilling, snapshot restore and the first output outside decode timings.

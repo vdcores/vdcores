@@ -591,3 +591,25 @@ Another placement prefetched immutable Out weights from retiring rotary CTAs bef
 The driver granted generic compression on a virtual memory allocation containing the 117,440,512-byte BF16 Gate weight. A matched streaming read took 43.34 µs with ordinary allocation and 42.89 µs with inline compression. Transposing the bits and reconstructing them in the read kernel took 157.52 and 157.61 µs respectively. This screening result motivated direct packed fragments for the model experiments. [Hopper tuning guide](https://docs.nvidia.com/cuda/hopper-tuning-guide/) · [Paired timings](../../experiments/warp_factory/results/inline-compression-h100.json)
 
 See the [reproduction workflow](../workflows/warp-factory.md) for the build and launch commands.
+
+## Qwen4 FP8 on SM90a
+
+[Qwen4 backend and commands](../../experiments/warp_factory/qwen4/README.md) · [Source map](../../experiments/warp_factory/qwen4/donors.py) · [Measured H100 policy](../../experiments/warp_factory/results/inst-qwen4-fp8-h100.json.gz)
+
+The Qwen4-35B-A3B-FP8 text backend uses 3394 actions per step, or 3504 when maintaining the sparse index. `program.tile_dataflow` exposes early reads of immutable projections, selected FP8 packets and value-major FP32 recurrent state. CUDA retains physical SM placement. SM-ID hints are optional. Grouped sparse attention pools four keys and excludes incomplete groups from the 512-group budget. The last one to three tokens remain visible. Skipping the index requires a capacity of at most 2051.
+
+The H100 report has 246 timed schedules in 41 epochs. The selected graph uses 703 calls for small capacities, 743 with the index, and 312 incoming PDL edges in either case. It groups eight warps per 8192-column reduction and packs eight selected value rows alongside score computation. Separate CTA widths per projection shape and first-layer hints across the token boundary did not justify their costs. The CUDA graph includes device token publication. The top-k and argmax calls can each contain several CUDA kernels.
+
+Median decode ms/token on one H100 80 GB, batch one, seed 81967, nine shuffled rounds of 16 steps. Both paths use the same weights and replay from identical snapshots. The control is the split WarpFactory implementation. The long control uses a serial per-channel gather, so the measured ratios are specific to this implementation.
+
+| Cached positions at start | Split | Selected |
+|---:|---:|---:|
+| 16 | 5.234 | 3.373 |
+| 256 | 5.542 | 3.436 |
+| 1024 | 6.513 | 3.647 |
+| 2024 | 7.771 | 3.946 |
+| 2048 | 12.927 | 4.217 |
+| 4096 | 14.073 | 4.255 |
+| 8192 | 14.094 | 4.267 |
+
+All ten cases matched every split-graph logit and greedy ID in the untimed 160-step check. The faster experimental reduction matched 74 IDs. The independent PyTorch equations matched 13 of 16 teacher-forced top choices with minimum logit cosine 0.961. These checks cover different error sources. Wider numerical and task-quality validation remains open.
