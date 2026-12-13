@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-**Ordinary greedy WarpFactory reduced geometric mean latency by 43.17% against vLLM on one H100.** The median met the 40% reduction target at 13 of 14 lengths. At 1,048,511 prompt tokens WarpFactory took 2.4121 ms per decode token, 25.1 µs above target. Both engines ran with speculation disabled.
+**The default WarpFactory schedule reduced median decode latency by at least 40% at all 14 measured prompt lengths.** The geometric mean reduction was **43.46%**. At the model limit the reduction was **40.035%**, with 1.4 µs of headroom. This last result is sensitive to trial variation. Both engines used ordinary greedy decoding with speculation disabled.
 
 ## How to read the measurements
 
@@ -8,9 +8,74 @@ Each time is **milliseconds per emitted decode token** at batch one. The token i
 
 WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. In the earlier speculative comparison, the last column compares verified WF with ordinary vLLM and changes both the engine and the decoding method.
 
-### Packet scheduling and prompt qualification
+### Pipeline scheduling and per-token work
 
-The [second search](../results/inst-qwen4-repair-h100.json.gz) repriced the order of lossless BF16 restoration, access to correction records and register limits together with the greedy reduction. Across both searches WarpFactory tested 518 proposals in 70 rounds and promoted 16 placements. Seven promotions came after exchanging schedules across context regions. Both searches stopped twice in each region after three rounds without a confirmed improvement. See [reproduction steps](README.md#reprice-packet-access-and-check-prompt-sensitivity).
+The [search and prompt checks](../results/inst-qwen4-pipeline-h100.json.gz) tested 306 proposals in 28 rounds. The four region searches promoted eight changes. Reopening the longest region with rolling key reads and a transformed vocabulary scan added one promotion. Every pass stopped after three consecutive rounds without another confirmed improvement. The [replay procedure](README.md#replay-the-pipeline-search) describes the search budget and numerical checks.
+
+The **plain** column uses the winner before testing alternative text endings. **Default** is the policy in the text demo after that test. Only the last region changes policy between columns. The headroom is 60% of the vLLM median minus the default median, in µs/token.
+
+| Prompt tokens | Plain WF | Default WF | vLLM | Default reduction | Headroom (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 1.99339 | 1.99708 | 3.79636 | 47.395% | 280.7 |
+| 256 | 2.00026 | 2.00106 | 3.80144 | 47.360% | 279.8 |
+| 1,024 | 2.03632 | 2.03672 | 3.80630 | 46.491% | 247.1 |
+| 2,048 | 2.12874 | 2.12814 | 3.84694 | 44.680% | 180.0 |
+| 4,096 | 2.13777 | 2.13645 | 3.85884 | 44.635% | 178.9 |
+| 8,192 | 2.14447 | 2.14513 | 3.86273 | 44.466% | 172.5 |
+| 16,384 | 2.15514 | 2.15613 | 3.88659 | 44.524% | 175.8 |
+| 32,768 | 2.19865 | 2.19743 | 3.90908 | 43.786% | 148.0 |
+| 65,536 | 2.18218 | 2.18143 | 3.70300 | 41.090% | 40.4 |
+| 131,072 | 2.19707 | 2.19691 | 3.72984 | 41.099% | 41.0 |
+| 262,144 | 2.23159 | 2.23214 | 3.76173 | 40.662% | 24.9 |
+| 524,288 | 2.27064 | 2.27581 | 3.83690 | 40.686% | 26.3 |
+| 786,432 | 2.32679 | 2.32800 | 3.92334 | 40.663% | 26.0 |
+| 1,048,511 | 2.38061 | 2.38556 | 3.97827 | 40.035% | 1.4 |
+| **Geometric mean** | 2.16753 | 2.16853 | 3.83511 | **43.456%** | |
+
+The [default sweep](../results/inst-qwen4-pipeline-full-window-h100.json.gz) and [plain sweep](../results/inst-qwen4-plain-full-window-h100.json.gz) store the raw trials. For the default policy all nine combinations of engine samples cleared 40% at 13 lengths. At 1,048,511 tokens seven of nine cleared 40%, with reductions of 39.887–40.359%. Those combinations reuse the same three samples per engine. The plain winner reached 2.38061 ms there, with a 40.160% reduction and all nine combinations above 40%. These measurements sample the context range and do not bound the cost of every input or run.
+
+On [five short texts](../results/inst-qwen4-pipeline-holdout-h100.json.gz) default WF took 1.98585 ms geometrically against 3.80105 ms for vLLM, a 47.76% reduction. The [plain control](../results/inst-qwen4-plain-holdout-h100.json.gz) took 1.98498 ms. Each WF variant matched the full-projection WF sequence on all 57 timed requests. WF and vLLM agreed on 2 of 42 complete sweep sequences and 3 of 15 short-text sequences. These are independent trajectories. The timing comparison does not establish quality equivalence.
+
+#### Why the demo uses the adaptive scan
+
+For positions from 524,288 onward, the final CTA that packs the activation also computes its L2 norm. At or below 124 it applies a fixed change of basis and the three-bit interval screen with one activation digit. Above that value it uses the original four-bit screen with two digits. The threshold predicts the amount of extra work. It never drops a row. A row can be discarded only if its conservative bound and tie order cannot beat an already scored row. The [error analysis](README.md#why-a-transformed-screen-preserves-the-greedy-decision) describes the additional rounding allowance. The extra three-bit weights and row metadata use about 186 MiB. Earlier regions retain the four-bit screen.
+
+The optimizer tested five text endings on two long prefixes in addition to the three plain prefixes. The story ending increased the price of the fixed three-bit scan because many more rows survived. At 1,048,511 tokens, the plain continuation had 59 of 64 activation norms at or below 124. All 32 norms after the story ending were above it. On that ending the median number of queued rows fell from 86,461 to 3,712.5 per step when the switch was enabled. The following times are whole-decoder CUDA-event medians in ms/token during qualification, outside the wall-time comparison.
+
+| Prefix | Ending | Before refinement | Fixed three-bit | Adaptive |
+|---:|---|---:|---:|---:|
+| 524,288 | Plain | 2.29101 | 2.26988 | 2.27590 |
+| 524,288 | Story | 2.30364 | 2.42073 | 2.31015 |
+| 1,048,511 | Plain | 2.40684 | 2.38246 | 2.38774 |
+| 1,048,511 | Story | 2.41947 | 2.56109 | 2.41503 |
+
+#### How much each placement costs
+
+The [matched controls](../results/inst-qwen4-pipeline-controls-h100.json.gz) change one decision relative to the deployed long-region schedule. Each cell gives the difference of CUDA-event medians in **µs per decode token** from nine shuffled blocks of 64 steps on a second H100. A positive value is the extra time for that alternative. These changes interact and should not be added.
+
+| Alternative | 524,288 | 786,432 | 1,048,511 |
+|---|---:|---:|---:|
+| Replace the named carry barrier with block atomics | +36.65 | +36.52 | +36.06 |
+| Assign exact rows to fixed warps | +19.77 | +22.29 | +20.05 |
+| Use CTA-local work distribution | +15.32 | +20.32 | +16.64 |
+| Start with dynamic tickets immediately | +1.41 | +1.47 | +1.41 |
+| Use eight queues after the static prefix | +0.71 | +0.37 | +0.42 |
+| Disable PDL from activation packing to scoring | +0.93 | +1.33 | +0.79 |
+| Remove the last-trip read of the next projection | +2.10 | +2.12 | +1.64 |
+| Restore the earlier read in 32-warp streams | +2.56 | +2.73 | +2.71 |
+| Remove next-trip register loading | +18.41 | +26.35 | +33.77 |
+| Keep query fragments packed until use | -1.40 | -0.74 | -1.28 |
+| Use the four-bit scan throughout | +12.47 | +12.04 | +13.71 |
+| Use two digits for rotated activations | +3.16 | +2.98 | +3.23 |
+| Use the three-bit scan throughout | -6.37 | -5.76 | -5.57 |
+
+* **Warp assignment.** The final writer and its early reads can move together. When the writer consumes shared partials the compiler moves the barrier participants as a group. In the longest region warp 15 retires the residual for each 32-warp FP8 tile. Moving its PDL announcement and the next launch’s forwarded announcement are separate decisions.
+* **Overlapping memory operations.** A four-warp ordered fold issues a hint for 12 MiB of packed weights on its fourth pass. The 32-warp streams delay a 4 MiB hint until after their own weight reads. SM parity selects issuers for the latter. Missing hints have no correctness effect. Index scoring uses 16 lanes per row, four rows per iteration and a 128-register ceiling. The next group’s BF16 keys can be in flight while the warp computes on the current FP32 values.
+* **Runtime scheduling.** The selected tail starts each warp with one static job, then uses one global queue. Variable survivor counts justify stealing work here. The short, ordered dependency inside a CTA favors a named barrier. The PDL effect on the final edge alone is small. Leaving the query packed saved 0.049% geometrically in the follow-up control, below the 0.05% promotion threshold.
+
+### Previous packet scheduling and prompt qualification
+
+The [earlier packet search](../results/inst-qwen4-repair-h100.json.gz) repriced the order of lossless BF16 restoration, access to correction records and register limits together with the greedy reduction. Across both searches WarpFactory tested 518 proposals in 70 rounds and promoted 16 placements. Seven promotions came after exchanging schedules across context regions. Both searches stopped twice in each region after three rounds without a confirmed improvement. See [reproduction steps](README.md#reprice-packet-access-and-check-prompt-sensitivity).
 
 | Prompt tokens | First greedy WF | Qualified WF | vLLM | Reduction | Gap (µs) |
 |---:|---:|---:|---:|---:|---:|

@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [greedy output search](#reproduce-the-greedy-output-search) and the [packet and prompt checks](#reprice-packet-access-and-check-prompt-sensitivity).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the pipeline search](#replay-the-pipeline-search).
 
 ## Reproduce
 
@@ -30,6 +30,10 @@ The underlying [full-window policy](../results/inst-qwen4-flow-h100.json.gz) run
 
 | Measured signal | Search action | Cost to check |
 |---|---|---|
+| A loop leaves memory latency exposed after independent compute has issued | Hold the next trip’s packed keys while working on the current FP32 fragments. Move expansion of the repeated query outside the loop independently. | A larger register footprint can cut residency. Test the same team with lookahead disabled. |
+| A weight hint arrives too early to help the dependent grid | Move the issue across an existing instruction or to a later trip. Vary warp count, byte coverage and issuing SM parity separately from the PDL trigger. | The hint can displace current reads. It cannot satisfy a real dependency. |
+| The exact queue grows on a new input | Test a different basis, precision and activation-dependent dispatch. Reprice static work before the first queue claim, queue striping and local compaction under the changed distribution. | The activation norm predicts cost imperfectly. Check the worst prompt regression and every logit bound. |
+| Moving a shared-memory reader breaks a shorter schedule | Rotate all members of its named-barrier group and preserve the set of partial sums. | A placement with no intermediate shared array can hide a missing join. |
 | An invariant setting leaves unused branches, shared arrays or registers in an emitted grid | Compile different subsets of the fixed arguments into that grid. Compare the same placement with runtime dispatch. | Launch replacement, code size, register allocation, residency and the full decode time |
 | A large read has little reuse and competes with activation data | Vary L1 allocation and streaming eviction per read port. Try an earlier L2 hint for future iterations. | Additional memory traffic, live registers and cache pressure on other warps |
 | A grid has fewer CTAs than can reside on the device | Budget registers for the number of resident CTAs needed to preserve its wave count. Test individual and combined changes. | Extra live values may delay a dependent launch even if the wave count stays fixed |
@@ -68,7 +72,7 @@ The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read fo
 
 ### Reproduce the greedy output search
 
-The demo defaults to the [qualified greedy schedule](../results/inst-qwen4-repair-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
+The demo defaults to the [qualified greedy schedule](../results/inst-qwen4-pipeline-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
 
 [greedy.py](greedy.py) recognizes a private 2048-wide BF16 projection feeding stable argmax and token publication. It replaces that subgraph after checking instruction ownership and the output contract. The scheduler reuses the prefix policy and can remove its final prefetch or redirect it to the new storage. [greedy.cuh](greedy.cuh) separates the following work.
 
@@ -141,6 +145,38 @@ bench=(python tests/script/warp_qwen4_compare.py --engine warp --model "$model"
 "${bench[@]}" --text-prompts experiments/warp_factory/qwen4/holdout.json --output "$out/packet-text.json"
 RUN
 ```
+
+### Replay the pipeline search
+
+Start from the qualified packet policy. The first pass assigns independent reads to issue slots inside existing warp streams. For a repeated stream it can choose an iteration. Each movement chooses a future immutable buffer, bytes, warp range, order and optional SM parity. It can change the carrier team, switch between a named barrier and block-scoped atomics, place the final writer and its publication group together and retime PDL announcements. The placement keeps the real data dependency on the consumer. The adapters in [pipeline.py](pipeline.py) expose specific instruction bodies. They do not support arbitrary CUDA source.
+
+The second pass revisits the long region. [rolling.cuh](rolling.cuh) can issue the next BF16 key reads into registers while working on the current FP32 keys. The compiler can keep the query packed, expand it once or remove lookahead. The device can also choose the cost of the final projection each step. The norm threshold changes the screening representation. Both paths perform exact work for any surviving row. All launches and scratch addresses are captured before decode.
+
+Set `model`, `bank` and `out` as above. Use the same GPU UUID for the final engine comparison. To parallelize the first pass use disjoint `--regions` lists and distinct files. Join them with `python tests/script/warp_qwen4_pipeline.py --merge FILES... --output "$out/pipeline.json.gz"`. To resume an interrupted search, repeat the command with `--resume` and the same device. If the round budget was exhausted, also raise `--rounds`.
+
+```bash
+export model bank out
+na run bash -eu <<'RUN'
+common=(--model "$model" --prefix-bank "$bank")
+python tests/script/warp_qwen4_pipeline.py "${common[@]}" --output "$out/pipeline.json.gz"
+refine=(python tests/script/warp_qwen4_adaptive.py "${common[@]}" --parent "$out/pipeline.json.gz")
+"${refine[@]}" --output "$out/search.json.gz"
+"${refine[@]}" --qualify "$out/search.json.gz" --output "$out/qualified.json.gz"
+python tests/script/warp_qwen4_pipeline_check.py --archive "$out/qualified.json.gz" --gpu
+python tests/script/warp_qwen4_adaptive.py "${common[@]}" --parent "$out/qualified.json.gz" \
+    --controls experiments/warp_factory/results/inst-qwen4-repair-h100.json.gz --output "$out/controls.json.gz"
+RUN
+```
+
+For wall timing use the two `bench` commands above with the qualified policy and fresh output paths. Add `--plain-winner` to benchmark the long-prefix winner before the prompt-ending checks. Use `python tests/script/warp_qwen4_pipeline_check.py --archive --wall` to check the distributed archives on CPU.
+
+The first pass uses 12-step screens on the longest point of each region. The second uses 64 steps to cover variable queue occupancy. Both confirm the two finalists over 64 steps in seven shuffled blocks at every point of the region. The paired promotion rule in [converge.py](converge.py) requires a win in at least two thirds of blocks, both median and aggregate gains, and less than 1% regression at each point. Three unsuccessful rounds stop a pass. Qualification repeats that check on the three plain prefixes and on all 13 inputs including appended texts. It ranks eligible plans by the plain-prefix geometric ratio.
+
+#### Why a transformed screen preserves the greedy decision
+
+[adaptive.py](adaptive.py) derives a diagonal `D` of signed powers of two from row deviations in the last shared down projection and a fixed random seed. Its absolute entries lie between 1/4 and 4. For each 1,024-column half, `H` is an orthonormal Walsh–Hadamard transform. Store a three-bit interval representation of `H D w` and apply [the same butterfly](butterfly.cuh) to `D⁻¹ x` in one CTA. Their inner product equals the original real dot. The mapping is only used to eliminate impossible winners. The final score, BF16 rounding, tie order and state update use the original operands.
+
+Each butterfly layer is a scaled orthogonal map followed by FP32 rounding. Normalizing by 32 is exact in the normal range. The relative norm error of either ten-layer transform is at most γ₁₀. The original FP32 dot incurs at most γ₁₈ times the original norm product, which is at most 16 times the transformed norm product before rounding. The combined additional allowance `(2γ₁₀ + γ₁₀² + 16γ₁₈) / (1 − γ₁₀)²` is below 0.00002. It fits inside the existing 2⁻¹⁰ inflation in the [greedy interval](#why-the-screen-can-skip-a-row). The input range checks, tiny absolute floor, FP64 residual calculation against the actual stored scale and exhaustive fallback remain in effect. Changing the integer activation precision changes the measured residual. Neither a predicted row count nor a norm threshold certifies a winner.
 
 ### Reproduce the warp team search
 

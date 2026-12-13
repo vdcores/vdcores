@@ -39,12 +39,12 @@ def engine_vllm(args, report):
     import vllm
 
     spec = (
-        dict(
-            method="ngram",
-            num_speculative_tokens=args.ngram,
-            prompt_lookup_min=1,
-            prompt_lookup_max=8,
-        )
+        {
+            "method": "ngram",
+            "num_speculative_tokens": args.ngram,
+            "prompt_lookup_min": 1,
+            "prompt_lookup_max": 8,
+        }
         if args.ngram
         else None
     )
@@ -135,7 +135,9 @@ def engine_warp(args, report):
             windows=widths,
             window_options={k: v for k, v in options.items() if k != "flow"},
         )
-    report.update(install(model, r, full_logits=bool(args.ngram)))
+    report.update(
+        install(model, r, full_logits=bool(args.ngram), plain=args.plain_winner)
+    )
     if r["validation"].get("implementation", model.lib.version) != model.lib.version:
         raise ValueError("Changed library since qualification")
     report.update(
@@ -189,13 +191,13 @@ def engine_warp(args, report):
                 raise AssertionError("Window changed greedy sequence")
             return first + tokens, {
                 **(
-                    dict(
-                        commits=commits,
-                        exact_serial=True,
-                        confidence=confidence,
-                        support=lookup.support,
-                        unigram=lookup.unigram,
-                    )
+                    {
+                        "commits": commits,
+                        "exact_serial": True,
+                        "confidence": confidence,
+                        "support": lookup.support,
+                        "unigram": lookup.unigram,
+                    }
                     if args.ngram
                     else {}
                 ),
@@ -226,17 +228,17 @@ def main(args):
             raise ValueError("Provide at least one text prompt")
     else:
         inputs = prompts(args.model, args.lengths).items()
-    report = dict(
-        engine=args.engine,
-        checkpoint=fingerprint(
+    report = {
+        "engine": args.engine,
+        "checkpoint": fingerprint(
             json.loads((args.model / "model.safetensors.index.json").read_text())
         ),
-        torch=torch.__version__,
-        capacity=args.capacity,
-        steps=args.steps,
-        rounds=args.rounds,
-        results=[],
-    )
+        "torch": torch.__version__,
+        "capacity": args.capacity,
+        "steps": args.steps,
+        "rounds": args.rounds,
+        "results": [],
+    }
     run = (engine_warp if args.engine == "warp" else engine_vllm)(args, report)
     gpu = torch.cuda.get_device_properties(0)
     report.update(gpu=gpu.name, uuid=str(gpu.uuid))
@@ -251,16 +253,16 @@ def main(args):
             assert len(tokens) == args.steps + 1
             times.append(metrics)
             sequences.append(tokens)
-        row = dict(
-            warmup=warmup,
-            sequences=sequences,
-            prompt=n,
-            prompt_sha256=fingerprint(ids),
-            tokens=tokens,
-            samples=times,
-            median_ms=median(t["ms"] for t in times),
-            consistent=all(y == warmup for y in sequences),
-        )
+        row = {
+            "warmup": warmup,
+            "sequences": sequences,
+            "prompt": n,
+            "prompt_sha256": fingerprint(ids),
+            "tokens": tokens,
+            "samples": times,
+            "median_ms": median(t["ms"] for t in times),
+            "consistent": all(y == warmup for y in sequences),
+        }
         report["results"].append(row)
         print(
             args.engine, n, row["median_ms"], tokens[:5], row["consistent"], flush=True
@@ -276,10 +278,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--policy",
         type=Path,
-        default=FACTORY / "results/inst-qwen4-converged-h100.json.gz",
+        default=FACTORY / "results/inst-qwen4-pipeline-h100.json.gz",
     )
     parser.add_argument(
         "--lengths", nargs="+", type=int, default=[16, 256, 1024, 2048, 4096, 8192]
+    )
+    parser.add_argument(
+        "--plain-winner",
+        action="store_true",
+        help="Benchmark the greedy winner before testing alternative prompt endings",
     )
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--steps", type=int, default=64)
@@ -292,6 +299,8 @@ if __name__ == "__main__":
     parser.add_argument("--ngram", type=int, default=0, choices=(0, 1, 2, 3, 5, 7))
     parser.add_argument("--cpu-offload", action="store_true")
     args = parser.parse_args()
+    if args.plain_winner and (args.engine != "warp" or args.ngram):
+        parser.error("--plain-winner is for ordinary WarpFactory greedy decode")
     if (
         min(args.lengths) < 16
         or max(args.lengths) + args.steps + 1 > args.capacity

@@ -17,7 +17,7 @@ from qwen4.runtime import MAX_CONTEXT, Decoder
 from qwen4.selection import install
 from qwen4.weights import load
 
-DEFAULT = FACTORY / "results/inst-qwen4-repair-h100.json.gz"
+DEFAULT = FACTORY / "results/inst-qwen4-pipeline-h100.json.gz"
 
 
 def read_report(path, model):
