@@ -6,6 +6,7 @@ Renaming, relabelling or changing donor provenance cannot affect this pass.
 """
 
 import random
+from bisect import insort
 from dataclasses import dataclass
 
 
@@ -25,17 +26,26 @@ class Instruction:
 
 
 def topology(graph, rng=None):
-    pending = set(range(len(graph)))
-    done = set()
+    # Keep the original sorted ready list for reproducible random seeds.
+    # Updating successors avoids rescanning every instruction after each issue.
+    pending = [len(op.parents) for op in graph]
+    children = [[] for _ in graph]
+    for i, op in enumerate(graph):
+        for u in op.parents:
+            if not 0 <= u < len(graph):
+                raise ValueError("Missing predecessor or cycle")
+            children[u].append(i)
+    ready = [i for i, n in enumerate(pending) if not n]
     order = []
-    while pending:
-        ready = sorted(i for i in pending if done.issuperset(graph[i].parents))
-        if not ready:
-            raise ValueError("Missing predecessor or cycle")
-        i = ready[0] if rng is None else rng.choice(ready)
-        done.add(i)
-        pending.remove(i)
+    while ready:
+        i = ready.pop(0 if rng is None else rng.randrange(len(ready)))
         order.append(i)
+        for j in children[i]:
+            pending[j] -= 1
+            if pending[j] == 0:
+                insort(ready, j)
+    if len(order) != len(graph):
+        raise ValueError("Missing predecessor or cycle")
     return order
 
 
@@ -44,6 +54,13 @@ def compile_mapping(graph, schedule, *, acquire=False, trigger=False, limit=227 
     groups, links = schedule["groups"], schedule["links"]
     if not groups or len(links) != len(groups) - 1 or any(link not in ("cuda", "pdl") for link in links):
         raise ValueError("Supply one legal connection between each pair of launches")
+    # CTA rank is local to a tile, warp number is local to that CTA.
+    ranks = schedule.get("ctas", [0] * len(graph))
+    fabrics = schedule.get("fabrics", ["cluster"] * len(groups))
+    if len(ranks) != len(graph) or any(type(r) is not int or r < 0 for r in ranks):
+        raise ValueError("Expected one nonnegative CTA rank per instruction")
+    if len(fabrics) != len(groups) or set(fabrics) - {"cluster", "grid"}:
+        raise ValueError("Expected a cluster or cooperative grid per launch")
     location, plans, transfers = {}, [], []
     for g, group in enumerate(groups):
         if not group:
@@ -96,6 +113,15 @@ def compile_mapping(graph, schedule, *, acquire=False, trigger=False, limit=227 
                     plan["wait"] = min(plan["wait"], pos)
                 elif src in op.grid_after:
                     raise ValueError("Required grid barrier falls inside a launch")
+                elif ranks[src] != ranks[i]:
+                    if fabrics[g] == "cluster":
+                        mode = "dsm" if data else "cluster"
+                    else:
+                        mode = "global" if data else "grid"
+                    # A CTA barrier cannot serve a remote reader.
+                    stops = plan.setdefault("remote_sync", [])
+                    if not stops or stops[-1] <= j:
+                        stops.append(pos)
                 elif w == a and graph[src].width == op.width and (op.width == 1 or src not in op.after):
                     mode = "register" if data else "order"
                 else:
@@ -107,6 +133,11 @@ def compile_mapping(graph, schedule, *, acquire=False, trigger=False, limit=227 
             location[i] = g, pos, w
             plan["ops"].append([i, w])
             plan["threads"] = max(plan["threads"], 32 * (w + op.width))
+        active = {ranks[i] for i, _ in group}
+        if active != set(range(len(active))) or (fabrics[g] == "cluster" and len(active) > 16):
+            raise ValueError("Invalid CTA ranks or cluster too large")
+        if len(active) > 1:
+            plan.update(ctas={i: ranks[i] for i, _ in group}, ranks=len(active), fabric=fabrics[g])
     if len(location) != len(graph):
         raise ValueError("Incomplete instruction placement")
     global_offsets = {}
@@ -115,9 +146,9 @@ def compile_mapping(graph, schedule, *, acquire=False, trigger=False, limit=227 
             continue
         i = edge["src"]
         g = location[i][0]
-        if edge["transport"] == "shared":
+        if edge["transport"] in ("shared", "dsm"):
             plans[g]["shared"][i] = 0
-        elif location[edge["dst"]][0] != g:
+        elif edge["transport"] == "global" or location[edge["dst"]][0] != g:
             global_offsets[i] = 0
 
     def allocate(values):
@@ -145,7 +176,15 @@ def compile_mapping(graph, schedule, *, acquire=False, trigger=False, limit=227 
         if cadence == "each" and e["data"]:
             p["reuse"] = True
     for p in plans:
-        p["shared_bytes"] = allocate(p["shared"])
+        if "ctas" in p:
+            offsets = [0] * p["ranks"]
+            for i in p["shared"]:
+                r = ranks[i]
+                p["shared"][i] = offsets[r]
+                offsets[r] += graph[i].size * 32 * graph[i].width
+            p["shared_bytes"] = max(offsets)
+        else:
+            p["shared_bytes"] = allocate(p["shared"])
         if p["shared_bytes"] > limit:
             raise ValueError("Shared storage exceeds the CTA budget")
     stride = allocate(global_offsets)
@@ -156,7 +195,9 @@ def feasible_groups(graph, order, cuts):
     """Additional boundaries needed to satisfy explicit grid ordering."""
     groups, current = [], []
     for index, i in enumerate(order):
-        if current and (index in cuts or set(current).intersection(graph[i].grid_after)):
+        if current and (
+            index in cuts or (graph[i].grid_after and set(current).intersection(graph[i].grid_after))
+        ):
             groups.append(current)
             current = []
         current.append(i)

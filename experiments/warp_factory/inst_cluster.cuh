@@ -3,7 +3,7 @@
 
 namespace wf_cluster {
 // Inspect the actual kernel and launch geometry on the bound device before graph capture.
-inline int inspect(const void* fn, dim3 grid, dim3 block, int ranks, int* maximum, int* active, bool along_x=false) {
+inline int inspect(const void* fn, dim3 grid, dim3 block, int ranks, int* maximum, int* active, bool along_x=false, size_t dynamic_bytes=0) {
     if (ranks > 8) {
         auto rc = cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
         if (rc != cudaSuccess) return rc;
@@ -11,6 +11,7 @@ inline int inspect(const void* fn, dim3 grid, dim3 block, int ranks, int* maximu
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
+    cfg.dynamicSmemBytes = dynamic_bytes;
     auto rc = cudaOccupancyMaxPotentialClusterSize(maximum, fn, &cfg);
     if (rc != cudaSuccess || *maximum < ranks) return rc;
     cudaLaunchAttribute attr{};

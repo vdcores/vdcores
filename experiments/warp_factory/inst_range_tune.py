@@ -16,6 +16,9 @@ from inst_donors.streams import contracts, max_depth
 from inst_evolve import digest, save
 from inst_generation import compile_generation, macro_provider
 from inst_ir import model_shape
+from inst_joint_tune import candidates as joint_candidates
+from inst_joint_tune import cost as joint_cost
+from inst_joint_tune import learn_regressions
 from inst_length import CATALOG, compile_regions, load_policy, qualified
 from inst_length_tune import measure, variant
 from inst_population import access_costs, progress, propose, scores, specialists
@@ -78,7 +81,7 @@ def points(capacity, steps):
     return sorted({n for n in grid if 0 < n <= capacity - steps})
 
 
-def domains(shape, capacity, base, lengths, steps, transform=False):
+def domains(shape, capacity, base, lengths, steps, transform=False, joint=False):
     if transform:
         return [domain(shape, capacity, base, lengths)]
     _, regions = compile_regions(shape, capacity, base)
@@ -92,6 +95,15 @@ def domains(shape, capacity, base, lengths, steps, transform=False):
         else:
             groups.append(dict(left=left, right=right, region=r, dims=dims))
     for group in groups:
+        if joint:
+            group["prior"] = next(
+                (
+                    r["mapping"]
+                    for r in reversed(regions)
+                    if group["left"] < r["start"] <= group["right"] and "mapping" in r
+                ),
+                None,
+            )
         lo, hi = group["left"], group["right"]
         if hi - max(1, lo) < steps:
             raise ValueError("Requested step count does not fit a geometry")
@@ -202,6 +214,10 @@ def evolve(control, report, sites, args, target):
                 new, restart = batch["candidates"], batch["restart"]
                 if not pending:
                     state.pop("reprofile")
+            elif args.joint:
+                new, restart = joint_candidates(
+                    site, args.capacity, report["model"]["head_dim"], state, device, seed, args.width
+                )
             elif args.transform:
                 new, restart = propose_graphs(
                     site, report["model"]["head_dim"], state, device, seed, args.width
@@ -245,6 +261,9 @@ def evolve(control, report, sites, args, target):
                 args.jobs,
             )
             for v in new.values():
+                if args.joint:
+                    v["model"] = joint_cost(program, v["schedule"], device, v["compiled"])
+                    continue
                 if args.transform:
                     program = program_for(site, args.capacity, report["model"]["head_dim"], v["schedule"])
                     costs = contracts(program)
@@ -532,6 +551,8 @@ def validate(control, report, sites, args, target):
     else:
         if args.transform:
             feedback(control, report, sites[0], report["sites"][0], args)
+        if args.joint:
+            learn_regressions(report, sites)
         decisions = [segments(site, state) for site, state in zip(sites, report["sites"], strict=True)]
         candidate = dispatch(base, sites, report["sites"], decisions)
     print("Dispatch", decisions, flush=True)
@@ -540,7 +561,7 @@ def validate(control, report, sites, args, target):
     champion = champion_policy(report)
     if champion != base and champion != candidate:
         sessions["champion"] = variant(control, champion)
-    if report["model"]["head_dim"] == 64 and not args.transform:
+    if report["model"]["head_dim"] == 64 and not (args.transform or args.joint):
         # The previous experimental best also changes a projection. Keep
         # the deployed auto policy in the comparison as an independent arm.
         deployed = load_policy(RESULTS / "inst-frontiers-1b-h100.json.gz", report["model"])
@@ -646,10 +667,12 @@ def run(args):
         attn_implementation="sdpa",
     ).eval()
     shape = model_shape(model.config.to_dict())
-    base = reference(shape, args.transform)
+    base = reference(shape, args.transform or args.joint)
     props = torch.cuda.get_device_properties(0)
     dev = Device(sms=props.multi_processor_count, shared=props.shared_memory_per_multiprocessor)
-    sites = domains(shape, args.capacity, base, points(args.capacity, args.steps), args.steps, args.transform)
+    sites = domains(
+        shape, args.capacity, base, points(args.capacity, args.steps), args.steps, args.transform, args.joint
+    )
     config = dict(
         checkpoint=args.model.name,
         model=shape,
@@ -670,6 +693,8 @@ def run(args):
             for s in sites
         ],
     )
+    if args.joint:
+        config["joint"] = True
     if args.transform:
         config["transform"] = True
     if args.resume:
@@ -691,8 +716,10 @@ def run(args):
             args.rounds = max(max(counts), report.get("budget", {}).get("rounds", 0))
         if args.validate_only and any(n != args.rounds for n in counts):
             raise ValueError("Complete all requested rounds before validation")
-        if bool(report.get("transform")) != args.transform or any(
-            report.get(k) != v for k, v in config.items()
+        if (
+            bool(report.get("joint")) != args.joint
+            or bool(report.get("transform")) != args.transform
+            or any(report.get(k) != v for k, v in config.items())
         ):
             raise ValueError("Checkpoint has incompatible settings")
         if any(len(s["history"]) > args.rounds for s in report["sites"]):
@@ -701,7 +728,7 @@ def run(args):
         report = dict(**config, sites=[dict(candidates={}, history=[]) for _ in sites])
         if args.reprofile:
             source = read(args.reprofile)
-            for k in ("model", "search", "capacity", "steps", "transform"):
+            for k in ("model", "search", "capacity", "steps", "transform", "joint"):
                 if source.get(k) != report.get(k):
                     raise ValueError("Incompatible reprofile input")
             report["reprofile_source"] = digest(source)
@@ -763,6 +790,9 @@ def main():
     p.add_argument("--trials", type=int, default=2)
     p.add_argument("--resume", action="store_true")
     p.add_argument(
+        "--joint", action="store_true", help="Joint warp, CTA and launch placement preserving arithmetic"
+    )
+    p.add_argument(
         "--transform", action="store_true", help="Rewrite reduction graphs and profile new placements"
     )
     p.add_argument(
@@ -799,6 +829,8 @@ def main():
         p.error("--extend needs --resume and an active search")
     if args.reprofile and args.resume:
         p.error("Reprofile into a new report or resume an existing one")
+    if args.joint and args.transform:
+        p.error("Use --joint for fixed association or --transform to explore reassociation")
     if args.replay_feedback and not args.scope_regions:
         p.error("Long replay feedback needs --scope-regions")
     if (args.scope_layers or args.scope_regions) and not (args.transform and args.validate_only):

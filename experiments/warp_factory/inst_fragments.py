@@ -25,6 +25,8 @@ class Program:
     geometry: tuple = ()
     frontiers: tuple = ()
     rescale: bool = False
+    retile: object = None
+    tiles: dict = field(default_factory=dict)
 
     def add(
         self,
@@ -39,12 +41,19 @@ class Program:
         width=1,
         cadence="each",
         grid_after=(),
+        after=(),
         blocks=None,
     ):
         size = count * {"float": 4, "BF": 2}[dtype]
         self.graph.append(
             Instruction(
-                tuple(args), size, width=width, acquire=acquire, cadence=cadence, grid_after=tuple(grid_after)
+                tuple(args),
+                size,
+                width=width,
+                acquire=acquire,
+                cadence=cadence,
+                after=tuple(after),
+                grid_after=tuple(grid_after),
             )
         )
         self.actions.append(
@@ -63,6 +72,10 @@ def emit(program, mapping, stage):
     (blocks,) = extents
     if blocks is not None:
         program = replace(program, blocks=blocks, repeat="it<1", steps=1, last="true")
+    if "ctas" in plan:
+        from inst_distributed import emit as distributed
+
+        return distributed(program, mapping, stage)
     args = ", ".join(f"{kind} p{i}" for i, kind in enumerate(program.ports))
     if mapping["stride"]:
         args += ", char* spill"
@@ -182,6 +195,10 @@ def emit(program, mapping, stage):
 
 
 def stages(program, schedule, ports, scratch, *, acquire=False, trigger=False):
+    if "tiles" in schedule:
+        if not program.retile:
+            raise ValueError("This binding does not support tile variants")
+        program = program.retile(program, schedule["tiles"])
     plan = compile_mapping(program.graph, schedule, acquire=acquire, trigger=trigger)
     size = plan["stride"] * max(
         [program.blocks * program.steps] + [a["blocks"] or 0 for a in program.actions]
@@ -190,9 +207,16 @@ def stages(program, schedule, ports, scratch, *, acquire=False, trigger=False):
     if "execution" not in schedule and any(a["code"] is None for a in program.actions):
         raise ValueError("This lane geometry requires a vectorized execution plan")
     if "execution" in schedule:
+        if not program.tiles and any("ctas" in g for g in plan["macros"]):
+            raise ValueError("A distributed mapping requires lane bodies")
         if program.specialize is None:
             raise ValueError("No specialized implementation for this binding")
         codes = program.specialize(program, plan, schedule["execution"])
+    if program.tiles and "execution" in schedule and plan["stride"]:
+        # The scan publishes external states. Only the new tile domains spill.
+        if any(program.actions[i]["blocks"] is None for i in plan["spill"]):
+            raise ValueError("Scan spills require a lane binding")
+        size = plan["stride"] * max(program.actions[i]["blocks"] for i in plan["spill"])
     if size:
         ports = [*ports, scratch]
     result = []
@@ -215,6 +239,13 @@ def stages(program, schedule, ports, scratch, *, acquire=False, trigger=False):
             "shared_bytes": group["shared_bytes"],
             "phase": j,
         }
+        if codes is None and group["shared_bytes"] > 48 * 1024:
+            group["dynamic_bytes"] = group["shared_bytes"]
+        if "ctas" in group:
+            attrs["fabric"] = group["fabric"]
+            attrs["cta_ranks"] = group["ranks"]
+            for action in actions:
+                action["cta"] = group["ctas"][action["pc"]]
         result.append(
             {
                 "kind": "fragment",

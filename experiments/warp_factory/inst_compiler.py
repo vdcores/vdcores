@@ -706,8 +706,16 @@ def compile_program(
     program, *, mapping=None, costs=None, strategy="auto", sm=90, allow_pdl=True, profiles=None, explain=False, schedule_profile=None
 ):
     validate(program)
+    if strategy == "joint":
+        from inst_joint import vector_schedule
+        if mapping is not None or sm < 90:
+            raise ValueError("Joint search needs an unplaced SM90+ lane program")
+        mapping = vector_schedule(program, allow_pdl=allow_pdl)
+        strategy = "auto"
     if mapping is not None:
         from inst_fragments import vector_plan
+        if sm < 90 and any(mapping.get("ctas", ())):
+            raise ValueError("Distributed placement requires SM90+")
         if strategy != "auto" and (strategy not in ("cuda", "pdl") or any(k != strategy for k in mapping["links"])):
             raise ValueError("Connection strategy conflicts with explicit mapping")
         if "pdl" in mapping["links"] and (not allow_pdl or sm < 90):
@@ -898,7 +906,7 @@ if __name__ == "__main__":
     parser.add_argument("--costs", type=Path)
     parser.add_argument(
         "--strategy",
-        choices=("auto", "cuda", "atomic", "live_queue", "vdcores", "pdl"),
+        choices=("auto", "cuda", "atomic", "live_queue", "vdcores", "pdl", "joint"),
         default="auto",
     )
     parser.add_argument("--output", type=Path, required=True)

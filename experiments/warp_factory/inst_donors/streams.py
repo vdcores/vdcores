@@ -97,6 +97,13 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
         if flat
         else ("blockIdx.x/8", "blockIdx.x%8", "threadIdx.z", "threadIdx.y")
     )
+    span = program.tiles.get("span", 1)
+    if type(span) is not int or span < 1 or splits % span:
+        raise ValueError("Tile order requires equal split groups")
+    if span > 1:
+        linear = "(blockIdx.y*8+blockIdx.x)" if flat else "blockIdx.x"
+        part = f"{linear}/{8 * span}*{span}+{linear}%{span}"
+        kv = f"{linear}/{span}%8"
     logical_y = y if planes == 1 else f"({y})+({index})%{planes}*{heads}"
     z = index if planes == 1 else f"({index})/{planes}"
     local = choice.get("local_async", False)
@@ -109,6 +116,16 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
     ):
         raise ValueError("Local asynchronous copies require a unique co-located reader for each view")
     shared = slots * (tile * dim * 4 + (0 if local else 16))
+    private = program.tiles.get("private", False)
+    peer = program.tiles.get("peer")
+    if peer is not None and (
+        planes != 2 or type(peer) is not int or not 0 <= peer < warps or peer == owner[reduce]
+    ):
+        raise ValueError("Expected two distinct owners for two independent output planes")
+    if private:
+        shared += strips * 4 * (dim + 2) * 4
+        if shared > 227 * 1024 or choice.get("collective"):
+            raise ValueError("Out-of-place reduction does not fit")
     scratch = "__shared__ A::Storage sm[slots];"
     if shared > 48 * 1024:
         plan["dynamic_bytes"] = slots * tile * dim * 4
@@ -280,24 +297,36 @@ def scan(program, plan, capacity, splits, choice, *, profile=False):
         if(warp=={owner[reduce]}) a.publish(p7,p8);
         """)
     else:
+        # Reuse requires all readers to retire. A distinct allocation
+        # removes that dependency at the cost of additional shared memory.
+        retire = "__syncthreads();"
+        state = "sm[0].states"
+        if private:
+            retire = f"__shared__ struct __align__(16) {{ float o[{strips * 4 * dim}], md[{strips * 8}]; }} result;"
+            state = "result"
+        writers = f"warp=={owner[reduce]}"
+        loop = f"#pragma unroll\n            for(int h=0;h<4;h+={heads}) {{"
+        if peer is not None:
+            writers += f" || warp=={peer}"
+            loop = f"{{ int h=warp=={peer}?{heads}:0;"
+            plan["plane_owners"] = [owner[reduce], peer]
         lines.append(f"""
         }}
-        __syncthreads();
+        {retire}
         if(warp<{width}) {{
             int row=z*4+a.y;
-            a.st.o.store(sm[0].states.o+row*{dim}+a.x*{vector});
-            if(!a.x) {{sm[0].states.md[row*2]=a.st.m;sm[0].states.md[row*2+1]=a.st.d;}}
+            a.st.o.store({state}.o+row*{dim}+a.x*{vector});
+            if(!a.x) {{{state}.md[row*2]=a.st.m;{state}.md[row*2+1]=a.st.d;}}
         }}
         __syncthreads();
-        if(warp=={owner[reduce]}) {{
-            #pragma unroll
-            for(int h=0;h<4;h+={heads}) {{
+        if({writers}) {{
+            {loop}
                 A writer(kv,part,0,pos+1,({y})+h,0);
                 #pragma unroll
                 for(int j=0;j<{strips};++j) {{
                     int row=j*4+writer.y;
-                    A::Vector o; o.load(sm[0].states.o+row*{dim}+a.x*{vector});
-                    writer.st.merge(o,sm[0].states.md[row*2],sm[0].states.md[row*2+1]);
+                    A::Vector o; o.load({state}.o+row*{dim}+a.x*{vector});
+                    writer.st.merge(o,{state}.md[row*2],{state}.md[row*2+1]);
                 }}
                 writer.publish(p7,p8);
             }}
@@ -468,20 +497,35 @@ def lower(program, layout, choice):
         or any(type(choice[k]) is not bool for k in flags.intersection(choice))
     ):
         raise ValueError("Unknown or invalid stream implementation")
-    a, b = layout["macros"]
+    a, *rest = layout["macros"]
     cut = len(program.graph) - sum(program.frontiers or (program.extent[2],)) - 3
-    if [i for i, _ in a["ops"]] != list(range(cut)) or [i for i, _ in b["ops"]] != list(
-        range(cut, len(program.graph))
-    ):
-        raise ValueError("Unexpected tile domains")
+    if not rest or "ctas" in a or [i for i, _ in a["ops"]] != list(range(cut)):
+        raise ValueError("Expected a vectorized scan or a lane implementation")
+    b = rest[0]
     capacity, splits, stripes = program.extent
     code = scan(program, a, capacity, splits, choice)
     if not choice.get("bounded"):
         code = code.replace(f"__launch_bounds__({a['threads']}) ", "")
-    final = gather(program, b, splits, stripes)
+    if program.tiles:
+        from inst_donors.shards import compact, regular
+        from inst_fragments import emit
+
+        if len(rest) == 1 and regular(program, b):
+            if program.tiles.get("native"):
+                if program.tiles["parts"] != 1 or program.tiles.get("trim"):
+                    raise ValueError("Original vector layout requires one tile per row")
+                outputs = [gather(program, b, splits, stripes)]
+            else:
+                outputs = [compact(program, b)]
+        else:
+            outputs = [emit(program, layout, j + 1) for j in range(len(rest))]
+    else:
+        if len(rest) != 1 or [i for i, _ in b["ops"]] != list(range(cut, len(program.graph))):
+            raise ValueError("Unexpected tile domains")
+        outputs = [gather(program, b, splits, stripes)]
     # The array lowering changes local operand formats. Replace the scalar
     # lane-buffer plan rather than reporting barriers that no longer exist.
-    for group in (a, b):
+    for group in (a,) if program.tiles else (a, b):
         for field in ("sync", "sync_when", "reuse", "shared"):
             group.pop(field, None)
     a["execution"] = dict(choice)
@@ -490,13 +534,14 @@ def lower(program, layout, choice):
         if choice.get("local_async")
         else ["transaction completion", "slot retirement", "CTA reduction"]
     )
-    b["sync"] = ["CTA reduction"] * (len(program.frontiers) or 1)
+    if not program.tiles:
+        b["sync"] = ["CTA reduction"] * (len(program.frontiers) or 1)
     resources = contracts(program)
     for edge in layout["edges"]:
         src = edge["src"]
-        if edge["data"] and resources[src].space != "register":
+        if edge["data"] and (not program.tiles or src < cut) and resources[src].space != "register":
             edge["transport"] = resources[src].space
-    return code, final
+    return code, *outputs
 
 
 def contracts(program, bulk=True):
@@ -509,7 +554,7 @@ def contracts(program, bulk=True):
 
     _, splits, stripes = program.extent
     dim, x, z, t = program.geometry
-    if x == 16 and not bulk:
+    if x == 16 and not bulk and not program.tiles.get("lanes"):
         raise ValueError("Scalar lane lowering is not available for this geometry")
     vector = dim // x
     width = x * z * 4 // 32
@@ -519,10 +564,12 @@ def contracts(program, bulk=True):
     prob = f"f32[{t + 3}]"
     scores = f"f32[{t}]"
     data = f"bf16[{t},{vector}]"
-    query = f"f32[{vector}]"
+    query = f"f32[{vector * (1 if bulk else x // 8)}]"
     tail = f"bf16[{vector}]"
     moments = f"f32[{vector + 2}]"
-    partial = f"f32[{dim // 32 + 2}]"
+    cols = dim // program.tiles.get("parts", 1)
+    partial = f"f32[{cols // 32 + 2}]"
+    stored = f"f32[{cols // 32}]" if program.tiles else f"bf16[{cols // 32}]"
     v = []
     for i in range(2 * z):
         if bulk:
@@ -637,8 +684,8 @@ def contracts(program, bulk=True):
             )
         )
     v += [
-        V((partial,), f"bf16[{dim // 32}]", (("sfu", 4), ("fp32", 3)), 19, 6),
-        V((f"bf16[{dim // 32}]",), "", (("ldst", 1),), 8, 2, space="global", traffic=2 * dim),
+        V((partial,), stored, (("sfu", 4), ("fp32", 3)), 19, 6),
+        V((stored,), "", (("ldst", 1),), 8, 2, space="global", traffic=2 * dim),
     ]
     if program.rescale:
         # Intermediate levels keep the paired FlashInfer fold. Only the

@@ -12,6 +12,8 @@ from inst_evolve import digest, save
 from inst_fragments import stages
 from inst_generation import GenerationSession
 from inst_ir import model_shape
+from inst_joint_tune import candidates as joint_candidates
+from inst_joint_tune import cost as joint_cost
 from inst_length import compile_regions, load_policy
 from inst_length_tune import measure, variant
 from inst_population import localize, propose, specialists, strategies
@@ -144,15 +146,18 @@ def audit(path):
     report = read(path)
     shape, cap = report["model"], report["capacity"]
     transform = report.get("transform", False)
-    base = reference(shape, transform)
+    joint = report.get("joint", False)
+    base = reference(shape, transform or joint)
     steps = report["steps"]
-    sites = domains(shape, cap, base, points(cap, steps), steps, transform)
+    sites = domains(shape, cap, base, points(cap, steps), steps, transform, joint)
     selected = load_policy(path, shape)
     for field in ("long_replay", "exploratory_replay"):
         if field not in report:
             continue
         replay = report[field]
         assert replay["policy"] == digest(policy_for(report, replay.get("candidate_index")))
+        if joint and field == "long_replay":
+            verify_joint_replay(report, replay)
         if transform:
             assert replay["accuracy"] == accuracy([replay["measurements"]], "selected")
         else:
@@ -165,7 +170,17 @@ def audit(path):
         # A completed archive must also support another search epoch.
         span = site["region"]["splits"] * site["region"]["z"] * site["region"]["t"]
         seed = report["seed"] + len(state["history"]) * 100 + len(decisions)
-        if transform:
+        if joint:
+            upcoming, _ = joint_candidates(
+                site,
+                cap,
+                shape["head_dim"],
+                state,
+                Device(**report["device"]),
+                seed,
+                report["budget"]["width"],
+            )
+        elif transform:
             upcoming, _ = propose_graphs(
                 site, shape["head_dim"], state, Device(**report["device"]), seed, report["budget"]["width"]
             )
@@ -191,6 +206,8 @@ def audit(path):
             if transform:
                 program = program_for(site, cap, shape["head_dim"], d)
                 assert len(program.graph) == v["instructions"]
+            if joint:
+                assert joint_cost(program, d, Device(**report["device"]), v["compiled"]) == v["model"]
             assert digest(d)[:12] == k
             _, _, plan = stages(program, d, [], None)
             for actual, g in zip(v["compiled"], plan["macros"], strict=True):
@@ -265,7 +282,34 @@ def apply_replay(selection, candidate, control, replay):
         selection.update(winner="incumbent", policy=control)
 
 
+def verify_joint_replay(report, replay):
+    rows = replay["measurements"]
+    if (
+        not replay["exact"]
+        or replay.get("candidate_index") is not None
+        or replay["policy"] != digest(report["selection"]["policy"])
+        or replay["steps"] <= report["steps"]
+        or not {1, report["capacity"] - replay["steps"]}.issubset(map(int, rows))
+    ):
+        raise ValueError("Expected a longer exact replay of the selected policy through the last position")
+    for row in rows.values():
+        if (
+            row["relative_mae"]["selected"] != 0
+            or row["attention_mae"]["selected"] != 0
+            or row["top1"]["selected"] != row["top1"]["incumbent"]
+            or any(
+                statistics.median(row["samples"][arm]) != row["median_ms"][arm]
+                for arm in ("incumbent", "selected")
+            )
+        ):
+            raise ValueError("Inconsistent joint replay evidence")
+
+
 def include_replay(report, replay):
+    if report.get("joint"):
+        verify_joint_replay(report, replay)
+        report["long_replay"] = replay
+        return
     if (
         not report.get("transform")
         or replay["policy"] != digest(report["candidate"])
@@ -297,7 +341,7 @@ def longer(report, path, output, index):
     policy = policy_for(report, index)
     sessions = {"incumbent": old, "selected": variant(old, policy)}
     transform = report.get("transform", False)
-    if report["model"]["head_dim"] == 64 and not transform:
+    if report["model"]["head_dim"] == 64 and not (transform or report.get("joint")):
         sessions["deployed"] = model_sessions(
             model,
             cap,

@@ -454,6 +454,8 @@ class Library:
             self.symbols[m["id"]]=f"inst_{idx}"
             attrs = m["attrs"]
             ranks = attrs.get("norm_cluster", 1) if m["kind"] == "norm" else 1
+            if attrs.get("fabric") == "cluster":
+                ranks = attrs["cta_ranks"]
             if attrs.get("cluster_merge"):
                 chunk = attrs.get("z", 4) * attrs.get("t", 16)
                 ranks = (context + chunk - 1) // chunk

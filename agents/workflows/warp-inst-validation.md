@@ -90,9 +90,30 @@ Read `evidence` for the loop graph and consumer cycles, `trials` for the signal 
 
 [Study archive](../../experiments/warp_factory/results/inst-composition-h100.json.gz) contains the synchronous (`direct`) and cooperative (`fused`) starts, both joint runs, the selected trace, queue comparison, pointwise validation and decoder wall times before and after promotion. The [middle-region tuning report](../../experiments/warp_factory/results/inst-composition-1b-h100.json.gz) provides the control for the later joint search.
 
+### Joint placement search
+
+Use an H100 with the existing native build. Set `SNAPSHOT` and `tag` to the matching BF16 checkpoint and `1b` or `8b`. A fresh search uses `--rounds 5` and a new output file. To replay the recorded proposals with new timings use `--reprofile "$W/results/inst-joint-$tag-h100.json.gz"` instead of resuming. The allocator has evolved since the first rounds. Keep the original `inst-range` reports as controls.
+
+```sh
+W=experiments/warp_factory
+D=$(mktemp -d .agentlog/joint.XXXXXX)
+python "$W/inst_joint_check.py"
+na run python "$W/inst_joint_check.py" --gpu "$D/edges.json"
+cp "$W/results/inst-joint-$tag-h100.json.gz" "$D/search.json.gz"
+na run python "$W/inst_range_tune.py" --model "$SNAPSHOT" --joint --width 6 \
+    --jobs 6 --repeats 3 --confirm 9 --output "$D/search.json.gz" --resume --extend 1
+na run python "$W/inst_range_check.py" --report "$D/search.json.gz" \
+    --model "$SNAPSHOT" --output "$D/replay.json"
+python "$W/inst_range_check.py" --report "$D/search.json.gz" \
+    --include-replay "$D/replay.json" --output "$D/checked.json.gz"
+python "$W/inst_range_check.py" --report "$D/checked.json.gz"
+```
+
+`inst_joint.proposals` samples at most `max(16, 12 * count)` orders per call. The tuner pools full lane placements, vectorized mappings and local mutations before spending at most `--width` new hardware trials per geometry per round. Parent replays, specialist confirmation and two fresh validation prompts are separate. The allocator prices exchange, unit contention and residency. A plateau or every third round increases the novelty budget. Compiled stack size and repeated timing losses screen expensive placements. A failed validation feeds regressions back to nearby training points on the next extension. Review `previous`, `selection` and `long_replay` before adopting a new profile. Inspect `schedule.ctas`, `fabrics`, `groups` and `links` to reconstruct placement. Use `compile_program(ir, strategy="joint")` for automatic BF16 vector placement or pass an explicit `mapping` to test a particular layout.
+
 ### Rewrite reductions and profile their placements
 
-Use the full 131,072-position cache on an H100. Set `SNAPSHOT` to the local BF16 checkpoint and `tag` to `1b` or `8b`. Keep the default `inst-range` archives in place as the controls. The following resumes the transformed population, adds two epochs, and validates the new winner. For a cold start omit the copy, use a new output path and replace `--resume --extend 2` with `--rounds 7`.
+Use the full 131,072-position cache on an H100. Set `SNAPSHOT` to the local BF16 checkpoint and `tag` to `1b` or `8b`. Keep the original `inst-range` archives in place as the controls. The following resumes the transformed population, adds two epochs, and validates the new winner. For a cold start omit the copy, use a new output path and replace `--resume --extend 2` with `--rounds 7`.
 
 ```bash
 W=experiments/warp_factory

@@ -4,8 +4,177 @@ This module supplies lane arithmetic and array addressing only. In particular,
 there are no templates for which actions share a warp or cross a grid.
 """
 
+from inst_donors.shards import bind as retile
 from inst_fragments import Program, stages
 from inst_ir import value
+
+
+def lane_scan(capacity, splits, geometry):
+    """Lower each lane fragment independently, including replicated head planes."""
+    dim, x, z, t = geometry
+    vec = dim // x
+    heads = 32 // x
+    planes = 4 // heads
+    tile = z * t
+    stride = tile * splits
+    p = Program(
+        ["BF*"] * 7 + ["float*", "float*", "const int*", "BF*"],
+        splits * 8,
+        f"""[[maybe_unused]] int pos=*p9, part=blockIdx.x/8, kv=blockIdx.x%8;
+                [[maybe_unused]] int x=lane%{x}, y=lane/{x}, head=kv*4+y, d=x*{vec};
+                [[maybe_unused]] size_t offset=size_t(kv)*{capacity}*{dim};
+                [[maybe_unused]] constexpr int stride={stride};""",
+        f"part*{tile}+it*stride<=pos",
+        (capacity + stride - 1) // stride,
+        last=f"part*{tile}+(it+1)*stride>pos",
+    )
+    rows = []
+    for strip in range(z):
+        pair = []
+        for port in (3, 4):
+            pair.append(
+                p.add(
+                    "read.prefix",
+                    [],
+                    "BF",
+                    vec * t,
+                    f"""
+                #pragma unroll
+                for(int j=0;j<{t};++j) {{
+                    int token=part*{tile}+it*stride+{t * strip}+j;
+                    flashinfer::vec_t<BF,{vec}> row;
+                    if(token<pos) row.load(p{port}+offset+token*{dim}+d);
+                    else row.fill(BF(0.f));
+                    #pragma unroll
+                    for(int k=0;k<{vec};++k) RESULT.v[j*{vec}+k]=row[k];
+                }}""",
+                )
+            )
+        rows.append(pair)
+    q = p.add(
+        "rope_q",
+        [],
+        "float",
+        vec * planes,
+        f"""
+        #pragma unroll
+        for(int h=0;h<{planes};++h) {{
+            #pragma unroll
+            for(int k=0;k<{vec};++k)
+                RESULT.v[h*{vec}+k]=float(rotate<{dim}>(p0+(head+h*{heads})*{dim},p1,p2,d+k));
+        }}""",
+        acquire=True,
+        cadence="first",
+    )
+    tail = []
+    for port, expr in ((5, f"rotate<{dim}>(p0+(32+kv)*{dim},p1,p2,d+k)"), (6, f"p0[(40+kv)*{dim}+d+k]")):
+        # Only one head group writes. Other lanes supply the unpublished row directly.
+        tail.append(
+            p.add(
+                "write.append",
+                [],
+                "BF",
+                vec,
+                f"""
+            bool last=part==(pos%stride)/{tile};
+            #pragma unroll
+            for(int k=0;k<{vec};++k) {{
+                BF v=last?{expr}:BF(0.f);
+                RESULT.v[k]=v;
+                if(last && !y) p{port}[offset+pos*{dim}+d+k]=v;
+            }}""",
+                acquire=True,
+                cadence="first",
+            )
+        )
+    parts = []
+    for strip, (keys, vals) in enumerate(rows):
+        first = f"part*{tile}+it*stride+{strip * t}"
+        for h in range(planes):
+            score = p.add(
+                "attn_qk",
+                [keys, q, tail[0]],
+                "float",
+                t,
+                f"""
+            #pragma unroll
+            for(int j=0;j<{t};++j) {{
+                float sum=0.f;
+                #pragma unroll
+                for(int k=0;k<{vec};++k) {{
+                    BF b=({first}+j==pos)?ARG2_.v[k]:ARG0_.v[{vec}*j+k];
+                    sum+=ARG1_.v[{h * vec}+k]*float(b);
+                }}
+                #pragma unroll
+                for(int s={x // 2};s;s/=2) sum+=flashinfer::math::shfl_xor_sync(sum,s);
+                RESULT.v[j]=sum;
+            }}""",
+            )
+            # Two separate recurrence states allow the online and PV instructions
+            # to occupy different warps, CTAs or launches.
+            prob = p.add(
+                "attn_online",
+                [score],
+                "float",
+                t + 3,
+                f"""
+            float prev=STATE.st.m;
+            #pragma unroll
+            for(int j=0;j<{t};++j) STATE.scores[j]=ARG0_.v[j];
+            STATE.online({first});
+            #pragma unroll
+            for(int j=0;j<{t};++j) RESULT.v[j]=STATE.scores[j];
+            RESULT.v[{t}]=STATE.st.m; RESULT.v[{t + 1}]=STATE.st.d;
+            RESULT.v[{t + 2}]=flashinfer::math::ptx_exp2(prev-max(STATE.st.m,-cuda::std::numeric_limits<float>::max()));
+            """,
+                init=f"Attention<32,8,{dim},{capacity},{x},4,1,{t},{splits}> STATE(kv,part,0,pos+1,y+{heads * h},0);",
+            )
+            parts.append(
+                p.add(
+                    "attn_pv",
+                    [vals, prob, tail[1]],
+                    "float",
+                    vec + 2,
+                    f"""
+            #pragma unroll
+            for(int k=0;k<{vec};++k) STATE[k]*=ARG1_.v[{t + 2}];
+            #pragma unroll
+            for(int j=0;j<{t};++j) {{
+                #pragma unroll
+                for(int k=0;k<{vec};++k) {{
+                    BF v=({first}+j==pos)?ARG2_.v[k]:ARG0_.v[{vec}*j+k];
+                    STATE[k]+=ARG1_.v[j]*float(v);
+                }}
+            }}
+            #pragma unroll
+            for(int k=0;k<{vec};++k) RESULT.v[k]=STATE[k];
+            RESULT.v[{vec}]=ARG1_.v[{t}]; RESULT.v[{vec + 1}]=ARG1_.v[{t + 1}];
+            """,
+                    init=f"float STATE[{vec}]={{}};",
+                )
+            )
+    merge = []
+    publish = []
+    for h in range(planes):
+        base = h * (vec + 2)
+        merge.append(f"{{ flashinfer::state_t<{vec}> st; flashinfer::vec_t<float,{vec}> o;")
+        for j in range(h, len(parts), planes):
+            merge.append(f"""
+                #pragma unroll
+                for(int k=0;k<{vec};++k) o[k]=ARG{j}_.v[k];
+                st.merge(o,ARG{j}_.v[{vec}],ARG{j}_.v[{vec + 1}]);""")
+        merge.append(f"""
+            #pragma unroll
+            for(int k=0;k<{vec};++k) RESULT.v[{base}+k]=st.o[k];
+            RESULT.v[{base + vec}]=st.m; RESULT.v[{base + vec + 1}]=st.d; }}""")
+        publish.append(f"""
+            {{ int row=(head+{heads * h})*{splits}+part;
+            #pragma unroll
+            for(int k=0;k<{vec};++k) p7[row*{dim}+d+k]=ARG0_.v[{base}+k];
+            if(!x) {{p8[row*2]=ARG0_.v[{base + vec}];p8[row*2+1]=ARG0_.v[{base + vec + 1}];}} }}""")
+    combined = p.add("state.reduce", parts, "float", (vec + 2) * planes, "\n".join(merge), cadence="last")
+    p.add("state.write", [combined], "float", 0, "\n".join(publish), cadence="last")
+    return p
 
 
 def gqa(capacity, splits, stripes=8):
@@ -15,168 +184,8 @@ def gqa(capacity, splits, stripes=8):
         raise ValueError("Invalid split extent")
     if type(stripes) is not int or stripes <= 0 or splits % stripes:
         raise ValueError("Invalid split reduction order")
-    stride = 32 * splits
-    p = Program(
-        ["BF*"] * 7 + ["float*", "float*", "const int*", "BF*"],
-        splits * 8,
-        f"""[[maybe_unused]] int pos=*p9, part=blockIdx.x/8, kv=blockIdx.x%8;
-                [[maybe_unused]] int x=lane%8, y=lane/8, head=kv*4+y, d=x*8;
-                [[maybe_unused]] size_t offset=size_t(kv)*{capacity}*64;
-                [[maybe_unused]] constexpr int stride={stride};""",
-        "part*32+it*stride<=pos",
-        (capacity + stride - 1) // stride,
-        last="part*32+(it+1)*stride>pos",
-    )
-
-    # FlashInfer decode.cuh compute_qk and update_local_state operate on a
-    # lane vector. Separate immutable reads from the one unpublished element.
-    rows = []
-    for z in range(4):
-        pair = []
-        for port in (3, 4):
-            pair.append(
-                p.add(
-                    "read.prefix",
-                    [],
-                    "BF",
-                    64,
-                    f"""
-                #pragma unroll
-                for(int j=0;j<8;++j) {{
-                    int t=part*32+it*stride+{8 * z}+j;
-                    flashinfer::vec_t<BF,8> row;
-                    if(t<pos) row.load(p{port}+offset+t*64+d);
-                    else row.fill(BF(0.f));
-                    #pragma unroll
-                    for(int k=0;k<8;++k) RESULT.v[j*8+k]=row[k];
-                }}""",
-                )
-            )
-        rows.append(pair)
-    q = p.add(
-        "rope_q",
-        [],
-        "float",
-        8,
-        """
-        #pragma unroll
-        for(int k=0;k<8;++k) RESULT.v[k]=float(rotate<64>(p0+head*64,p1,p2,d+k));""",
-        acquire=True,
-        cadence="first",
-    )
-    tail = []
-    for port, expr in ((5, "rotate<64>(p0+(32+kv)*64,p1,p2,d+k)"), (6, "p0[(40+kv)*64+d+k]")):
-        # Only one head lane group writes the cache. Replicas supply the
-        # current row directly, so no early read can race the in-place append.
-        tail.append(
-            p.add(
-                "write.append",
-                [],
-                "BF",
-                8,
-                f"""
-            bool last=part==(pos%stride)/32;
-            #pragma unroll
-            for(int k=0;k<8;++k) {{
-                BF v=last?{expr}:BF(0.f);
-                RESULT.v[k]=v;
-                if(last && !y) p{port}[offset+pos*64+d+k]=v;
-            }}""",
-                acquire=True,
-                cadence="first",
-            )
-        )
-    parts = []
-    for z, (keys, vals) in enumerate(rows):
-        first = f"part*32+it*stride+{z * 8}"
-        score = p.add(
-            "attn_qk",
-            [keys, q, tail[0]],
-            "float",
-            8,
-            f"""
-            #pragma unroll
-            for(int j=0;j<8;++j) {{
-                float sum=0.f;
-                #pragma unroll
-                for(int k=0;k<8;++k) {{
-                    BF b=({first}+j==pos)?ARG2_.v[k]:ARG0_.v[8*j+k];
-                    sum+=ARG1_.v[k]*float(b);
-                }}
-                #pragma unroll
-                for(int s=4;s;s/=2) sum+=flashinfer::math::shfl_xor_sync(sum,s);
-                RESULT.v[j]=sum;
-            }}""",
-        )
-        # Keep the two recurrences on their respective instructions. Scaling
-        # crosses an SSA edge if online softmax and PV get different owners.
-        prob = p.add(
-            "attn_online",
-            [score],
-            "float",
-            11,
-            f"""
-            float prev=STATE.st.m;
-            #pragma unroll
-            for(int j=0;j<8;++j) STATE.scores[j]=ARG0_.v[j];
-            STATE.online({first});
-            #pragma unroll
-            for(int j=0;j<8;++j) RESULT.v[j]=STATE.scores[j];
-            RESULT.v[8]=STATE.st.m; RESULT.v[9]=STATE.st.d;
-            RESULT.v[10]=flashinfer::math::ptx_exp2(prev-max(STATE.st.m,-cuda::std::numeric_limits<float>::max()));
-            """,
-            init=f"Attention<32,8,64,{capacity},8,4,1,8,{splits}> STATE(kv,part,0,pos+1,y,0);",
-        )
-        parts.append(
-            p.add(
-                "attn_pv",
-                [vals, prob, tail[1]],
-                "float",
-                10,
-                f"""
-            #pragma unroll
-            for(int k=0;k<8;++k) STATE[k]*=ARG1_.v[10];
-            #pragma unroll
-            for(int j=0;j<8;++j) {{
-                #pragma unroll
-                for(int k=0;k<8;++k) {{
-                    BF v=({first}+j==pos)?ARG2_.v[k]:ARG0_.v[8*j+k];
-                    STATE[k]+=ARG1_.v[j]*float(v);
-                }}
-            }}
-            #pragma unroll
-            for(int k=0;k<8;++k) RESULT.v[k]=STATE[k];
-            RESULT.v[8]=ARG1_.v[8]; RESULT.v[9]=ARG1_.v[9];
-            """,
-                init="float STATE[8]={};",
-            )
-        )
-    merge = ["flashinfer::state_t<8> st; flashinfer::vec_t<float,8> o;"]
-    for j in range(4):
-        merge += [
-            "#pragma unroll",
-            f"for(int k=0;k<8;++k) o[k]=ARG{j}_.v[k];",
-            f"st.merge(o,ARG{j}_.v[8],ARG{j}_.v[9]);",
-        ]
-    merge += [
-        "#pragma unroll",
-        "for(int k=0;k<8;++k) RESULT.v[k]=st.o[k];",
-        "RESULT.v[8]=st.m; RESULT.v[9]=st.d;",
-    ]
-    combined = p.add("state.reduce", parts, "float", 10, "\n".join(merge), cadence="last")
-    published = p.add(
-        "state.write",
-        [combined],
-        "float",
-        0,
-        f"""
-            int row=head*{splits}+part;
-            #pragma unroll
-            for(int k=0;k<8;++k) p7[row*64+d+k]=ARG0_.v[k];
-            if(!x) {{p8[row*2]=ARG0_.v[8];p8[row*2+1]=ARG0_.v[9];}}
-        """,
-        cadence="last",
-    )
+    p = lane_scan(capacity, splits, (64, 8, 4, 8))
+    published = len(p.graph) - 1
     # The final gather changes the grid from (split, KV head) to query
     # head. Stripes specify the FP32 association, never a physical warp ID.
     # For short prefixes preserve the donor's sequential 4/8-part order.
@@ -247,6 +256,7 @@ def gqa(capacity, splits, stripes=8):
     p.extent = (capacity, splits, stripes)
     p.geometry = (64, 8, 4, 8)
     p.specialize = lower
+    p.retile = retile
     return p
 
 
@@ -276,6 +286,7 @@ def vector_program(capacity, region, dim):
         frontiers=reduction.levels(),
         rescale=reduction.rescale,
         specialize=lower,
+        retile=retile,
     )
     width = dim // x
     prefix = [[p.add("read.prefix", [], "BF", t * width, None) for _ in range(2)] for _ in range(z)]
