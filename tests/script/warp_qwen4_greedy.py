@@ -14,7 +14,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest, save
-from qwen4 import greedy
+from qwen4 import greedy, repair
 from qwen4.converge import confirmed, ratio
 from qwen4.cuda import InfeasiblePlacement, flow_version
 from qwen4.greedy import DOMAINS, Placement
@@ -100,6 +100,56 @@ def propose(state, peers, rng, width):
         except ValueError:
             continue
     return list(trials.values())
+
+
+def propose_repairs(state, peers, rng, width):
+    """Recombine correction loads with the profile-dependent amount of exact row work."""
+    previous = repair.Placement(**state["best"])
+    trials = {}
+
+    def add(p):
+        if name(p) not in state["seen"] and p != previous:
+            trials[name(p)] = p
+
+    # Compare the independent packet shapes and their combination first.
+    # Alternate the issue order to work on the same physical quartet.
+    primary = replace(previous, one="local/paired/80")
+    second = replace(previous, two="local/linear/64")
+    joint = replace(primary, two=second.two)
+    if not state["rounds"]:
+        for p in (
+            primary,
+            second,
+            joint,
+            replace(joint, two="local/paired/0"),
+            replace(joint, one="local/paired/64"),
+            replace(joint, pdl=not joint.pdl),
+        ):
+            add(p)
+        return list(trials.values())
+    for p in peers:
+        add(p)
+    add(replace(previous, pdl=not previous.pdl))
+    add(replace(previous, queues=8 if previous.queues == 1 else 1))
+    counts = state["profile"]["3"]
+    if counts["median"] < previous.blocks * previous.tail_warps * 2:
+        add(replace(previous, bits=3))
+    for _ in range(width * 16):
+        if len(trials) >= width:
+            break
+        key = rng.choice(("one", "two"))
+        start = getattr(previous, key) or getattr(joint, key)
+        memory, order, _ = start.split("/")
+        if rng.random() < 0.33:
+            memory = rng.choice(("local", "global", "stream"))
+        if rng.random() < 0.33:
+            order = rng.choice(("paired", "linear"))
+        cap = rng.choice((0, 56, 64, 72, 80, 88, 96))
+        p = replace(previous, **{key: f"{memory}/{order}/{cap}"})
+        if state["stale"] and rng.random() < 0.6:
+            p = replace(p, pdl=rng.choice((False, True)), queues=rng.choice((1, 2, 4, 8)))
+        add(p)
+    return list(trials.values())[:width]
 
 
 def reference(m, graphs, snap, steps):
@@ -231,7 +281,7 @@ def reprice(args, out, compiler, base, snaps, refs):
     for i, (points, (_, options), plan) in enumerate(
         zip(out["config"]["groups"], out["policy"], validation["placements"], strict=True)
     ):
-        plans = contrasts(Placement(**plan))
+        plans = contrasts(type_for(out)(**plan))
         subset = {n: snaps[n] for n in points}
         graphs = {"incumbent": base}
         for k, p in plans.items():
@@ -262,10 +312,15 @@ def reprice(args, out, compiler, base, snaps, refs):
         save(args.output, record)
 
 
+def type_for(out):
+    return repair.Placement if out["config"].get("repair") else Placement
+
+
 def search(args, out, m, compiler, base, snaps, refs):
+    plan_type = type_for(out)
     cfg = out["config"]
     policy = out["policy"]
-    peers = [Placement(**s["best"]) for s in out["states"] if s.get("best")] if args.extend else []
+    peers = [plan_type(**s["best"]) for s in out["states"] if s.get("best")] if args.extend else []
     if args.extend:
         out["peers"] = [p.record() for p in peers]
         out.pop("validation", None)
@@ -274,7 +329,7 @@ def search(args, out, m, compiler, base, snaps, refs):
             s["stale"] = 0
             s.pop("stop", None)
         save(args.output, out)
-    peers = [Placement(**p) for p in out.get("peers", [])]
+    peers = [plan_type(**p) for p in out.get("peers", [])]
     for i, (points, state) in enumerate(zip(cfg["groups"], out["states"], strict=True)):
         if state.get("stop") == "plateau":
             continue
@@ -285,15 +340,18 @@ def search(args, out, m, compiler, base, snaps, refs):
         while state["stale"] < args.patience and len(state["rounds"]) < start + args.rounds:
             j = len(state["rounds"])
             rng = random.Random(args.seed + int(1009 * i) + j)
-            plans = propose(state, peers, rng, args.width)
+            propose_batch = propose_repairs if cfg.get("repair") else propose
+            plans = propose_batch(state, peers, rng, args.width)
             if not plans:
                 break
             print("region", i, "round", j, "plans", len(plans), flush=True)
             graphs = {"incumbent": base}
             if state["best"]:
-                p = Placement(**state["best"])
+                p = plan_type(**state["best"])
                 graphs["incumbent"] = ((0, compiler.capture(policy[i][1], p, dense=i == 0)),)
             compiler.prepare(plans)
+            if cfg.get("repair"):
+                compiler.prepare_tiles(policy[i][1], plans)
             for p in plans:
                 k = name(p)
                 state["seen"].append(k)
@@ -343,7 +401,7 @@ def search(args, out, m, compiler, base, snaps, refs):
         save(args.output, out)
     if not all(s["best"] for s in out["states"]):
         raise RuntimeError("A region retained full projection, inspect controls before deployment")
-    selected = [Placement(**s["best"]) for s in out["states"]]
+    selected = [plan_type(**s["best"]) for s in out["states"]]
     graphs = {"incumbent": base, "chosen": compiler.install(policy, selected)}
     rows = measure(
         compiler, graphs, snaps, refs, 64, args.confirm, random.Random(args.seed + 965139), verify=True
@@ -389,6 +447,18 @@ def run(args):
             for k in ("steps", "seed", "repeats", "confirm", "width", "patience", "gain")
         },
     )
+    if args.refine:
+        if args.refine.resolve() == args.output.resolve():
+            raise ValueError("Store the new search separately from its seed")
+        previous = read(args.refine)
+        if (
+            previous["config"]["parent"] != digest(ref)
+            or previous["config"]["selector"] != greedy.version()
+            or previous["validation"]["policy"] != policy
+            or previous["checkpoint"] != check
+        ):
+            raise ValueError("Incompatible greedy seed")
+        config.update(repair=repair.version(), predecessor=digest(previous))
     if args.controls and (args.resume or args.extend or args.controls.resolve() == args.output.resolve()):
         raise ValueError("Use a separate output for matched controls")
     if args.resume or args.controls:
@@ -402,11 +472,15 @@ def run(args):
             policy=policy,
             states=[dict(best=None, stale=0, rounds=[], seen=[], rejected={}) for _ in groups],
         )
+        if args.refine:
+            for state, plan in zip(out["states"], previous["validation"]["placements"], strict=True):
+                initial = repair.Placement(**plan)
+                state.update(best=initial.record(), seen=[name(initial)])
     weights = load(args.model)
     torch.cuda.empty_cache()
     m = Decoder(weights, MAX_CONTEXT)
     # Pack before the reference graph captures the original head.
-    compiler = greedy.Compiler(m)
+    compiler = (repair if args.refine else greedy).Compiler(m)
     compiler.prepare(list(controls()))
     base = m.install(policy)
     compiler.view.index_lib = m.index_lib
@@ -439,6 +513,9 @@ if __name__ == "__main__":
     parser.add_argument("--gain", type=float, default=0.0006)
     parser.add_argument(
         "--controls", type=Path, help="Compare a qualified queue schedule with matched edits"
+    )
+    parser.add_argument(
+        "--refine", type=Path, help="Extend a greedy schedule to include packet restoration"
     )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--extend", action="store_true")

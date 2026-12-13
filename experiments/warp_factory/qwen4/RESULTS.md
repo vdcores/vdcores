@@ -1,14 +1,66 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-**Greedy WarpFactory reduced latency by 43.13% against ordinary vLLM across the 14 measured lengths.** The 40% target was met at 12 lengths. At 786,432 and 1,048,511 prompt tokens, median latency was 1.6 and 30.1 µs above target. This comparison uses one position per step with speculation disabled in both engines.
+**Ordinary greedy WarpFactory reduced geometric mean latency by 43.17% against vLLM on one H100.** The median met the 40% reduction target at 13 of 14 lengths. At 1,048,511 prompt tokens WarpFactory took 2.4121 ms per decode token, 25.1 µs above target. Both engines ran with speculation disabled.
 
 ## How to read the measurements
 
 Each time is **milliseconds per emitted decode token** at batch one. The token interval excludes prefill and the first generated ID. Each trial emits 65 IDs and times the last 64. Each row gives the median of three trials after warmup. The longest request reaches the checkpoint limit of 1,048,576 positions. Both engines used the same H100 80 GB HBM3 UUID, FP8 checkpoint index, tokenized prompts, BF16 KV and greedy decoding. No prefix cache was enabled. The vLLM samples are from the earlier benchmark on this same GPU. The vLLM build was `0.35.0rc1.dev887+g5d8fb5b03` with the learned n-gram table on device.
 
-WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. The last column changes both the engine and the decoding method. It measures the benefit over a deployment with speculation turned off in vLLM.
+WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. In the earlier speculative comparison, the last column compares verified WF with ordinary vLLM and changes both the engine and the decoding method.
 
-### Single-position greedy decode
+### Packet scheduling and prompt qualification
+
+The [second search](../results/inst-qwen4-repair-h100.json.gz) repriced the order of lossless BF16 restoration, access to correction records and register limits together with the greedy reduction. Across both searches WarpFactory tested 518 proposals in 70 rounds and promoted 16 placements. Seven promotions came after exchanging schedules across context regions. Both searches stopped twice in each region after three rounds without a confirmed improvement. See [reproduction steps](README.md#reprice-packet-access-and-check-prompt-sensitivity).
+
+| Prompt tokens | First greedy WF | Qualified WF | vLLM | Reduction | Gap (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 2.0027 | 2.0044 | 3.7964 | 47.203% | -273.5 |
+| 256 | 2.0071 | 2.0086 | 3.8014 | 47.163% | -272.3 |
+| 1,024 | 2.0481 | 2.0460 | 3.8063 | 46.247% | -237.8 |
+| 2,048 | 2.1418 | 2.1427 | 3.8469 | 44.300% | -165.4 |
+| 4,096 | 2.1465 | 2.1491 | 3.8588 | 44.308% | -166.2 |
+| 8,192 | 2.1539 | 2.1558 | 3.8627 | 44.190% | -161.8 |
+| 16,384 | 2.1680 | 2.1692 | 3.8866 | 44.189% | -162.8 |
+| 32,768 | 2.2060 | 2.2080 | 3.9091 | 43.516% | -137.4 |
+| 65,536 | 2.1892 | 2.1846 | 3.7030 | 41.004% | -37.2 |
+| 131,072 | 2.2060 | 2.1989 | 3.7298 | 41.046% | -39.0 |
+| 262,144 | 2.2371 | 2.2318 | 3.7617 | 40.671% | -25.3 |
+| 524,288 | 2.2974 | 2.2946 | 3.8369 | 40.197% | -7.5 |
+| 786,432 | 2.3556 | 2.3508 | 3.9233 | 40.081% | -3.2 |
+| 1,048,511 | 2.4170 | 2.4121 | 3.9783 | 39.369% | +25.1 |
+| **Geometric mean** | 2.1810 | 2.1797 | 3.8351 | 43.166% | |
+
+[Wall-time data](../results/inst-qwen4-repair-full-window-h100.json.gz) use ordinary greedy decoding on both engines. The gap is WF latency minus 60% of vLLM latency. [Five short text prompts](../results/inst-qwen4-repair-holdout-h100.json.gz) averaged 1.9939 ms for WF and 3.8010 ms for vLLM geometrically (47.54% lower). The same texts also served as long-context qualification endings. All 57 complete WF outputs matched full projection. Independent WF and vLLM trajectories agreed on 2 of 42 sweep trials and 3 of 15 short text trials. These timings do not establish quality equivalence.
+
+Each row below gives the correction load policy, traversal and register ceiling by physical reduction shape. Local uses normal cached loads and global uses the L2-only load. Paired order restores one quartet at a time. The dot still accumulates in its original order. Here PDL connects activation packing to row scoring.
+
+| Starting position | One piece | Two pieces | Screen bits | Queues | PDL |
+|---:|---|---|---:|---:|---|
+| 0–2,047 | local, paired, 72 | global, linear, 64 | 4 | 8 | no |
+| 2,048–65,535 | local, paired, 80 | global, linear, 64 | 4 | 1 | no |
+| 65,536–524,287 | local, paired, 80 | local, linear, 64 | 4 | 1 | yes |
+| 524,288–1,048,575 | local, paired, 80 | Inherited | 4 | 1 | no |
+
+#### Check the cost of data-dependent work
+
+The longest region initially favored a three-bit screen on the repeated records. The qualification pass appended each text to two causal prefixes. For each ending it excluded those additional prompt tokens and timed 32 further decode steps in five shuffled blocks. The table compares layouts differing only in code width. Rows are median exact-work counts per step after seeding. Times are CUDA event medians for the entire decoder in ms/token.
+
+| Prefix | Ending | Rows at 3 bits | Rows at 4 bits | 3 bits | 4 bits | Difference (µs) |
+|---:|---|---:|---:|---:|---:|---:|
+| 524,288 | Geography | 18,943.0 | 348.0 | 2.3304 | 2.2965 | +33.9 |
+| 524,288 | Code | 5,076.5 | 202.5 | 2.3204 | 2.2970 | +23.3 |
+| 524,288 | Arithmetic | 30,273.0 | 438.0 | 2.3541 | 2.2964 | +57.7 |
+| 524,288 | Story | 146,213.5 | 2,766.0 | 2.5318 | 2.3060 | +225.9 |
+| 524,288 | Chinese | 47,142.5 | 372.5 | 2.4159 | 2.2991 | +116.8 |
+| 1,048,511 | Geography | 5,965.5 | 181.5 | 2.4192 | 2.4116 | +7.6 |
+| 1,048,511 | Code | 1,503.0 | 120.5 | 2.4196 | 2.4139 | +5.7 |
+| 1,048,511 | Arithmetic | 22,634.0 | 379.0 | 2.4639 | 2.4126 | +51.3 |
+| 1,048,511 | Story | 174,738.5 | 3,712.5 | 2.6885 | 2.4240 | +264.5 |
+| 1,048,511 | Chinese | 63,271.0 | 551.5 | 2.5500 | 2.4159 | +134.0 |
+
+The release test compares each candidate against the search winner on these ten cases and the three plain long cases. It requires a confirmed geometric improvement over shuffled blocks and less than 1% regression at every point. Four bits won on all ten appended cases, saving 5.7–264.5 µs per token. The final schedule uses four bits throughout that region. No text classification runs during generation.
+
+### First single-position greedy search
 
 The greedy schedule uses the ID as the live output of the last projection. The full column retains the previous schedule that computes all logits. Each reduction compares the new greedy path to ordinary on-device vLLM. The final column is the difference from 60% of vLLM latency in µs. Negative values meet the target.
 
@@ -36,7 +88,7 @@ The [search](../results/inst-qwen4-greedy-h100.json.gz) tested 296 placements in
 
 ### Greedy queue controls
 
-The projection has 248,320 rows. All selected placements read four-bit weight codes, split the activation into two signed digits, assign a row to a warp in four-warp CTAs and retarget an earlier prefetch. Each seed CTA nominates one row for exact evaluation. The first two regions use 768 four-warp CTAs, the third uses 256 eight-warp CTAs and the fourth uses 256 four-warp CTAs. A second pass compacts every row that can still win into one queue. The first 2,112 entries have predetermined workers in 528 CTAs. Atomic ticket claims cover any excess. The final reduction publishes the next token and advances history together.
+The projection has 248,320 rows. All placements selected in the first search read four-bit weight codes, split the activation into two signed digits, assign a row to a warp in four-warp CTAs and retarget an earlier prefetch. Each seed CTA nominates one row for exact evaluation. The first two regions use 768 four-warp CTAs, the third uses 256 eight-warp CTAs and the fourth uses 256 four-warp CTAs. A second pass compacts every row that can still win into one queue. The first 2,112 entries have predetermined workers in 528 CTAs. Atomic ticket claims cover any excess. The final reduction publishes the next token and advances history together.
 
 [Matched controls](../results/inst-qwen4-greedy-controls-h100.json.gz) report five shuffled 64-step blocks per length. Each cost is the median paired change in µs per decoded token relative to the chosen schedule. Positive numbers cost time. The count is the median number of rows actually enqueued per step. The spill column counts steps out of 64 that issued any dynamic claims. Counts come from a separate untimed replay.
 

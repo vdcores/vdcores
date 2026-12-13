@@ -12,7 +12,7 @@ from warp_qwen4_greedy import FACTORY, LENGTHS, contrasts, controls, name
 sys.path.insert(0, str(FACTORY))
 
 from inst_evolve import digest
-from qwen4 import flow, greedy
+from qwen4 import flow, greedy, repair
 from qwen4.compare import compare
 from qwen4.converge import confirmed, ratio
 from qwen4.cuda import Args, flow_version
@@ -38,6 +38,9 @@ def structural():
     rejected(lambda: greedy.projection([projection, replace(sample, reads=["x"]), step]))
     rejected(lambda: Placement(tail="queue", blocks=132, queues=8, tail_warps=1))
     rejected(lambda: Placement(rows=3))
+    rejected(lambda: repair.Placement(one="global/linear/98"))
+    rejected(lambda: repair.Placement(two="bad/paired/64"))
+    assert "repair" in repair.header()
     rejected(lambda: list(greedy.lower(15, Placement())))
     for p in controls():
         ops = list(greedy.lower(248320, p))
@@ -56,23 +59,29 @@ def structural():
     rejected(lambda: greedy.encode(w, 4))
 
 
-def checked(rows, lengths, repeats):
+def checked(rows, lengths, repeats, steps=64):
     assert list(rows) == list(map(str, lengths))
     for r in rows.values():
-        assert r["matching_ids"] == 64
+        assert r["matching_ids"] == steps
         assert set(r["checks"]) == set(r["samples"]) - {"incumbent"}
         for k, times in r["samples"].items():
             assert len(times) == repeats and min(times) > 0 and median(times) == r["median_ms"][k]
         for check in r["checks"].values():
-            assert check["scores"] == 248320 * 64 and len(check["contenders"]) == 64
+            assert check["scores"] == 248320 * steps and len(check["contenders"]) == steps
             assert not check["violations"] and not check["activation_mismatches"]
 
 
-def archive():
+def archive(prefix, plan_type):
     def load(key):
         return read(FACTORY / "results" / f"inst-qwen4-{key}-h100.json.gz")
 
-    parent, selection = load("flow"), load("greedy")
+    parent, selection = load("flow"), load(prefix)
+    seed = [None] * len(selection["states"])
+    if plan_type == repair.Placement:
+        previous = load("greedy")
+        assert selection["config"]["predecessor"] == digest(previous)
+        assert selection["config"]["repair"] == repair.version()
+        seed = [plan_type(**p).record() for p in previous["validation"]["placements"]]
     cfg = selection["config"]
     validation = selection["validation"]
     assert cfg["selector"] == greedy.version() and cfg["backend"] == flow_version()
@@ -80,18 +89,18 @@ def archive():
     assert validation["policy"] == selection["policy"] == parent["validation"]["policy"]
     assert [n for g in cfg["groups"] for n in g] == LENGTHS
     trials = wins = 0
-    for group, state, final in zip(
-        cfg["groups"], selection["states"], validation["placements"], strict=True
+    for group, state, final, best in zip(
+        cfg["groups"], selection["states"], validation["placements"], seed, strict=True
     ):
         assert state["stop"] == "plateau" and state["stale"] == cfg["patience"]
         assert len(state["rounds"]) - state["restarts"][-1] >= cfg["patience"]
         assert not any(r["promotion"] for r in state["rounds"][-cfg["patience"] :])
-        assert set(state["rounds"][0]["plans"]) == set(map(name, controls()))
-        best = None
+        if best is None:
+            assert set(state["rounds"][0]["plans"]) == set(map(name, controls()))
         for r in state["rounds"]:
             assert r["incumbent"] == best
             for k, record in r["plans"].items():
-                assert name(Placement(**record)) == k
+                assert name(plan_type(**record)) == k
             for row in r["screen"].values():
                 assert row["matching_ids"] == cfg["steps"]
                 assert set(row["samples"]) == (set(r["plans"]) - state["rejected"].keys()) | {"incumbent"}
@@ -110,7 +119,62 @@ def archive():
                 best = r["plans"][chosen]
         assert state["best"] == best == final
     checked(validation["rows"], LENGTHS, cfg["confirm"])
-    costs = load("greedy-controls")
+    deployed = validation["placements"]
+    if plan_type == Placement:
+        check_counts(load("greedy-controls"), selection)
+    else:
+        deployed = check_transfer(selection)
+    for key in ("full-window", "holdout"):
+        baseline = load(key)
+        data = load(prefix + "-" + key)
+        warp = data["warp"]
+        assert warp["uuid"] == cfg["uuid"] and warp["selector"] == cfg["selector"]
+        assert warp["selection"] == deployed and warp["policy"] == validation["policy"]
+        assert warp["checkpoint"] == selection["checkpoint"]
+        assert warp.get("repair") == cfg.get("repair")
+        for engine, rows in data["summary"].items():
+            assert data[engine] == baseline[engine]
+            assert compare(warp, data[engine]) == rows
+        for new, old in zip(warp["results"], baseline["warp"]["results"], strict=True):
+            assert new["consistent"] and new["prompt_sha256"] == old["prompt_sha256"]
+            assert new["sequences"] == old["sequences"]
+    print(f"Checked {trials} proposals, {wins} promotions and both synchronized comparison archives")
+
+
+def check_transfer(report):
+    import warp_qwen4_greedy_transfer as transfer
+
+    review = report["qualification"]
+    cfg = report["config"]
+    policy = report["validation"]["placements"]
+    assert review["parent"] == digest({k: v for k, v in report.items() if k != "qualification"})
+    plans = transfer.contrasts(repair.Placement(**policy[-1]))
+    assert review["plans"] == {k: p.record() for k, p in plans.items()}
+    group = cfg["groups"][-1]
+    cases = review["samples"]
+    assert len(review["endings"]) == 5
+    assert [(c["prefix"], c["ending"]) for c in cases] == [
+        (n, ids)
+        for n in group
+        for ids in ([[], *review["endings"]] if n in (group[0], group[-1]) else [[]])
+    ]
+    for c in cases:
+        steps = 32 if c["ending"] else 64
+        assert len(c["tokens"]) == steps + 1 and c["steps"] == steps
+        n = c["prefix"] + len(c["ending"])
+        assert n + steps <= 1048576
+        checked({str(n): c["row"]}, [n], cfg["confirm"], steps)
+        assert set(c["row"]["checks"]) == set(plans)
+        for key, p in plans.items():
+            check_counters(p, c["row"]["checks"][key]["counters"], steps)
+    pick = transfer.decide(cases, cfg["gain"])
+    assert review["selected"] == pick
+    assert review["placements"] == policy[:-1] + [plans[pick].record()]
+    return review["placements"]
+
+
+def check_counts(costs, selection):
+    cfg, validation = selection["config"], selection["validation"]
     assert costs["search"] == digest(selection)
     for group, plan, trial in zip(cfg["groups"], validation["placements"], costs["trials"], strict=True):
         checked(trial["rows"], group, costs["repeats"])
@@ -120,30 +184,20 @@ def archive():
             assert row["checks"].keys() == variants.keys()
             for k, p in variants.items():
                 counters = row["checks"][k]["counters"]
-                assert len(counters) == 64
-                for step in counters:
-                    assert len(step) == 16 and min(step) >= 0 and sum(step[:8]) <= 248320
-                    for q, (count, head) in enumerate(zip(step[:8], step[8:], strict=True)):
-                        if p.tail != "queue" or q >= p.queues:
-                            assert count == head == 0
-                        else:
-                            workers = p.blocks * p.tail_warps // p.queues
-                            spill = count - workers * p.prefix
-                            assert head == (spill + workers if spill > 0 else 0)
-    for key in ("full-window", "holdout"):
-        baseline = load(key)
-        data = load("greedy-" + key)
-        warp = data["warp"]
-        assert warp["uuid"] == cfg["uuid"] and warp["selector"] == cfg["selector"]
-        assert warp["selection"] == validation["placements"] and warp["policy"] == validation["policy"]
-        assert warp["checkpoint"] == selection["checkpoint"]
-        for engine, rows in data["summary"].items():
-            assert data[engine] == baseline[engine]
-            assert compare(warp, data[engine]) == rows
-        for new, old in zip(warp["results"], baseline["warp"]["results"], strict=True):
-            assert new["consistent"] and new["prompt_sha256"] == old["prompt_sha256"]
-            assert new["sequences"] == old["sequences"]
-    print(f"Checked {trials} proposals, {wins} promotions and both synchronized comparison archives")
+                check_counters(p, counters, 64)
+
+
+def check_counters(p, counters, steps):
+    assert len(counters) == steps
+    for step in counters:
+        assert len(step) == 16 and min(step) >= 0 and sum(step[:8]) <= 248320
+        for q, (count, head) in enumerate(zip(step[:8], step[8:], strict=True)):
+            if p.tail != "queue" or q >= p.queues:
+                assert count == head == 0
+            else:
+                workers = p.blocks * p.tail_warps // p.queues
+                spill = count - workers * p.prefix
+                assert head == (spill + workers if spill > 0 else 0)
 
 
 REFERENCE = """
@@ -155,9 +209,49 @@ __global__ void ENTRY(Args a) {
 """
 
 
+def repair_stress():
+    from qwen4 import packets, repair
+
+    v = torch.randn(256, 2048, dtype=torch.bfloat16, device="cuda") * 0.01
+    v[:64, ::8] = 0
+    v[64:128, 3::8] = 128
+    v[128:192, 5::8] = 2**-40
+    x = torch.randn_like(v[0])
+    ref, out = (v.new_empty(len(v)) for _ in range(2))
+    data, fixes = packets.encode(v, 110)
+    assert len(fixes) > 1
+    codes = [
+        repair.header()
+        + f"""
+__global__ void ENTRY(Args a) {{
+    repair::packet_dot<{mode}, {order}, 1, {packets.constant(110)}u, true>(a);
+}}
+"""
+        for mode in range(3)
+        for order in range(2)
+    ]
+    flow.build([REFERENCE, *codes])
+
+    def run(code, dst):
+        mod, fn = flow._MODULES[code]
+        a = Args((C.c_void_p * 12)(v.data_ptr(), x.data_ptr(), dst.data_ptr()), len(v), 0, 0, 0)
+        a.p[9], a.p[10] = data.data_ptr(), fixes.data_ptr()
+        params = (C.c_void_p * 1)(C.addressof(a))
+        rc = mod.issue(fn, len(v) // 4, 128, 0, 0, params, torch.cuda.current_stream().cuda_stream, None)
+        assert rc == 0
+
+    run(REFERENCE, ref)
+    for code in codes:
+        out.fill_(float("nan"))
+        run(code, out)
+        assert torch.equal(ref, out)
+    print("Checked six packet schedules against direct BF16 loads")
+
+
 @torch.inference_mode()
 def stress():
     torch.manual_seed(864)
+    repair_stress()
     n = 4224
     w = torch.randn(n, 2048, dtype=torch.bfloat16, device="cuda")
     w[0].zero_()
@@ -231,6 +325,7 @@ if __name__ == "__main__":
     torch.set_num_threads(4)
     structural()
     if args.archive:
-        archive()
+        archive("greedy", Placement)
+        archive("repair", repair.Placement)
     if args.gpu:
         stress()

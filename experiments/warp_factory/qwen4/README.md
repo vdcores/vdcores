@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [greedy output search](#reproduce-the-greedy-output-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [greedy output search](#reproduce-the-greedy-output-search) and the [packet and prompt checks](#reprice-packet-access-and-check-prompt-sensitivity).
 
 ## Reproduce
 
@@ -68,7 +68,7 @@ The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read fo
 
 ### Reproduce the greedy output search
 
-The demo defaults to the [greedy schedule](../results/inst-qwen4-greedy-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
+The demo defaults to the [qualified greedy schedule](../results/inst-qwen4-repair-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
 
 [greedy.py](greedy.py) recognizes a private 2048-wide BF16 projection feeding stable argmax and token publication. It replaces that subgraph after checking instruction ownership and the output contract. The scheduler reuses the prefix policy and can remove its final prefetch or redirect it to the new storage. [greedy.cuh](greedy.cuh) separates the following work.
 
@@ -115,6 +115,32 @@ RUN
 ```
 
 Compare these with the ordinary `--ngram 0` vLLM runs from the full-window comparison below. `python -m qwen4.compare` validates the device UUID, checkpoint, prompt hashes, interval and sampling mode. For the measured effect of each connection and the actual number of ticket claims, see [greedy queue controls](RESULTS.md#greedy-queue-controls).
+
+### Reprice packet access and check prompt sensitivity
+
+[repair.py](repair.py) revisits the access pattern of losslessly packed BF16 row reductions. Each packet contains four pieces in a 256-column tiling. Restoration normally alternates between two packets. A paired traversal restores indices 0, 2, 4, 6 then 1, 3, 5, 7. The sequential dot still consumes indices 0 through 7 in order. Exceptional records can use normal, global-only or streaming loads independently of the main weight stream. Each of the two reductions with one or two 2048-column pieces per row has its own register budget. The pass reuses the original trigger, wait, operands and output ownership.
+
+The second search takes the first greedy report as its seed, includes both packet shapes and changes them alone and together with PDL, queue striping and screen width. It screens six proposals at a time in two shuffled blocks of 16 steps. A restart exchanges assignments across regions. The [transfer check](../../../tests/script/warp_qwen4_greedy_transfer.py) reuses the same compiler and confirmation rule. It appends each of five text endings to the 524,288 and 1,048,511 token causal prefixes and times 32 new decode steps, excluding the added prompt work. It also retests the three ordinary long cases with 64 steps. It compares competing layouts on all 13 cases and records both the initial search choice and the deployed choice. These text endings are qualification inputs.
+
+Run these steps in the environment and on the device used for the first search. Set `seed` to the shipped greedy schedule or your own qualified search output. The second search, qualification and synchronized benchmark should share the same GPU UUID. Use `--resume --extend` with the saved search to continue, then run the transfer check again.
+
+```bash
+export seed="$PWD/experiments/warp_factory/results/inst-qwen4-greedy-h100.json.gz"
+export model bank out
+na run bash -eu <<'RUN'
+tune=(python tests/script/warp_qwen4_greedy.py --model "$model" --prefix-bank "$bank"
+    --refine "$seed" --width 6 --seed 73651 --steps 16 --repeats 2 --output "$out/packet.json.gz")
+"${tune[@]}"
+"${tune[@]}" --resume --extend
+python tests/script/warp_qwen4_greedy_transfer.py --model "$model" --prefix-bank "$bank" \
+    --search "$out/packet.json.gz" --output "$out/deploy.json.gz"
+bench=(python tests/script/warp_qwen4_compare.py --engine warp --model "$model"
+    --capacity 1048576 --rounds 3 --steps 64 --policy "$out/deploy.json.gz")
+"${bench[@]}" --prefix-bank "$bank" --output "$out/packet-warp.json" \
+    --lengths 16 256 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 786432 1048511
+"${bench[@]}" --text-prompts experiments/warp_factory/qwen4/holdout.json --output "$out/packet-text.json"
+RUN
+```
 
 ### Reproduce the warp team search
 
