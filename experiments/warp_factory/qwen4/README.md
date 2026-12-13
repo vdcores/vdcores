@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [launch binding search](#reproduce-the-launch-binding-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [warp team search](#reproduce-the-warp-team-search).
 
 ## Reproduce
 
@@ -65,6 +65,70 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the warp team search
+
+The search places a repeated lookup, independent BF16 rows and two ordered reductions on the same grid. [teams.py](teams.py) splits a repeated lookup among teams of its readers. Each team elects a warp to publish a disjoint set of results. A warp can read weights, compute its own dot product, or do both. The scheduler can place independent rows on the lookup warp too. That saves a dedicated worker but serializes the two actions there.
+
+A placement can use a named barrier per team or wait for the whole CTA. Probability reads can start after the incoming acquire, while other warps rebuild the FP8 activation. After the tensor operations, a single warp can reduce the partials directly. Alternatively one, two or four warps write rounded partials to shared memory. Only the participating warps join the final barrier. The global worker count, ticket queues, atomic rank publication and PDL handoff are separate decisions. The paired controls switch off local rank reconstruction when the preceding grid publishes the rank.
+
+Use the [prefix bank](#prefix-preparation-and-earlier-full-window-passes) with the environment above. Run each comparison and its interval trace on the same device. The archived runs used a separate H100 per region. The loop below also works sequentially on one H100.
+
+```bash
+export model
+export out="$PWD/.agentlog/qwen4-teams"
+export bank="$PWD/.agentlog/qwen4-full/bank"
+export parent="$PWD/experiments/warp_factory/results/inst-qwen4-binding-h100.json.gz"
+mkdir -p "$out"
+na run bash -eu <<'RUN'
+common=(--model "$model" --prefix-bank "$bank")
+for i in 0 1 2 3; do
+    case "$i" in
+        0) points=(16 256 1024) ;;
+        1) points=(2048 4096 8192 16384 32768) ;;
+        2) points=(65536 131072 262144) ;;
+        3) points=(524288 786432 1048511) ;;
+    esac
+    probe=(python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$parent"
+        --points "${points[@]}" --seed 421954)
+    "${probe[@]}" --teams "$i" --output "$out/teams-$i.json.gz"
+    if (( i == 1 || i == 3 )); then
+        python tests/script/warp_qwen4_signals.py "${common[@]}" --trials "$out/teams-$i.json.gz" \
+            --output "$out/teams-$i-signals.json.gz" --arms lookup overlap read fold tail joint \
+            late direct serial cta striped same teams-8 no-hint early link-stream link-published \
+            link-static-264 link-w264-q8-p1 link-static-512 link-w512-q1-p1
+    fi
+done
+RUN
+common=(--model "$model" --prefix-bank "$bank")
+trials=()
+for name in teams-{0..3}; do trials+=(--trials "$out/$name.json.gz"); done
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" --warm "$parent" --parent "$parent" \
+    "${trials[@]}" --exchange --probe teams --width 10 --epochs 28 --seed 641263 --output "$out/flow.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run "${search[@]}" --resume --extend --reprobe trips
+for i in 2 3; do
+    if (( i == 2 )); then points=(65536 131072 262144); else points=(524288 786432 1048511); fi
+    na run python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$out/flow.json.gz" \
+        --isolate-region "$i" --points "${points[@]}" --seed 421951 --steps 12 --repeats 15 \
+        --output "$out/trips-$i.json.gz"
+done
+python -m qwen4.flow_report --interaction index_read index_tiles index_read+index_tiles "$out"/trips-?.json.gz
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --seed 52819 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" --policy "$out/flow.json.gz" \
+    --output "$out/exposure.json.gz"
+python -m qwen4.flow_report --timeline --queues --resources "$out/flow.json.gz" "$out"/teams-?.json.gz
+python -m qwen4.flow_report --relative-to joint "$out/teams-3.json.gz"
+python -m qwen4.flow_report --interaction overlap tail joint "$out"/teams-?.json.gz
+```
+
+The first restart exchanges placements between regions. On the next restart, `--reprobe trips` reserves part of the initial screen for changes to query lifetime, worker count and block width together. The generator tries keeping a query in registers only if some workers can reuse it for another tile. The remaining slots can still test other families. Prior observations and rejections survive both restarts. The checkpoint records each requested family at its starting round. Resume an interrupted pass with `--resume` alone.
+
+The archived restart changed `index_tiles` and `index_read` together in regions 2 and 3. To reproduce the four-way comparison independently of new search results, use the archived `experiments/warp_factory/results/inst-qwen4-flow-h100.json.gz` as the parent of `--isolate-region`. This option compares a region with its pre-exchange policy. It requires unchanged ownership and one to six changed fields. For a different winner, use the actual field names in `--interaction`.
+
+The [controls](RESULTS.md#sharing-rank-work-and-overlapping-the-final-reduction) price local work sharing and connections at each length. Use `--interaction LEFT RIGHT BOTH` for matched trials containing two edits separately and together. The tool forms the difference within each shuffled repeat before taking a median. Negative interaction means the joint change saved more time than a sum of the individual effects would predict. The search confirms complete schedules with fresh replays.
 
 ### Reproduce the launch binding search
 

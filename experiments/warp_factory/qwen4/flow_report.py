@@ -81,6 +81,26 @@ def placements(search):
             print(f"  {count:3} × {cfg}")
 
 
+def interaction(report, left, right, joint, reference="incumbent"):
+    """Estimate the part of a measured joint change unexplained by two separate changes.
+
+    Match all four arms *within* a shuffle before taking medians. This
+    preserves correlated timing noise and avoids adding median deltas.
+    """
+    arms = (reference, left, right, joint)
+    if len(set(arms)) != len(arms) or not set(arms) <= report["paired"].keys() | {"incumbent"}:
+        raise ValueError("Choose four distinct arms from one paired measurement")
+    for n, row in report["rows"].items():
+        groups = zip(*(row["samples"][arm] for arm in arms), strict=True)
+        trials = [
+            (a - base, b - base, both - base, (both - a) - (b - base))
+            for base, a, b, both in groups
+        ]
+        if not trials or len(trials) != report["repeats"]:
+            raise ValueError("Incomplete matched repetitions")
+        yield (int(n), *(1000 * median(col) for col in zip(*trials, strict=True)))
+
+
 def connections(report, incumbent=False, *, reference=None):
     print("Median paired change in µs/token at each prompt length")
     print(f"{'variant':29} {'control':12}", " ".join(f"{n:>9}" for n in report["rows"]))
@@ -180,10 +200,26 @@ if __name__ == "__main__":
     parser.add_argument(
         "--resources", action="store_true", help="Show changes in resources and estimated grid waves"
     )
+    parser.add_argument(
+        "--interaction", nargs=3, metavar=("LEFT", "RIGHT", "BOTH"),
+        help="Price two separate changes and their combination against the same reference",
+    )
     args = parser.parse_args()
     for path in args.search:
         print(path.name)
         report = read(path)
+        if args.interaction:
+            if "paired" not in report:
+                parser.error("--interaction requires paired measurements")
+            try:
+                rows = list(interaction(report, *args.interaction, args.reference or "incumbent"))
+            except ValueError as exc:
+                parser.error(str(exc))
+            print("Median matched µs/token. Interaction = both − left − right + reference per trial.")
+            print(f"{'prompt':>10} {'left':>10} {'right':>10} {'both':>10} {'interaction':>12}")
+            for n, a, b, both, extra in rows:
+                print(f"{n:10d} {a:10.1f} {b:10.1f} {both:10.1f} {extra:12.1f}")
+            continue
         if "paired" in report:
             if args.reference not in (None, "incumbent") and args.reference not in report["paired"]:
                 parser.error(f"Unknown trial arm {args.reference!r} in {path}")

@@ -562,3 +562,10 @@ Follow the [full-window procedure](../../experiments/warp_factory/qwen4/README.m
 
 * Use the [launch binding recipe](../../experiments/warp_factory/qwen4/README.md#reproduce-the-launch-binding-search) for `--bindings REGION` and `--bind-sites REGION`. The latter compares a generated dispatch to the incoming launch before changing its arguments. Run `qwen4.flow_report --relative-to ARM --resources` to compare two placements on the same samples. Use the matched uncapped grid as well as the capped cyclic grid when evaluating queue costs.
 * Check `warp_qwen4_flow_check.py --gpu` for a fixed launch with variable positions, tied scores and counter drainage across both sides of a cutoff. Validate the selected schedule and its verifier layout with the same emitter. Preserve the previous binary's wall samples when comparing search generations.
+
+### Reprice shared rank work on Qwen4
+
+* Follow the [warp team search](../../experiments/warp_factory/qwen4/README.md#reproduce-the-warp-team-search). Use `--teams REGION` to test the same independent rows with private lookups, local publication and an atomic arrival upstream. Run the two trace collections on the matching timing devices.
+* Check `--interaction overlap tail joint` on each trial file. Compare the same queue against both its worker cap and the original direct grid. Inspect the raw samples before treating a change as useful. Replay the combined candidate through the full optimizer and its restart.
+* `warp_qwen4_flow_check.py --gpu` covers tied scores, slot reuse, different lookup widths and both barriers. After a new emitter, recheck ordinary and verified outputs and run `--archive` against the matched measurements.
+* After a plateau, use `--resume --extend --reprobe FAMILY` to include new proposals in the first screen while preserving measurements. To check a winner against the pre-exchange policy, use `--isolate-region REGION` with the same prefix bank. For two changed fields compare both individual edits and their combination with `flow_report --interaction`.

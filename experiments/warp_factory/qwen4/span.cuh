@@ -9,12 +9,44 @@ template <int N, int W> D void branch_tail(Args a, B *sh) {
     }
 }
 
+// Split a repeated lookup among independent warp teams. Each team
+// consists of all readers of a consecutive range of ranks. The unrelated
+// BF16 rows can use the same warps while the selected warp walks the keys.
+template <int W, int Encoding, int Teams, int Leader, int Side, bool Whole>
+D int distribute(Args a, B *sh) {
+    constexpr int Ranks = 8 / Teams, Width = W * Ranks;
+    static_assert(8 % Teams == 0 && 0 <= Leader && Leader < Width);
+    __shared__ int chosen[8];
+    int team = warp / Width, member = warp % Width;
+    if (member == Leader)
+        select_rank<Encoding, Ranks>(a.get(9), (team + 1) * Ranks - 1, chosen);
+    if constexpr (Side) {
+        constexpr int Rows = 16 / Teams;
+        static_assert(Width >= Rows);
+        int worker = Side == 1 ? member : member / (Width / Rows);
+        bool take = Side == 1 ? member < Rows : member % (Width / Rows) == 0;
+        if (take) {
+            int r = team * Rows + worker;
+            int i = blockIdx.x * 16 + r;
+            float y = inner<512>(a.get(6) + i * 512, a.get(7));
+            if (!lane)
+                sh[r] = B(y);
+        }
+    }
+    if constexpr (Whole)
+        __syncthreads();
+    else
+        asm volatile("bar.sync %0, %1;" ::"r"(1 + team), "n"(Width * 32) : "memory");
+    return chosen[warp / W];
+}
+
 // Local ownership of successive reductions. W lanes of the K axis
 // (one warp each), all eight contributors and J output tiles per CTA.
 // The two folds and their BF16 rounding points retain SSA order.
 template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0, bool Rebuild = false,
           int Ahead = 0, bool Route = false, int Encoding = 0, bool Gated = false, int Read = 0,
-          int Send = 0>
+          int Send = 0, int Teams = 0, int Leader = 0, int Side = 0, bool Whole = false,
+          int Folders = 0, bool Gather = false>
 D void reduce_experts(Args a, Args out_args) {
     static_assert(8 * W * J <= 32);
     announce<Send, 0>(out_args);
@@ -24,9 +56,15 @@ D void reduce_experts(Args a, Args out_args) {
     int tile = blockIdx.x * J + warp / (8 * W);
     static_assert(N == 16 || J == 1);
     __shared__ B sh[16];
-    if constexpr (N < 16 && Moment == 0)
+    static_assert(!Teams || (J == 1 && Route && (N == 0 || !Side)));
+    static_assert(!Side || Teams);
+    if constexpr (!Side && N < 16 && Moment == 0)
         branch_tail<N, W>(a, sh);
-    int expert = row_owner<Route, Encoding>(a, e);
+    int expert;
+    if constexpr (Teams)
+        expert = distribute<W, Encoding, Teams, Leader, Side, Whole>(a, sh);
+    else
+        expert = row_owner<Route, Encoding>(a, e);
     auto w = a.get<uint4>(0) + (expert * 128 + tile) * 512;
     auto scale = a.get<float>(1) + (expert * 16 + tile / 8) * 4;
     auto x = a.get<unsigned>(2) + e * 128;
@@ -45,7 +83,7 @@ D void reduce_experts(Args a, Args out_args) {
             for (int k = 0; k < 4; k++)
                 data[i][k] = weight_packet<Read>(w + ((t + i * W) * 4 + k) * 32 + lane);
     }
-    if constexpr (N < 16 && Moment == 1)
+    if constexpr (!Side && N < 16 && Moment == 1)
         branch_tail<N, W>(a, sh);
     announce<Send, 1>(out_args);
     // The use of each early operand is checked at the launch cut.
@@ -75,7 +113,15 @@ D void reduce_experts(Args a, Args out_args) {
     announce<Send, 2>(out_args);
     wait_in(a);
     announce<Send, 3>(out_args);
-    if constexpr (N < 16 && Moment == 2)
+    // The probability writer can be in the preceding grid. Fetch only
+    // after the acquire and overlap these reads with conversion and MMA.
+    if constexpr (Gather) {
+        if (tid < 16)
+#pragma unroll
+            for (int k = 0; k < 9; k++)
+                prob[k] = out_args.get(1)[k];
+    }
+    if constexpr (!Side && N < 16 && Moment == 2)
         branch_tail<N, W>(a, sh);
 
 #pragma unroll
@@ -99,7 +145,27 @@ D void reduce_experts(Args a, Args out_args) {
     }
     __syncthreads();
     announce<Send, 4>(out_args);
-    if constexpr (!Direct) {
+    __shared__ float published[8][16];
+    if constexpr (Folders) {
+        // The CTA barrier above makes all 32 partials available. The
+        // second barrier covers just the writers and the final readers.
+        static_assert(J == 1 && 4 % Folders == 0);
+        if (warp < Folders) {
+            int c = tid % 16;
+#pragma unroll
+            for (int h = tid / 16; h < 8; h += Folders * 2) {
+                float y = 0;
+#pragma unroll
+                for (int k = 0; k < 4; k++)
+                    y += partial[0][h][k][c];
+                published[h][c] = b(y);
+            }
+            if constexpr (Folders == 1)
+                __syncwarp();
+            else
+                asm volatile("bar.sync 9, %0;" ::"n"(Folders * 32) : "memory");
+        }
+    } else if constexpr (!Direct) {
         if (tid < J * 8 * 16) {
             int j = tid / 128, h = tid % 128 / 16, c = tid % 16;
             float y = 0;
@@ -117,17 +183,19 @@ D void reduce_experts(Args a, Args out_args) {
 #pragma unroll
         for (int h = 0; h < 8; h++) {
             float y = 0;
-            if constexpr (Direct) {
+            if constexpr (Folders)
+                y = published[h][c];
+            else if constexpr (Direct) {
 #pragma unroll
                 for (int k = 0; k < 4; k++)
                     y += partial[j][h][k][c];
                 y = float(B(y));
             } else
                 y = float(raw[j][h][c]);
-            v += b(y * float((Ahead & 2) ? prob[h] : out_args.get(1)[h]));
+            v += b(y * float((Gather || (Ahead & 2)) ? prob[h] : out_args.get(1)[h]));
         }
         B side = N == 16 || tid < N ? out_args.get(2)[id] : sh[tid];
-        float out = b(b(v) + b(float(side) * float((Ahead & 2) ? prob[8] : out_args.get(1)[8])));
+        float out = b(b(v) + b(float(side) * float((Gather || (Ahead & 2)) ? prob[8] : out_args.get(1)[8])));
         if constexpr (Ahead & 1) {
 #pragma unroll
             for (int j = 0; j < 4; j++)

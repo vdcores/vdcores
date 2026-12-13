@@ -214,6 +214,7 @@ def flow_version():
             "registers.py",
             "traffic.py",
             "stripe.py",
+            "teams.py",
             "stripe.cuh",
             "program.py",
         )

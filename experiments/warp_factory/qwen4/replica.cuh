@@ -27,7 +27,8 @@ template <bool Gated = false> D unsigned rebuild_group(const B *ptr, float &sc) 
 
 // The requested rank alone is required to fetch a weight. A warp may
 // stop as soon as that rank is known. Later ranks have no side effects.
-template <int Encoding = 0> D int select_rank(const B *scores, int rank) {
+template <int Encoding = 0, int Count = 0>
+D int select_rank(const B *scores, int rank, int *published = nullptr) {
     __align__(16) U keys[8];
     if constexpr (Encoding == 2) {
         auto src = reinterpret_cast<const uint4 *>(scores) + 64;
@@ -51,6 +52,11 @@ template <int Encoding = 0> D int select_rank(const B *scores, int rank) {
         for (int j = 0; j < 8; j++)
             val = max(val, keys[j]);
         U win = __reduce_max_sync(~0u, val);
+        // A single traversal can publish any contiguous suffix of its
+        // winners. Only lane zero writes the team's disjoint slots.
+        if constexpr (Count)
+            if (!lane && i > rank - Count)
+                published[i] = 255 - (win & 255);
         if (i == rank)
             return 255 - (win & 255);
 #pragma unroll

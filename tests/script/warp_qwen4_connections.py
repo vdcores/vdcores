@@ -448,7 +448,15 @@ def queue_controls(base, sms):
         parents[name] = parent
 
     add("stream", handoff=False)
+    # Atomic publication replaces the local lookups. Retain the consumer
+    # fold and read timing even when the lookup teams disappear.
     add("published", publish=True, rank=0)
+    for k in sites:
+        cfg = arms["published"]["flow"][k]
+        if "sharing" in cfg:
+            keep = {a: b for a, b in cfg.pop("sharing").items() if a in ("folders", "gather")}
+            if keep:
+                cfg["sharing"] = keep
     # 512 independent output tiles and one probability job. At full
     # coverage only terminal claims remain. Keep the static loop as the
     # counterfactual even when all the work has been assigned offline.
@@ -486,6 +494,42 @@ def reprice_links(arms, parents, joint, sms, prefix=""):
     for name in ("stream", "published", f"static-{count}", f"w{count}-q8-p1", "static-512", "w512-q1-p1"):
         arms[prefix + name] = plans[name]
         parents[prefix + name] = joint if refs[name] == "incumbent" else prefix + refs[name]
+
+
+def team_controls(base, sms):
+    """Factor hidden work, local publication, and sharing across the outer grid."""
+    arms, parents, add = controlled_edits(base)
+    group = {k: v for k, v in base["flow"].items() if v.get("link") == "ranks"}
+    if not group or any(v.get("warps") != 4 or v.get("sharing") for v in group.values()):
+        raise ValueError("Expected a private four-warp projection per rank")
+
+    def place(name, parent="incumbent", **cfg):
+        add(name, parent, edits={k: dict(v, sharing=cfg) for k, v in group.items()})
+
+    lookup = dict(teams=4, leader=6)
+    overlap = dict(lookup, side=1)
+    finish = dict(folders=4, gather=True)
+    joint = {**overlap, **finish}
+    place("lookup", **lookup)
+    place("overlap", "lookup", **overlap)
+    place("read", gather=True)
+    place("fold", folders=4)
+    place("tail", "fold", **finish)
+    place("joint", **joint)
+    place("late", "joint", **overlap, folders=4)
+    place("direct", "joint", **overlap, gather=True)
+    place("serial", "joint", **lookup, **finish)
+    place("cta", "joint", **joint, whole=True)
+    place("striped", "joint", **dict(joint, side=2))
+    place("same", "joint", **dict(joint, leader=0))
+    for groups in (1, 2, 8):
+        place(f"teams-{groups}", "joint", **dict(joint, teams=groups, leader=32 // groups - 2))
+    for n in (1, 2):
+        place(f"fold-{n}", "joint", **dict(joint, folders=n))
+    for key, cfg in (("no-hint", dict(prefetch=0)), ("early", dict(announce=0))):
+        add(key, "joint", edits={k: dict(v, sharing=joint, **cfg) for k, v in group.items()})
+    reprice_links(arms, parents, "joint", sms, "link-")
+    return arms, parents
 
 
 def read_controls(base, sms):
@@ -957,8 +1001,10 @@ def run(args):
     # The same indexed parent covers the dense identity path and longest cache.
     # Disable early register issue for this matched comparison. Otherwise some
     # arms alone can fill their first register packet before dependency acquire.
-    binding = args.bind_sites if args.bind_sites is not None else args.bindings
-    factor = any(x is not None for x in (args.factor_restart, args.factor_first, args.marginals, binding))
+    binding = next((v for v in (args.teams, args.bind_sites, args.bindings) if v is not None), None)
+    factor = any(
+        x is not None for x in (args.factor_restart, args.factor_first, args.marginals, args.isolate_region, binding)
+    )
     dense = factor and max(args.points) + args.steps <= 2051
     if not factor:
         base = dict(version["validation"]["policy"][-1][1], stage_in=False)
@@ -967,9 +1013,12 @@ def run(args):
         base, arms, parents = factor_restart(version, args.factor_restart)
     elif args.factor_first is not None:
         base, arms, parents = factor_first(version, args.factor_first)
-    elif args.isolate:
-        base = version["peers"][-1]
-        arms, parents = isolate(base, version["validation"]["policy"][-1][1])
+    elif args.isolate or args.isolate_region is not None:
+        region = args.isolate_region if args.isolate_region is not None else len(version["peers"]) - 1
+        if not 0 <= region < len(version["peers"]):
+            raise ValueError("Choose a region from a resumed search")
+        base = version["peers"][region]
+        arms, parents = isolate(base, version["validation"]["policy"][region][1])
     elif args.coupled:
         base = version["validation"]["policy"][-1][1]
         arms, parents = coupled(base, workers)
@@ -982,7 +1031,9 @@ def run(args):
         base = policies[binding][1]
         info = registers.inspect(m, base)
         calls = skeleton(m, base)
-        if args.bind_sites is not None:
+        if args.teams is not None:
+            arms, parents = team_controls(base, workers // 2)
+        elif args.bind_sites is not None:
             arms, parents = binding_sites(calls, base)
         else:
             arms, parents = binding_controls(calls, base, workers // 2, dense)
@@ -1107,7 +1158,13 @@ if __name__ == "__main__":
         "--isolate", action="store_true", help="Separate field changes in the last region after restart"
     )
     group.add_argument(
+        "--isolate-region", type=int, metavar="REGION", help="Separate field changes in a region after restart"
+    )
+    group.add_argument(
         "--marginals", type=int, metavar="REGION", help="Test each edit alone and omitted from a promotion"
+    )
+    group.add_argument(
+        "--teams", type=int, metavar="REGION", help="Compare local sharing and launch connections"
     )
     group.add_argument(
         "--bind-sites", type=int, metavar="REGION", help="Separate launch replacement from scalar binding"

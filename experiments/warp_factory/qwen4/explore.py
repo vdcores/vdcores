@@ -13,7 +13,18 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import axes, movement, registers, replica, retime, span, stripe, tiling, traffic
+from . import (
+    axes,
+    movement,
+    registers,
+    replica,
+    retime,
+    span,
+    stripe,
+    teams,
+    tiling,
+    traffic,
+)
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -113,6 +124,36 @@ def memory_moves(flow, info, costs):
             sites = [pair for pair in group["sites"] if pair[0] in changed]
             for cap in caps:
                 yield registers.bind(changed, [(dict(group, sites=sites), cap)])
+
+
+def trip_grids(options, live, sms):
+    """Cross grid width with the lifetime of a read shared by consecutive tiles.
+
+    Halving either axis doubles the reuse opportunity per worker. Price
+    both decompositions of that worker count and a fixed-grid control.
+    """
+    lanes = options["index_lanes"]
+    rows = options.get("index_rows", 1)
+    threads, blocks = options.get("index_threads", 128), options.get("index_tiles", 4224)
+    if live * lanes <= rows * sms * min(DOMAIN["index_threads"]):
+        return
+    widths = DOMAIN["index_threads"]
+    grids = DOMAIN["index_tiles"]
+    aim = threads * blocks / 2
+    sizes = sorted(
+        product(widths, grids),
+        key=lambda p: (abs(p[0] * p[1] - aim), abs(p[0] - threads) / threads + abs(p[1] - blocks) / blocks),
+    )
+    base = (threads, blocks)
+    preferred = [p for p in sizes if p[0] == threads or p[1] == blocks][:2]
+    order = list(dict.fromkeys([*preferred, base, *sizes]))
+    # Keep the total issue width and packet shape separate. The query
+    # must have a second use to pay for extending its live range.
+    for mode in ("stream_hold", "hold", "stream", "default"):
+        for t, b in order:
+            if live * lanes <= rows * t * b and mode.endswith("hold"):
+                continue
+            yield dict(index_read=mode, index_threads=t, index_tiles=b)
 
 
 def private_grids(sms, resident):
@@ -261,6 +302,17 @@ def choices(m, options, profile):
             replicas["replica"].append(i)
         if replica.contract(m, c):
             replicas["contract"].append(i)
+    # A private or already shared layout can be retiled in place. From
+    # split ports, build the entire reader range and its internal teams
+    # together instead of requiring a prior promotion of that partition.
+    columns = next(tiling.columns(sms))
+    readers = {}
+    for i in replicas.get("ranks", ()):
+        pc = str(calls[i].first)
+        cfg = existing.get(pc, {})
+        readers[pc] = cfg if cfg.get("link") == "ranks" and cfg.get("columns") else columns
+    for layout in teams.proposals(readers, costs):
+        yield change("teams", layout)
     for kind, indices in replicas.items():
         configs = stripe.placements(True, sms) if kind == "ranks" else replica.layouts(kind, sms)
         for cfg in configs:
@@ -616,6 +668,8 @@ def choices(m, options, profile):
             for edit in rank_moves(options, low, live, sms):
                 if any(options.get(k, False) != v for k, v in edit.items()):
                     yield field("refine", edit, score)
+            for edit in trip_grids(options, live, sms):
+                yield field("trips", edit, score)
             for read in DOMAIN["index_read"]:
                 if read != options.get("index_read", "default"):
                     yield field("read", dict(index_read=read), score)
@@ -803,7 +857,10 @@ def propose(m, state, profile, width, seed, probe=None):
     batch = {}
     # After introducing a transform, spend at most half of the first
     # screen on coverage. The other slots still explore competing moves.
-    if probe and not state["rounds"]:
+    renewed = state.get("probes", {}).get(str(len(state["rounds"])))
+    if renewed:
+        probe = renewed
+    if probe and (renewed or not state["rounds"]):
         for move, plan in choices_by_kind.get(probe, [])[: width // 2]:
             batch[digest(plan)[:16]] = (move.kind, plan)
     if "isolate_from" in state:
@@ -913,7 +970,8 @@ def round_trip(m, state, points, args, *, donors=(), trials=None):
         from . import exchange
 
         # Leave room for at least one ordinary move alongside the probe.
-        reserved = int(bool(args.probe and not state["rounds"]))
+        renewed = state.get("probes", {}).get(str(i))
+        reserved = args.width // 3 if renewed else int(bool(args.probe and not state["rounds"]))
         count = (args.width + 1) // 2 - reserved
         if batch:
             count = min(count, args.width - len(batch) - 1)

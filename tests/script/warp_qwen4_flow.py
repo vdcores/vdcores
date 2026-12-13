@@ -92,6 +92,8 @@ def run(args):
             raise ValueError("Search configuration changed")
         if args.extend:
             for state in result["states"]:
+                if args.reprobe:
+                    state.setdefault("probes", {})[str(len(state["rounds"]))] = args.reprobe
                 state["stale"] = 0
                 state.pop("stop", None)
                 if args.exchange:
@@ -194,7 +196,12 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=61257)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--extend", action="store_true")
+    p.add_argument(
+        "--reprobe", metavar="FAMILY", help="Reserve part of the next restart for a new proposal family"
+    )
     args = p.parse_args()
+    if args.reprobe and not args.extend:
+        p.error("--reprobe requires --resume --extend")
     if args.extend and not args.resume:
         p.error("--extend requires --resume")
     run(args)

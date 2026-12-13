@@ -251,7 +251,11 @@ def emit_grid(conf):
         tail = f"{int(conf.get('direct', True))},{n},{t},{copy},{conf.get('ahead', 0)},{int(bool(rank))}"
         tail += f",{encoding},{gated}"
         read = traffic.operand(conf, "back_read")
-        if conf.get("announce"):
+        if "sharing" in conf:
+            from .teams import options
+
+            tail += f",{read},{conf.get('announce', 0)},{options(conf)}"
+        elif conf.get("announce"):
             tail += f",{read},{conf['announce']}"
         elif read:
             tail += f",{read}"
