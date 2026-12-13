@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from inst_sm import prefetch
 
-from . import packets, span, stripe
+from . import packets, replica, span, stripe
 from .cuda import (
     Args,
     InfeasiblePlacement,
@@ -38,6 +38,7 @@ def header():
         + "\n#undef cta\n#undef nt\n#undef idx\n"
         + Path(__file__).with_suffix(".cuh").read_text()
         + Path(__file__).with_name("carry.cuh").read_text()
+        + Path(__file__).with_name("replica.cuh").read_text()
         + Path(__file__).with_name("span.cuh").read_text()
         + Path(__file__).with_name("stripe.cuh").read_text()
         + Path(__file__).with_name("launch.cuh").read_text()
@@ -315,6 +316,11 @@ def lower(model, calls, conf, prepare, operand=None):
             raise ValueError("Conflicting warp assignment")
         emit_layout = span.emit if link in ("local", "history", "interleave") else stripe.emit
         src, threads, shape_blocks = emit_layout(model, calls, conf, hint)
+    elif link in ("replica", "contract", "ranges"):
+        if hint or any(p.quantum or p.fragment for p in phases):
+            raise ValueError("Conflicting job ownership")
+        adapter = replica.ranges if link == "ranges" else replica.emit
+        src, threads, shape_blocks = adapter(model, calls, conf)
     elif link == "carry":
         group, width = conf["warps"], conf["terms"]
         convert = int(bool(conf.get("convert")))
@@ -433,15 +439,19 @@ def lower(model, calls, conf, prepare, operand=None):
             len(model.actions["instructions"]), 512, device="cuda", dtype=torch.int
         )
     counter = C.c_void_p(model.flow_workspace[calls[0].first].data_ptr())
-    args = [Args((C.c_void_p * 12)(*(t.data_ptr() for t in c.operands)), c.n, 0, c.s, c.flags) for c in calls]
-    if conf.get("packet"):
+    args = [
+        Args((C.c_void_p * 12)(*(t.data_ptr() for t in c.operands)), c.n, 0, c.s, c.flags) for c in calls
+    ]
+    if conf.get("packet") or (link == "ranges" and replica.ports(model, calls[0])[0] == "packet"):
         if not hasattr(model, "packets"):
             model.packets = {}
-        w = calls[0].operands[0]
-        cache_key = (w.data_ptr(), band)
-        if cache_key not in model.packets:
-            model.packets[cache_key] = packets.encode(w, band)
-        args[0].p[9], args[0].p[10] = [v.data_ptr() for v in model.packets[cache_key]]
+        for call, arg in zip(calls, args, strict=True):
+            w = call.operands[0]
+            band = conf.get("band", 108)
+            cache_key = (w.data_ptr(), band)
+            if cache_key not in model.packets:
+                model.packets[cache_key] = packets.encode(w, band)
+            arg.p[9], arg.p[10] = [v.data_ptr() for v in model.packets[cache_key]]
     if operand is not None:
         args[0].p[11] = operand.data_ptr()
     params = (C.c_void_p * (1 + len(calls)))(*(C.addressof(a) for a in [*args, counter]))
@@ -535,7 +545,11 @@ def compose(model, options, flow, prepare=None):
                 output.append(weave(model, calls[i : i + n], conf, prepare))
             elif conf.get("link") == "stripe":
                 output.extend(stripe.partition(model, calls[i : i + n], conf, prepare))
-            elif conf.get("link") in ("bundle", "stripe_front", "stripe_back"):
+            elif conf.get("link") == "ranks":
+                output.extend(stripe.rank_partition(model, calls[i : i + n], conf, prepare))
+            elif conf.get("link") == "frontier":
+                output.extend(replica.merge(model, calls[i : i + n], conf, prepare))
+            elif conf.get("link") in ("bundle", "stripe_front", "stripe_back", "ranges"):
                 raise ValueError("Internal launch")
             else:
                 output.append(lower(model, calls[i : i + n], conf, prepare, operand))

@@ -119,7 +119,8 @@ template <int H, int T, int W, bool Rev> D void key_tiles(Args a, int job) {
 
 // Place N out of every 16 side outputs on this side of the cut. Spread
 // them over the grid by counting the side jobs before each logical rank.
-template <int G, int N> D void issue_stripe(Args a, Args c, unsigned *sync, int job) {
+template <int G, int N, bool Rebuild, int Load, int Cache, int Order, int Route>
+D void issue_stripe(Args a, Args c, unsigned *sync, int job) {
     constexpr int side = 128 * N / G, total = 512 + side;
     int before = (job * side + total - 1) / total;
     if constexpr (N > 0) {
@@ -133,10 +134,18 @@ template <int G, int N> D void issue_stripe(Args a, Args c, unsigned *sync, int 
         }
     }
     int block = job - before;
-    a.k = block;
-    a.flags = (G * 32) << 8;
-    routed<16, G>(a);
-    int g = block / 64 * 4 + block % 32 / 8;
-    if (publish_tile(sync + 32 + g, 16) && !warp)
-        quant_impl(c, g);
+    if constexpr (Load >= 0) {
+        issue_groups<G, Order, Load, Cache, Route>(a, block);
+    } else {
+        a.k = block;
+        a.flags = (G * 32) << 8;
+        routed<16, G>(a);
+    }
+    if constexpr (!Rebuild) {
+        int e = Order == 1 ? block % 8 : Order == 2 ? (block % 64) / 8 : block / 64;
+        int tile = Order == 1 ? block / 8 : Order == 2 ? block % 8 + block / 64 * 8 : block % 64;
+        int g = e * 4 + tile % 32 / 8;
+        if (publish_tile(sync + 32 + g, 16) && !warp)
+            quant_impl(c, g);
+    }
 }

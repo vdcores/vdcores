@@ -98,7 +98,7 @@ def connect(m, calls, flow):
     """
     for i, c in enumerate(calls):
         conf = flow.get(str(c.first), {})
-        if conf.get("link") != "history" or not conf.get("early"):
+        if conf.get("link") not in ("history","replica") or not conf.get("early"):
             continue
         prev = calls[i - 1]
         if (

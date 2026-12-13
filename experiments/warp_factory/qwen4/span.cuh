@@ -12,7 +12,8 @@ template <int N, int W> D void branch_tail(Args a, B *sh) {
 // Local ownership of successive reductions. W lanes of the K axis
 // (one warp each), all eight contributors and J output tiles per CTA.
 // The two folds and their BF16 rounding points retain SSA order.
-template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0>
+template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0, bool Rebuild = false,
+          int Ahead = 0, bool Route = false>
 D void reduce_experts(Args a, Args out_args) {
     static_assert(8 * W * J <= 32);
     start(out_args);
@@ -24,7 +25,7 @@ D void reduce_experts(Args a, Args out_args) {
     __shared__ B sh[16];
     if constexpr (N < 16 && Moment == 0)
         branch_tail<N, W>(a, sh);
-    int expert = a.get<int>(4)[e];
+    int expert = row_owner<Route>(a, e);
     auto w = a.get<uint4>(0) + (expert * 128 + tile) * 512;
     auto scale = a.get<float>(1) + (expert * 16 + tile / 8) * 4;
     auto x = a.get<unsigned>(2) + e * 128;
@@ -45,6 +46,30 @@ D void reduce_experts(Args a, Args out_args) {
     }
     if constexpr (N < 16 && Moment == 1)
         branch_tail<N, W>(a, sh);
+    // The use of each early operand is checked at the launch cut.
+    B saved[4], coeff[4], prob[9];
+    if constexpr (Ahead & 3) {
+        if (tid < 16) {
+            if constexpr (Ahead & 1) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    saved[j] = out_args.get(4)[blockIdx.x * 16 + tid + 2048 * j];
+                    coeff[j] = out_args.get(5)[256 + j];
+                }
+            }
+            if constexpr (Ahead & 2) {
+#pragma unroll
+                for (int j = 0; j < 9; j++)
+                    prob[j] = out_args.get(1)[j];
+            }
+        }
+    }
+    float scales[Groups];
+    if constexpr (Ahead & 4) {
+#pragma unroll
+        for (int i = 0; i < Groups; i++)
+            scales[i] = scale[t + i * W];
+    }
     wait_in(a);
     if constexpr (N < 16 && Moment == 2)
         branch_tail<N, W>(a, sh);
@@ -52,7 +77,21 @@ D void reduce_experts(Args a, Args out_args) {
 #pragma unroll
     for (int i = 0; i < Groups; i++) {
         int g = t + i * W;
-        packet_mma<Early == 2>(w, data[i], x, scale, xs, g, partial[tile % J][e][g]);
+        if constexpr (Rebuild) {
+            static_assert(Early == 2 && J == 1);
+            float f;
+            U word = rebuild_group(a.get(8) + 1024 * e + 128 * g + 4 * lane, f);
+            WarpDot dot;
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                U lo = __shfl_sync(~0u, word, 8 * r + lane % 4);
+                U hi = __shfl_sync(~0u, word, 8 * r + 4 + lane % 4);
+                dot.step(data[i][r], lo, hi);
+            }
+            dot.finish((Ahead & 4 ? scales[i] : scale[g]) * f, partial[0][e][g]);
+        } else {
+            packet_mma<Early == 2>(w, data[i], x, scale, xs, g, partial[tile % J][e][g]);
+        }
     }
     __syncthreads();
     if constexpr (!Direct) {
@@ -80,11 +119,16 @@ D void reduce_experts(Args a, Args out_args) {
                 y = float(B(y));
             } else
                 y = float(raw[j][h][c]);
-            v += b(y * float(out_args.get(1)[h]));
+            v += b(y * float((Ahead & 2) ? prob[h] : out_args.get(1)[h]));
         }
         B side = N == 16 || tid < N ? out_args.get(2)[id] : sh[tid];
-        float out = b(b(v) + b(float(side) * float(out_args.get(1)[8])));
-        update_streams(out_args.get(4), out_args.get(5), id, out);
+        float out = b(b(v) + b(float(side) * float((Ahead & 2) ? prob[8] : out_args.get(1)[8])));
+        if constexpr (Ahead & 1) {
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                out_args.get(4)[id + j * 2048] = B(float(saved[j]) + b(out * float(coeff[j])));
+        } else
+            update_streams(out_args.get(4), out_args.get(5), id, out);
     }
 }
 

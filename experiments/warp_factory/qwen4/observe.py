@@ -10,7 +10,7 @@ import torch
 from .runtime import compile_graph, index_stage
 
 
-def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None, dense=False):
+def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None, dense=False, edges=False):
     from inst_bench import instrument, trace_summaries
     from profile_plan import build_tracer, check
 
@@ -64,6 +64,10 @@ def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None, dens
                         overlap=meta["concurrent_kernel_us"],
                     )
                 )
+                if edges:
+                    # Summed edge intersections are diagnostic, not latency saved.
+                    samples[-1]["pdl_us"] = sum(e["overlap_us"] for e in meta["pdl_edges"])
+                    samples[-1]["active_edges"] = sum(e["overlap_us"] > 0 for e in meta["pdl_edges"])
                 model.pos += 1
             costs = {k: median(s["roles"][k] for s in samples) for k in roles}
             rows[point] = dict(cost=costs, samples=samples)

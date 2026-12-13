@@ -109,21 +109,117 @@ def workers(conf, jobs, body):
     return src, count
 
 
+def check_reuse(model, calls, conf, route):
+    """Inputs carried across the cut must have finished all their writers."""
+    a, q, d, out = calls
+    if conf.get("repeat") and not model.readers[q.end - 1] <= set(d.instructions()):
+        raise ValueError("Recomputed packets have outside readers")
+    stage = conf.get("ahead", 0)
+    if stage not in range(8) or (stage & 4 and not conf.get("repeat")):
+        raise ValueError("Unavailable scale or residual")
+    early = list(out.operands[4:6]) if stage & 1 else []
+    if stage & 2:
+        early.append(out.operands[1])
+    writers = [a.operands[5], a.operands[8], *q.operands[1:]]
+    if route:
+        if conf["rows"] or stage & 2 or conf["moment"] != 2 or conf.get("load", -1) < 0:
+            raise ValueError("Replicated ranks must wait for side data and probabilities")
+        writers.extend(route.operands[1:3] + route.operands[6:])
+        early.append(route.operands[0])
+    for x, y in product(early, writers):
+        if x.data_ptr() < y.data_ptr() + y.nbytes and y.data_ptr() < x.data_ptr() + x.nbytes:
+            raise ValueError("Read crosses an unfinished writer")
+
+
+def rank_cut(m, group):
+    """The rank lookup is pure. Probability and activation stores still need one owner."""
+    if len(group) != 6:
+        return False
+    p, r, a, q, d, out = group
+    if (
+        len(p.operands) != 3
+        or p.n != 1281
+        or len(r.operands) != 7
+        or not span.matches(m, p, "mv")
+        or not span.matches(m, r, "route", "quant", "shared_act")
+        or not cut(m, group[2:])
+    ):
+        return False
+    return all(
+        x.data_ptr() == y.data_ptr()
+        for x, y in (
+            (p.operands[2], r.operands[0]),
+            (p.operands[1], r.operands[3]),
+            (r.operands[1], a.operands[4]),
+            (r.operands[1], d.operands[4]),
+            (r.operands[2], out.operands[1]),
+            (r.operands[4], a.operands[2]),
+            (r.operands[5], a.operands[3]),
+            (r.operands[6], a.operands[7]),
+        )
+    )
+
+
+def rank_partition(model, group, conf, prepare):
+    from . import ready
+    from .flow import lower
+
+    if not rank_cut(model, group) or conf.get("rank") not in (1, 2):
+        raise ValueError("Incompatible rank inputs")
+    # Recover the range writing the scores and independent activation
+    # packets. Move the other jobs into the next independent tile grid.
+    p, r = group[:2]
+    parts = list(ready.plan(model, [p, r], dict(warps=conf["width"])))
+    first, spec = parts[0]
+    if len(parts) != 2 or {c.first for c in first} != {p.first, r.extra[0][0]}:
+        raise ValueError("Missing independent packets")
+    head = lower(model, first, spec, prepare)
+    # One logical output can have several grid slices. Publish each SSA port once.
+    head = replace(head, extra=r.extra[:1])
+    route = replace(r, extra=r.extra[1:])
+    return [head, *partition(model, group[2:], conf, prepare, route)]
+
+
+def emit_grid(conf):
+    g, w, n, t = conf["front"], conf["warps"], conf["rows"], conf["moment"]
+    if g not in (4, 8, 16) or w not in (1, 2, 4) or n not in range(17) or t not in (0, 1, 2):
+        raise ValueError("Invalid cut geometry")
+    load, cache, order = (conf.get(k, v) for k, v in (("load", -1), ("cache", 0), ("order", 0)))
+    if (
+        load not in range(-1, 4)
+        or cache not in range(3)
+        or order not in range(3)
+        or (load < 0 and (cache or order))
+    ):
+        raise ValueError("Invalid packet issue schedule")
+    rank = conf.get("rank", 0)
+    copy = int(bool(conf.get("repeat")))
+    args = "Args a0,Args a1,unsigned *sync"
+    if conf["link"] == "stripe_back":
+        tail = f"{int(conf.get('direct', True))},{n},{t},{copy},{conf.get('ahead', 0)},{int(bool(rank))}"
+        return args, f"reduce_experts<{w},2,1,{tail}>(a0,a1);", 256 * w, 128
+    count = 512 + 128 * n // g
+    job = f"issue_stripe<{g},{n},{copy},{load},{cache},{order},{rank}>(a0,a1,sync,job);"
+    pre = "start(a1);"
+    if rank:
+        args = "Args a0,Args a1,Args side,unsigned *sync"
+        pre += "a0.p[9]=side.p[0];"
+        job = f"""if(job<{count}){{{job}}}
+            else if(job=={count}){{if(!warp)run_ordered(side);}}
+            else {{
+               int i=(job-{count + 1})*blockDim.x+tid;
+               side.get(6)[i]=B(b(silu(float(side.get(0)[i+257])))*float(side.get(0)[i+257+512]));
+            }}"""
+        count += 1 + 16 // g
+    body, blocks = workers(conf, count, job)
+    return args, pre + body, 32 * g, blocks
+
+
 def emit(model, calls, conf, hint):
     link = conf["link"]
     args = "Args a0,unsigned *sync"
     if link in ("stripe_front", "stripe_back"):
-        args = "Args a0,Args a1,unsigned *sync"
-        g, w, n, t = conf["front"], conf["warps"], conf["rows"], conf["moment"]
-        if g not in (4, 8, 16) or w not in (1, 2, 4) or n not in range(17) or t not in (0, 1, 2):
-            raise ValueError("Invalid cut geometry")
-        if link == "stripe_front":
-            body, blocks = workers(conf, 512 + 128 * n // g, f"issue_stripe<{g},{n}>(a0,a1,sync,job);")
-            body = "start(a1);" + body
-            threads = 32 * g
-        else:
-            threads, blocks = 256 * w, 128
-            body = f"reduce_experts<{w},2,1,true,{n},{t}>(a0,a1);"
+        args, body, threads, blocks = emit_grid(conf)
     elif len(calls) != 1 or link != form(model, calls[0]):
         raise ValueError("Expected one packed stripe")
     elif link == "retain":
@@ -142,18 +238,87 @@ def emit(model, calls, conf, hint):
     return f"__global__ void ENTRY({args}){{{hint}{body}}}", threads, blocks
 
 
-def partition(model, calls, conf, prepare):
+def partition(model, calls, conf, prepare, route=None):
     from .flow import lower
 
     if not cut(model, calls) or "hint" in conf:
         raise ValueError("Live or incompatible cross-cut rows")
     a, q, d, out = calls
-    late = replace(d, operands=d.operands + a.operands[6:8])
-    first = lower(model, [a, q], dict(conf, link="stripe_front"), prepare)
+    if bool(conf.get("rank")) != bool(route):
+        raise ValueError("Incomplete rank assignment")
+    check_reuse(model, calls, conf, route)
+    ports = d.operands + a.operands[6:8] + (a.operands[5],)
+    early = [a, q]
+    if route:
+        ports += (route.operands[0],)
+        early.append(route)
+        # The token for the following PDL acquire is still sent by q.
+        early[-1] = replace(route, flags=q.flags)
+    late = replace(d, operands=ports)
+    first = lower(model, early, dict(conf, link="stripe_front"), prepare)
     last = lower(model, [late, out], dict(conf, link="stripe_back"), prepare)
+    if prepare is None and conf.get("repeat"):
+        # q supplies the trigger argument but its actions now execute at use.
+        first = replace(first, extra=tuple(x for x in first.extra if x != (q.first, q.end)))
+        last = replace(last, extra=last.extra + ((q.first, q.end),))
     if prepare is None and conf["rows"] < 16:
         # Record the owner of the final SSA publication. Earlier stripes
         # are private to this pair and reach the last CTA through the cut.
         first = replace(first, extra=tuple(r for r in first.extra if r not in a.extra))
         last = replace(last, extra=last.extra + a.extra)
     return [first, last]
+
+
+def placements(rank, sms):
+    """Rank alternatives by per-warp serial work, then the load and lifetime tradeoff.
+
+    Start with a wave that loads each K group once and a fully deferred
+    side branch. Also expose smaller groups and changes to one dimension
+    at a time, so a combined proposal need not win to seed a neighbor.
+    """
+    link = "ranks" if rank else "stripe"
+    base = dict(
+        link=link,
+        length=6 if rank else 4,
+        front=16,
+        warps=4,
+        rows=0,
+        moment=2 if rank else 0,
+        ahead=5 if rank else 7,
+        load=3,
+        cache=0,
+        order=0,
+        direct=True,
+        repeat=True,
+    )
+    if rank:
+        base.update(rank=2, width=2)
+    yield base
+    domain = dict(front=(8, 4), warps=(2, 1), order=(2, 1), cache=(2, 1), direct=(False,), load=(0, 1, 2))
+    if rank:
+        domain.update(rank=(1,), width=(1, 4, 8, 16))
+    else:
+        domain["moment"] = (1, 2)
+    domain["ahead"] = tuple(i for i in range(8) if not rank or not i & 2)
+    capacity = max(0, 4 * sms - 512)
+    guess = min(16, capacity * 16 // 128)
+    if not rank:
+        domain["rows"] = sorted(range(1, 17), key=lambda n: abs(guess - n))
+    for field, values in domain.items():
+        for value in values:
+            if value != base[field]:
+                yield dict(base, **{field: value})
+    # Rotate ownership, gather order and branch size jointly. Keep both
+    # direct and staged reductions, plus producer-side materialization.
+    for g, w, order, rows, repeat in product(
+        (16, 8, 4), (4, 2, 1), (0, 1, 2), (0,) if rank else (0, 4, 8, 16), (True, False)
+    ):
+        yield dict(
+            base,
+            front=g,
+            warps=w,
+            order=order,
+            rows=rows,
+            repeat=repeat,
+            ahead=base["ahead"] if repeat else base["ahead"] & 3,
+        )

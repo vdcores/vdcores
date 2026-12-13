@@ -13,7 +13,7 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import span, stripe
+from . import replica, span, stripe
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -50,7 +50,11 @@ def rebind(m, options, calls, costs, sms):
     from .exchange import components
 
     ports = dict(
-        dispatch=True, interleave=True, shared_first=False, gu=max(4, options.get("gu", 4)), fold_combine=True
+        dispatch=True,
+        interleave=True,
+        shared_first=False,
+        gu=max(4, options.get("gu", 4)),
+        fold_combine=True,
     )
     patch = {k: v for k, v in ports.items() if options.get(k, False) != v}
     if not patch:
@@ -123,6 +127,40 @@ def choices(m, options, profile):
 
     sms = profile["sms"]
     yield from rebind(m, options, calls, costs, sms)
+    # New assignments are built from the split ports even when the incumbent
+    # owns a non-contiguous branch or has already fused several launches.
+    replicas = defaultdict(list)
+    for i, c in enumerate(calls):
+        if stripe.rank_cut(m, calls[i : i + 6]):
+            replicas["ranks"].append(i)
+        if replica.private(m, calls[i : i + 2]):
+            replicas["replica"].append(i)
+        if replica.contract(m, c):
+            replicas["contract"].append(i)
+    for kind, indices in replicas.items():
+        configs = stripe.placements(True, sms) if kind == "ranks" else replica.layouts(kind, sms)
+        for cfg in configs:
+            yield change(kind, {str(calls[i].first): cfg for i in indices})
+    fields = defaultdict(list)
+    for first, end, plan in replica.frontiers(m, calls):
+        geometry = tuple(tuple(replica.ports(m, calls[first + j])[3:] for j in layer) for layer in plan)
+        fields[geometry].append((first, end))
+    for sites in fields.values():
+        for warps in (1, 2, 4, 8, 16, 32):
+            for reverse in (False, True):
+                for early in (True, False):
+                    layout = {}
+                    for i, end in sites:
+                        cfg = existing.get(str(calls[i].first), {})
+                        layout[str(calls[i].first)] = dict(
+                            link="frontier",
+                            length=end - i,
+                            warps=warps,
+                            reverse=reverse,
+                            early=early,
+                            band=cfg.get("band", 108),
+                        )
+                    yield change("parallel", layout)
     # A register axis is independent of the source grid and CTA shape.
     starts = defaultdict(list)
     for i, c in enumerate(calls):
@@ -142,6 +180,9 @@ def choices(m, options, profile):
         configs = list(stripe.layouts(axis, sms, active.get(c.first, 0), c.threads // 32))
         for conf in configs:
             yield change(axis, {str(calls[i].first): conf for i in eligible})
+        if axis == "stripe":
+            for cfg in stripe.placements(False, sms):
+                yield change("rebuild", {str(calls[i].first): cfg for i in eligible})
         chosen = existing.get(str(c.first), {})
         base = chosen if chosen.get("link") == axis else configs[0]
         if axis in ("stripe", "reuse"):
@@ -428,7 +469,9 @@ def choices(m, options, profile):
     # Only the tile adapter changes above. These global choices change
     # live ranges and placement resources while keeping the SSA ports.
     if m.capacity > 2051:
-        score = sum(costs[str(c.first)] for c in calls if c.name.startswith(("index", "select", "histogram")))
+        score = sum(
+            costs[str(c.first)] for c in calls if c.name.startswith(("index", "select", "histogram"))
+        )
         # Derive arrival pressure from the number of live tiles. A single
         # CTA owns the direct case, while the longer path bids for enough
         # workers to cover the device before adding a second wave.
@@ -672,7 +715,7 @@ def prepare(m, batch, state):
     return valid
 
 
-def round_trip(m, state, points, args, *, donors=()):
+def round_trip(m, state, points, args, *, donors=(), trials=None):
     from .converge import confirmed, ratio
     from .observe import observe
     from .tune import evaluate
@@ -687,14 +730,24 @@ def round_trip(m, state, points, args, *, donors=()):
         state["profiles"].append(trace)
     profile = state["profiles"][-1]
     batch = {}
+    if trials and args.width >= 3:
+        from . import evidence
+
+        # A change to the operand bindings can invalidate an otherwise
+        # transferable edit. Bind both layouts before matching the ranges.
+        calls = skeleton(m, old)
+        sources = [(skeleton(m, report["parent"]), report) for report in trials]
+        batch = evidence.propose(calls, state, sources, points, args.width // 3)
     if donors:
         from . import exchange
 
         # Leave room for at least one ordinary move alongside the probe.
         reserved = int(bool(args.probe and not state["rounds"]))
         count = (args.width + 1) // 2 - reserved
+        if batch:
+            count = min(count, args.width - len(batch) - 1)
         if count:
-            batch = exchange.propose(m, state, profile, donors, count, Random(seed))
+            batch.update(exchange.propose(m, state, profile, donors, count, Random(seed)))
     if len(batch) < args.width:
         for key, trial in propose(m, state, profile, args.width, seed, args.probe).items():
             batch.setdefault(key, trial)

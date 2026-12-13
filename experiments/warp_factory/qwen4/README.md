@@ -42,6 +42,9 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | An independent branch pushes the grid into another wave | Split its rows across the cut. Keep the late rows in the CTA completing the next fold. Issue them before packet loads, after the loads or after the PDL wait. | Compare measured residency, the cost of extending register lifetimes and the global stores avoided |
 | Many heads share a key or a fold rereads temporary scores | Vary both register tile axes, the order of independent transpose jobs and the number of copies computing disjoint output ranges. | Key reads, exposed parallelism, repeated reductions, register pressure |
 | A reduction ends with many CTA arrivals | Batch several masks per arrival. For small inputs, publish warp ballots once and scan their counts in a CTA. | Worker count versus counter contention and the register cost of retaining masks |
+| A short pure expression ends in a global store and many readers | Move copies to individual consuming warps or CTAs. Retain one owner for each state mutation. | Repeated arithmetic and input reads versus arrivals and traffic for the intermediate |
+| A reduction leaves lanes idle | Contract the bottom levels of the tree into each lane and assign independent rows to subgroups. | Arithmetic per lane and unchanged accumulation order versus fewer active warps |
+| Several logical launches have disjoint writes | Rebuild ready sets from operand intervals. Interleave unrelated projections and cache updates on one grid. | Common block shape and synchronization may hurt one side |
 | A successor is ready before a whole grid finishes | Publish per-tile arrivals and let the final producer run the consumer. Also test PDL and independent launches. | Fan-in, counter traffic and launch overlap |
 | Successive phases have different job counts | Compare static assignment, cooperative barriers, atomic rendezvous, and one or several striped queues. Vary ticket size and the number of waves issued offline. | Cooperative grid limit, queue contention and drain time |
 | Sparse selection scales with unused capacity | Score live keys. Search lane width, grid and histogram geometry. Refine the winning bin with two 9-bit passes where possible. | The overflow path preserves exact top-512 order and ties |
@@ -74,9 +77,32 @@ na run "${mask[@]}"
 na run "${mask[@]}" --resume --extend
 src="$out/mask-search.json.gz"
 last=("${search[@]}" --parent "$src" --warm "$src" --seed 76363 --width 8
-    --output "$out/flow.json.gz")
+    --output "$out/radix.json.gz")
 na run "${last[@]}"
 na run "${last[@]}" --resume --extend
+src="$out/radix.json.gz"
+# To start at the measured parent instead, set src="$results/inst-qwen4-radix-h100.json.gz".
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$src" \
+    --replicas --seed 60343 --output "$out/replica-controls.json.gz"
+replicas=("${search[@]}" --parent "$src" --warm "$src" --seed 37103 --width 24
+    --probe ranks --output "$out/replicas.json.gz")
+na run "${replicas[@]}"
+cp "$out/replicas.json.gz" "$out/pivot.json.gz"
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$out/pivot.json.gz" \
+    --interactions --seed 84679 --output "$out/interactions.json.gz"
+na run "${replicas[@]}" --resume --extend
+src2="$out/replicas.json.gz"
+learn=("${search[@]}" --parent "$src2" --warm "$src2" --seed 43987 --width 12
+    --trials "$out/replica-controls.json.gz" --trials "$out/interactions.json.gz" --output "$out/flow.json.gz")
+na run "${learn[@]}"
+na run "${learn[@]}" --resume --extend
+python -m qwen4.flow_report --queues --placements --timeline "$out/flow.json.gz" "$out/replica-controls.json.gz"
+signals=(python tests/script/warp_qwen4_signals.py "${common[@]}")
+na run "${signals[@]}" --trials "$out/replica-controls.json.gz" --output "$out/signals.json.gz" \
+    --arms repeat repeat-all wait serial rank-cta rank-warp coissue contract history-reuse all-rank
+na run "${signals[@]}" --trials "$out/interactions.json.gz" --output "$out/interactions-signals.json.gz" \
+    --arms offset-0 offset-8-carry-1 offset-8-carry-0-reduce team-8-early reuse-cyclic reuse-q8-p1 \
+    ranks-cyclic ranks-q8-p0 ranks-q8-p1
 controls=(python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$parent")
 na run "${controls[@]}" --stripes --seed 88291 --output "$out/cuts.json.gz"
 na run "${controls[@]}" --masks --seed 16981 --output "$out/masks.json.gz" \
@@ -84,7 +110,7 @@ na run "${controls[@]}" --masks --seed 16981 --output "$out/masks.json.gz" \
 python -m qwen4.flow_report --queues --placements --timeline "$out/flow.json.gz" "$out/cuts.json.gz"
 python -m qwen4.flow_report --incumbent "$out/cuts.json.gz" "$out/masks.json.gz"
 na run python tests/script/warp_qwen4_layout.py "${common[@]}" \
-    --parent "$src" --seed 90733 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+    --parent "$out/pivot.json.gz" --seed 36571 --tile-widths --rounds 10 --output "$out/layout.json.gz"
 na run python tests/script/warp_qwen4_window_check.py --model "$model" --prefix-bank "$out/bank" \
     --policy "$out/flow.json.gz" \
     --points 16 256 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 786432 1048511
@@ -94,7 +120,15 @@ na run python tests/script/warp_qwen4_windows.py --model "$model" --prefix-bank 
 
 The single-position search uses CUPTI on the current best graph, shuffles full decode trials, combines parents and confirms improvements on longer paired runs. A promotion requires a 0.15% gain by both aggregate tests, at least two thirds of paired rounds faster, and no sampled length with a median regression of 1% or more. Three misses stop a region. A budget stop is recorded separately. Use `--through 262144` while preparing longer prefixes. Repeat the same invocation with `--resume` and remove `--through` once all snapshots exist. Add `--extend` to open a fresh pass over untested candidates. `--warm` transfers only schedules across code versions. Each completed search checks every logit over 16 serial steps against its parent.
 
-The archived [cross-cut search](../results/inst-qwen4-stripes-h100.json.gz) preceded the addition of the mask variants. The [mask search](../results/inst-qwen4-mask-search-h100.json.gz) preceded occupancy checks for cross-position kernels. For a fresh search on the current compiler use all three pairs of commands. To repeat only the final pass against the same starting schedules, set `src="$results/inst-qwen4-mask-search-h100.json.gz"` before defining `last`. The new `--probe FAMILY` option reserves up to half of each region’s first screen for a particular set of proposals. For example, `--probe mask` tests each available mask batch alongside other placements. This affects candidate order only. The usual logit checks and paired promotion criteria apply.
+The archived [cross-cut search](../results/inst-qwen4-stripes-h100.json.gz) preceded the addition of the mask variants. The [mask search](../results/inst-qwen4-mask-search-h100.json.gz) preceded occupancy checks for cross-position kernels. The [radix pass](../results/inst-qwen4-radix-h100.json.gz) provides the starting assignments for the new choices. To rerun the last two searches, use that file as `src` for both `--replicas` and the first `--probe ranks` search. To rerun just the feedback pass, use the archived replica controls and interactions with `src2="$results/inst-qwen4-replicas-h100.json.gz"`. The `--probe FAMILY` option reserves up to half of each region’s first screen for a particular set of proposals. For example, `--probe mask` tests each available mask batch alongside other placements. This affects candidate order only. The usual logit checks and paired promotion criteria apply.
+
+`replica.py` supports reassigning pure intermediate work to its consumers. The adapter verifies live ports, byte ranges and users before offering the move. For a recurrent update the four warps rebuilding history may overlap the row workers. Their input slots are disjoint from the one slot that advances. A second choice contracts the original shuffle tree while preserving the order of FP32 additions. Independent projection tiles and later cache writes can also occupy new grids formed at read/write frontiers.
+
+`stripe.placements` can move a conversion to every warp reading its output. Each consumer repeats the original BF16 rounding, group maximum and FP8 conversion before the tensor operation. Another placement derives a routed row from the scores independently in each warp or once per CTA. Separate jobs produce the shared branch and mixture weights. The early-load mask chooses residuals and coefficients, probabilities, or scales independently. A score-dependent reader cannot advance ahead of its producer. The original publication, PDL and runtime ticket variants remain in the search.
+
+`--trials` accepts a paired controls file from the same emitter and checkpoint. `evidence.py` uses nearby prefix lengths to rank changes by median paired gain discounted by median absolute deviation. It closes ownership changes over both measured plans and the destination. Independent fields or disjoint assignments can be joined. On a restart it also tests applying a change to only the more expensive occurrences according to CUPTI. At most one third of a screen uses these proposals. Replays on the new parent decide promotion. Repeat the flag to combine observations from multiple baselines. Resume checks all report digests. The `--interactions` sweep measures the handoff and maximum at each degree of warp overlap, then remeasures ticket queues on the new assignments. It takes the last indexed schedule from the first pass, preserved under `peers` in the extended search file. If that schedule uses a smaller team or omits an implementation, its unavailable controls are skipped. Omit `--arms` to trace all available variants in a new report.
+
+`warp_qwen4_signals.py` replays selected arms and their immediate controls on the same prefix bank, outside the latency benchmark. It stores per-step CUPTI measurements and reports the change in summed PDL overlap, total overlapping duration, span and the original paired event time in microseconds. Changing a launch cut changes the number of intervals. A long overlap can include a long wait. Use the independent latency test for promotion.
 
 `stripe.cut` matches an independent BF16 projection and a nested fold by their instruction ranges, operands and consumers. It rejects a second observer or an early read from the current launch. It can divide each group of 16 side results at any row. The early CTAs publish their rows to global memory. The remaining rows execute in the next reduction's warps and use its existing shared-memory barrier. Whole-branch placements are the endpoints. The split starts near the predicted last full resident wave. Actual resource limits and replay timings decide promotion.
 

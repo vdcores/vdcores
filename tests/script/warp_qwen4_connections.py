@@ -12,7 +12,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import span, stripe
+from qwen4 import replica, span, stripe
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -183,6 +183,130 @@ def stripes(m, base, workers):
     return arms, parents
 
 
+def replicas(m, base, workers):
+    """Isolate duplicated compute from operand issue, transfers and worker count."""
+    calls = skeleton(m, base)
+    types = {"ranks": [], "stripe": [], "contract": [], "replica": [], "frontier": []}
+    for i, c in enumerate(calls):
+        if stripe.rank_cut(m, calls[i : i + 6]):
+            types["ranks"].append(i)
+        if stripe.cut(m, calls[i : i + 4]):
+            types["stripe"].append(i)
+        if replica.private(m, calls[i : i + 2]):
+            types["replica"].append(i)
+        if replica.contract(m, c):
+            types["contract"].append(i)
+    for i, end, _ in replica.frontiers(m, calls):
+        if end - i == 4:
+            types["frontier"].append(i)
+    if tuple(map(len, types.values())) != (40, 40, 81, 30, 10):
+        raise ValueError("Missing a placement family in this parent")
+    arms, parents = {}, {}
+
+    def arm(name, config, parent="incumbent", **opts):
+        flow = base["flow"].copy()
+        configs = config if isinstance(config, list) else [config]
+        for cfg in configs:
+            for i in types[cfg["link"]]:
+                for c in calls[i : i + cfg.get("length", 1)]:
+                    flow.pop(str(c.first), None)
+                flow[str(calls[i].first)] = cfg
+        arms[name] = dict(base, flow=flow, **opts)
+        parents[name] = parent
+
+    sms = workers // 2
+    back = next(stripe.placements(False, sms))
+    material = dict(back, repeat=False, ahead=0)
+    arm("groups", material)
+    arm("publish-early", dict(material, ahead=3), "groups")
+    arm("repeat", dict(back, ahead=0), "groups")
+    arm("repeat-residual", dict(back, ahead=1), "repeat")
+    arm("repeat-probability", dict(back, ahead=2), "repeat")
+    arm("repeat-scales", dict(back, ahead=4), "repeat")
+    arm("repeat-all", back, "repeat")
+    arm("wait", back, "repeat-all", preload_dn=False)
+    arm("serial", dict(back, load=-1), "repeat-all")
+    arm("front-8", dict(back, front=8), "repeat-all")
+    arm("back-2", dict(back, warps=2), "repeat-all")
+    arm("reorder", dict(back, order=2), "repeat-all")
+    arm("two-fold", dict(back, direct=False), "repeat-all")
+    ranks = next(stripe.placements(True, sms))
+    arm("defer", dict(back, ahead=5, moment=2), "repeat-all")
+    arm("rank-cta", ranks, "defer")
+    arm("rank-warp", dict(ranks, rank=1), "rank-cta")
+    for name, plan, control in (("group", back, "repeat-all"), ("rank", ranks, "rank-cta")):
+        static = name + "-cyclic"
+        arm(static, dict(plan, workers=workers), control)
+        for lanes in (1, 8):
+            for prefix in (0, 1):
+                arm(
+                    f"{name}-q{lanes}-p{prefix}",
+                    dict(plan, workers=workers, lanes=lanes, prefix=prefix),
+                    static,
+                )
+    joint = dict(link="frontier", length=4, warps=1, early=True, band=110, reverse=False)
+    arm("coissue", joint)
+    arm("coissue-reverse", dict(joint, reverse=True), "coissue")
+    arm("coissue-8", dict(joint, warps=8), "coissue")
+    contract = dict(link="contract", warps=32, fold=2, stage=True)
+    arm("contract", contract)
+    arm("fold-1", dict(contract, fold=1), "contract")
+    arm("fold-4", dict(contract, fold=4), "contract")
+    private = dict(link="replica", length=2, warps=8, rows=2, offset=0, advance=True, early=True)
+    arm("history-reuse", private)
+    for offset in (2, 6, 8):
+        arm(f"history-offset-{offset}", dict(private, offset=offset), "history-reuse")
+    arm("delayed-products", dict(private, advance=False), "history-reuse")
+    arm("all", [joint, back, contract, private])
+    arm("all-rank", [joint, ranks, contract, private], "all")
+    return arms, parents
+
+
+def interactions(base, workers):
+    """Repeat interventions on the current assignments, including joint changes."""
+    arms, parents = {}, {}
+
+    def edit(name, link, parent="incumbent", **delta):
+        # A new plateau can omit an entire implementation. Its dependent
+        # comparisons are then unavailable as well.
+        if parent != "incumbent" and parent not in arms:
+            return
+        ref = arms.get(parent, base)
+        flow = ref["flow"].copy()
+        sites = [k for k, c in flow.items() if c.get("link") == link]
+        if not sites:
+            return
+        for k in sites:
+            flow[k] = dict(flow[k], **delta)
+        arms[name] = dict(ref, flow=flow)
+        parents[name] = parent
+
+    # The fold handoff and the shared maximum have different synchronization
+    # scopes. Measure each contrast separately at each degree of warp sharing.
+    for offset in (0, 4, 8):
+        shared = f"offset-{offset}"
+        edit(shared, "stage", offset=offset)
+        for atomic in (False, True):
+            carry = f"{shared}-carry-{int(atomic)}"
+            edit(carry, "carry", f"{shared}-carry-0" if atomic else shared, atomic=atomic)
+            edit(carry + "-reduce", "retain", carry, atomic=False)
+    limit = min((c["warps"] for c in base["flow"].values() if c.get("link") == "replica"), default=0)
+    for offset in (2, 4, 6, 8, 12, 16, 24, 28):
+        if offset > limit:
+            continue
+        for advance in (False, True):
+            name = f"team-{offset}"
+            parent = name if advance else "incumbent"
+            edit(name + ("-early" if advance else ""), "replica", parent, offset=offset, advance=advance)
+    for link in ("reuse", "ranks"):
+        static = link + "-cyclic"
+        edit(static, link, workers=workers)
+        for queues in (1, 8):
+            for prefix in (0, 1):
+                edit(f"{link}-q{queues}-p{prefix}", link, static, lanes=queues, prefix=prefix)
+    return arms, parents
+
+
 def paired(rows, key, parent):
     result = {}
     for n, row in rows.items():
@@ -208,7 +332,15 @@ def run(args):
     # arms alone can fill their first register packet before dependency acquire.
     base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
-    if args.masks:
+    if args.interactions:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = interactions(base, workers)
+        if not arms:
+            raise ValueError("The policy exposes no supported interactions")
+    elif args.replicas:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = replicas(m, base, workers)
+    elif args.masks:
         base = version["validation"]["policy"][-1][1]
         arms, parents = {}, {}
         for direct in (8192, 0):
@@ -236,9 +368,10 @@ def run(args):
         args.steps,
         offload=len(args.points) > 4,
     )
-    valid = prepare(m, {k: ("connection", v) for k, v in arms.items()}, dict(seen=[], visits={}, rejected={}))
+    trial = dict(seen=[], visits={}, rejected={})
+    valid = prepare(m, {k: ("connection", v) for k, v in arms.items()}, trial)
     if valid.keys() != arms.keys():
-        raise ValueError("Missing paired measurement")
+        raise ValueError(f"Missing paired measurement {trial['rejected']}")
     rows = evaluate(m, valid, snapshots, args.steps, args.repeats, args.seed, True, control=base)
     if m.flow_workspace.any():
         raise AssertionError("Nonzero counters after replay")
@@ -268,6 +401,8 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     group = p.add_mutually_exclusive_group()
+    group.add_argument("--interactions", action="store_true", help="Reprice the edges in an evolved plan")
+    group.add_argument("--replicas", action="store_true", help="Measure warp replication and issue scopes")
     group.add_argument("--masks", action="store_true", help="Measure direct scans and global arrivals")
     group.add_argument("--stripes", action="store_true", help="Measure cross-cut tiles and ticket overhead")
     group.add_argument("--spans", action="store_true", help="Measure nested folds, issue and warp ownership")

@@ -7,16 +7,17 @@ from random import Random
 
 import torch
 from warp_qwen4_check import FACTORY, shapes
-from warp_qwen4_connections import paired
+from warp_qwen4_connections import interactions, paired
+from warp_qwen4_signals import deltas
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest
-from qwen4 import span, stripe
+from qwen4 import evidence, replica, span, stripe
 from qwen4.compare import compare
 from qwen4.converge import confirmed
 from qwen4.cuda import Library, flow_version
 from qwen4.exchange import exchanges, frontiers, isolate, transplant
-from qwen4.explore import Move, edit_distance, neighbors, rebind, restart_axes
+from qwen4.explore import Move, choices, edit_distance, neighbors, rebind, restart_axes
 from qwen4.flow import Phase, build, early_inputs, emit, lower, resolve
 from qwen4.flow_report import timeline
 from qwen4.packets import choose_band, constant
@@ -25,7 +26,7 @@ from qwen4.ready import Slice, Work, layers, split
 from qwen4.ready import plan as plan_ranges
 from qwen4.runtime import Call, compile_graph
 from qwen4.tune import read
-from qwen4.window import Lookup, accept, fit_projection, placements
+from qwen4.window import Lookup, accept, fit_projection, options_for_window, placements
 
 
 def span_cases():
@@ -117,6 +118,61 @@ def check_spans():
     span.connect(model, pair, {**config, str(prev.first): dict(packet=True)})
     assert pair[0].flags & 2 and pair[1].flags & 1
     assert early_inputs(a, dict(packet=True, residual=3)) == (0, 3, 4)
+
+
+def check_replication():
+    m, _ = span_cases()
+    m.regions_by_pc = {r.first: r for r in m.regions}
+    m.weights = {r.reads[0]: m.buf[r.reads[0]] for r in m.regions if r.kind == "mv"}
+    calls = compile_graph(m, dict(dispatch=True, interleave=True, gu=8, fold_combine=True, mix_local=True))
+    # Erase all source geometries. The planner must see only operand
+    # intervals, private values, and shapes of supported instructions.
+    anon = [replace(c, name="anon", grid=7, threads=32) for c in calls]
+    groups = list(replica.frontiers(m, anon))
+    assert len(groups) == 11
+    start, end, plan = next(t for t in groups if t[1] - t[0] == 4)
+    assert plan == [[0, 2], [1, 3]]
+    pair = anon[start:end]
+    alias = torch.empty(128)
+    pair[0] = replace(pair[0], operands=(*pair[0].operands[:2], alias[8:]))
+    pair[2] = replace(pair[2], operands=(*pair[2].operands[:2], alias[:16]))
+    assert replica.frontier(m, pair) != plan
+    assert not replica.disjoint([alias[:9]], [alias[8:]])
+    assert replica.disjoint([alias[:8]], [alias[8:]])
+    spots = [i for i in range(len(anon)) if replica.private(m, anon[i : i + 2])]
+    assert len(spots) == 30
+    a, d = anon[spots[0] : spots[0] + 2]
+    value = m.actions["instructions"][a.first + 2]["outputs"][0]
+    m.uses[value].add(99999)
+    assert not replica.private(m, [a, d])
+    assert sum(replica.contract(m, c) for c in anon) == 81
+    assignments = list(replica.layouts("replica", 132))
+    assert any(0 < p["offset"] < p["warps"] for p in assignments)
+    for p in assignments:
+        rows = p["warps"] * p["rows"]
+        assert 128 % rows == 0 and p["offset"] + 4 <= 32
+        assert sum(i % (256 // rows) == 0 for i in range(4096 // rows)) == 16
+    ranks = [i for i in range(len(anon)) if stripe.rank_cut(m, anon[i : i + 6])]
+    assert len(ranks) == 40
+    group = calls[ranks[0] : ranks[0] + 6]
+    r = group[1]
+    cfg = next(stripe.placements(True, 132))
+    programs = set()
+    stripe.rank_partition(m, group, cfg, programs)
+    assert len(programs) == 3
+    for update in (dict(ahead=7), dict(moment=1), dict(rows=1)):
+        try:
+            stripe.check_reuse(m, group[2:], dict(cfg, **update), r)
+        except ValueError:
+            continue
+        raise AssertionError("Racing side input")
+    m.readers[group[3].end - 1].add(99999)
+    try:
+        stripe.check_reuse(m, group[2:], cfg, r)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Lost an outside reader")
 
 
 def check_fp8(lib, stream):
@@ -217,6 +273,19 @@ def check_fp8(lib, stream):
         )
     ]
     configs += [dict(policy, workers=137, lanes=k, chunk=2, prefix=int(k > 1)) for k in (1, 8)]
+    # Read-only packets are re-created in registers. Their former
+    # destinations should still hold the poison after every invocation.
+    copy = next(stripe.placements(False, 132))
+    configs += [
+        dict(copy, front=g, warps=w, rows=n, cache=k, order=order, direct=direct)
+        for g, w, n, k, order, direct in (
+            (16, 4, 0, 0, 0, True),
+            (8, 2, 5, 1, 2, False),
+            (16, 4, 8, 2, 1, True),
+            (8, 1, 16, 1, 1, True),
+        )
+    ]
+    configs += [dict(copy, workers=137, lanes=k, chunk=2, prefix=int(k > 1)) for k in (1, 8)]
     programs = set()
     for cfg in configs:
         stripe.partition(m, calls, cfg, programs)
@@ -231,12 +300,106 @@ def check_fp8(lib, stream):
             residual.copy_(initial)
             a.operands[8].fill_(torch.nan)
             raw.fill_(torch.nan)
+            if cfg.get("repeat"):
+                outputs[0].fill_(255)
+                outputs[1].fill_(torch.nan)
             for op in parts:
                 op.invoke(stream)
+            if cfg.get("repeat"):
+                assert (outputs[0] == 255).all() and outputs[1].isnan().all()
             got = a.operands[8].view(-1, 16)
             assert got[:, n:].isnan().all() and torch.equal(got[:, :n], shared[:, :n]), cfg
             assert raw.isnan().all() and torch.equal(residual, expected), cfg
             assert not m.flow_workspace.any()
+
+    # Compute a rank locally or share it inside a CTA. Provoke a full
+    # boundary tie so that rank selects the first eight physical IDs.
+    m.regions_by_pc = {r.first: r for r in m.regions}
+    skeleton = compile_graph(
+        span_cases()[0], dict(dispatch=True, interleave=True, gu=8, fold_combine=True, stage_in=True)
+    )
+    j = next(i for i, c in enumerate(skeleton) if stripe.rank_cut(m, skeleton[i : i + 6]))
+    p, r = skeleton[j : j + 2]
+    weights = rand(1281 * 2048).view(1281, 2048)
+    weights[:256].zero_()
+    source = rand(2048)
+    scores = rand(1281)
+    r = replace(r, operands=(scores, ids, extra[0], source, *a.operands[2:4], a.operands[7]))
+    p = replace(p, operands=(weights, source, scores), flags=0)
+    group = [p, r, *calls]
+    # The range splitter binds the independent quantization ports from the model.
+    m.buf.update(
+        x=source, input8=a.operands[2], input_scale=a.operands[3], scores=scores, shared_x=a.operands[7]
+    )
+    residual.copy_(initial)
+    for c in group:
+        launch(c)
+    reference = residual.clone()
+    assert ids.tolist() == list(range(8))
+    configs = [
+        dict(next(stripe.placements(True, 132)), rank=k, workers=count, lanes=lanes)
+        for k, count, lanes in ((1, 514, 0), (2, 514, 0), (2, 264, 8))
+    ]
+    programs = set()
+    for cfg in configs:
+        stripe.rank_partition(m, group, cfg, programs)
+    build(programs)
+    for cfg in configs:
+        parts = stripe.rank_partition(m, group, cfg, None)
+        assert sorted(pc for c in parts for pc in c.instructions()) == sorted(
+            pc for c in group for pc in c.instructions()
+        )
+        for _ in range(2):
+            ids.zero_()
+            scores.fill_(torch.nan)
+            a.operands[7].fill_(torch.nan)
+            residual.copy_(initial)
+            for c in parts:
+                c.invoke(stream)
+            assert ids.tolist() == list(range(8)) and torch.equal(residual, reference), cfg
+            assert not m.flow_workspace.any()
+
+
+def check_history(lib, stream):
+    m, _ = span_cases()
+
+    def rand(n, dtype=torch.bfloat16):
+        return (torch.randn(n, device="cuda") * 0.1).to(dtype)
+
+    calls = compile_graph(m, {})
+    m.lib = lib
+    i = next(i for i, c in enumerate(calls) if replica.private(m, calls[i : i + 2]))
+    a, d = calls[i : i + 2]
+    pos = torch.zeros(1, device="cuda", dtype=torch.int)
+    qkv = rand(8192, torch.float)
+    ab = rand(64, torch.float)
+    state = rand(4096 * 128, torch.float)
+    ring = rand(4 * 8192)
+    dst = rand(4096)
+    a = replace(a, operands=(rand(12352), rand(4 * 8192), ring, pos, qkv, ab, rand(32), rand(32)))
+    d = replace(d, operands=(state, qkv, ab, dst))
+    configs = [
+        dict(link="replica", length=2, early=False, advance=advance, warps=w, rows=n, offset=k)
+        for w, n, k, advance in [(4, 2, 0, False), (8, 2, 8, True), (16, 1, 14, False), (8, 4, 3, True)]
+    ]
+    programs = set()
+    for cfg in configs:
+        lower(m, [a, d], cfg, programs)
+    build(programs)
+    for slot in range(4):
+        pos.fill_(slot)
+        old_ring, old_state = ring.clone(), state.clone()
+        for c in [a, d]:
+            lib.bind(c.name, c.grid, c.threads, *c.operands)(stream)
+        expected = ring.clone(), state.clone(), dst.clone()
+        for cfg in configs:
+            ring.copy_(old_ring)
+            state.copy_(old_state)
+            for t in [qkv, ab, dst]:
+                t.fill_(torch.nan)
+            lower(m, [a, d], cfg, None).invoke(stream)
+            assert qkv.isnan().all() and ab.isnan().all()
+            assert all(torch.equal(x, y) for x, y in zip((ring, state, dst), expected, strict=True)), cfg
 
 
 def check_strided_scan(lib, stream):
@@ -295,8 +458,68 @@ def check_strided_scan(lib, stream):
         assert not m.flow_workspace.any()
 
 
+def check_evidence(calls):
+    subset, _ = interactions(dict(flow={"1": dict(link="replica", warps=4)}), 264)
+    assert set(subset) == {"team-2", "team-2-early", "team-4", "team-4-early"}
+    # Two independent field changes and a cut across an older join. A
+    # measurement for a short prefix need not transfer at the long one.
+    base = {"0": {"length": 2}, "7": {"warps": 2, "late": 1}}
+    arms = {
+        "a": dict(flow={**base, "7": {"warps": 1, "late": 1}}),
+        "b": dict(flow={**base, "7": {"warps": 2}}),
+        "c": dict(flow={"2": {"length": 2}, "7": base["7"]}),
+    }
+
+    def row(costs):
+        return dict(
+            median_ms=costs,
+            exact_logits=dict.fromkeys(costs, True),
+            matching_tokens=dict.fromkeys(costs, 8),
+            samples={k: [t, t, t] for k, t in costs.items()},
+        )
+
+    trials = dict(
+        parent=dict(flow=base),
+        backend="test",
+        checkpoint="test",
+        steps=8,
+        repeats=3,
+        arms=arms,
+        paired={k: dict(parent="incumbent") for k in arms},
+        rows={
+            "16": row(dict(incumbent=10, a=9, b=7, c=8)),
+            "512": row(dict(incumbent=10, a=11, b=12, c=13)),
+        },
+    )
+    evidence.validate(trials, "test", "test")
+    for corrupted in (dict(trials, steps=9), dict(trials, backend="changed"), dict(trials, repeats=2)):
+        try:
+            evidence.validate(corrupted, "test", "test")
+        except ValueError:
+            continue
+        raise AssertionError("Invalid observations accepted")
+    state = dict(best=dict(flow=base), seen=[])
+    proposed = evidence.propose(calls, state, [(calls, trials)], [32], 5)
+    joined = dict(flow={"2": {"length": 2}, "7": {"warps": 1}})
+    assert next(iter(proposed.values())) == ("paired-join", joined)
+    profile = {"rows": {"16": {"cost": {"0": 3, "6": 5, "7": 7}}}}
+    partial = evidence.focus(calls, state["best"], joined, profile)
+    assert partial == dict(flow={"2": {"length": 2}, "7": base["7"]})
+    assert not evidence.propose(calls, state, [(calls, trials)], [400], 5)
+    assert not evidence.propose(calls, state, [(calls, trials)], [16], 0)
+    state["seen"] = list(proposed)
+    assert not set(proposed) & evidence.propose(calls, state, [(calls, trials)], [16], 4).keys()
+    assert base["7"] == {"warps": 2, "late": 1}
+    # Split a separately bound operand, leaving only the last action compatible.
+    split = [Call("anon", None, 1, 32, i, i + 1) for i in range(8)]
+    state = dict(best=dict(flow={"7": base["7"]}), seen=[])
+    moves = evidence.propose(split, state, [(calls, trials)], [16], 8)
+    assert moves and all(set(plan["flow"]) == {"7"} for _, plan in moves.values())
+
+
 def cpu():
     check_spans()
+    check_replication()
 
     # 111 registers per thread on the four-position shared projection
     # leave no slot at 21 warps. Keep every lane of a collective together.
@@ -357,6 +580,7 @@ def cpu():
     # must move together, even when part of the first writer is noncontiguous.
     chain = [Call("op", None, 1, 32, a, b) for a, b in ((0, 2), (2, 4), (6, 7), (7, 8))]
     chain[0].extra = ((4, 6),)
+    check_evidence(chain)
     old = {"0": {"length": 2}, "7": {"warps": 2}}
     new = {"2": {"length": 2}, "7": {"warps": 4}}
     groups = exchanges(chain, old, chain, new)
@@ -412,6 +636,30 @@ def audit_archive():
     ownership = read(path / "inst-qwen4-ownership-h100.json.gz")
     stripes = read(path / "inst-qwen4-stripes-h100.json.gz")
     masks = read(path / "inst-qwen4-mask-search-h100.json.gz")
+    radix = read(path / "inst-qwen4-radix-h100.json.gz")
+    replicas = read(path / "inst-qwen4-replicas-h100.json.gz")
+    # Exercise the full generator from unassigned ports. A prior partition
+    # must not be needed to rediscover a combination or its competitors.
+    model = shapes(2052)
+    model.buf.default_factory = lambda: torch.empty(1)
+    model.regions_by_pc = {r.first: r for r in model.regions}
+    model.weights = {r.reads[0]: model.buf[r.reads[0]] for r in model.regions if r.kind == "mv"}
+    model.index_lib = model.lib
+    profile = replicas["states"][0]["profiles"][0]
+    model.bands = profile["bands"].copy()
+    fresh = dict(replicas["initial"][0], flow={})
+    families = {move.kind for move in choices(model, fresh, profile)}
+    assert {"replica", "contract", "parallel", "rebuild", "ranks", "partition"} <= families
+    assert {"ticket", "atomic", "grid", "pdl", "stripe-queue", "carry_signal"} <= families
+    assert replicas["config"]["probe"] == "ranks"
+    assert replicas["config"]["backend"] == search["config"]["backend"]
+    costs = read(path / "inst-qwen4-interactions-h100.json.gz")
+    arms, refs = interactions(costs["parent"], 264)
+    assert costs["arms"] == arms and all(costs["paired"][k]["parent"] == ref for k, ref in refs.items())
+    assert search["config"]["trials"] == [
+        digest(read(path / "inst-qwen4-replica-controls-h100.json.gz")),
+        digest(costs),
+    ]
     archive_version = exchange["config"]["backend"]
     connections = read(path / "inst-qwen4-connections-h100.json.gz")
     assert connections["backend"] == archive_version and connections["checkpoint"] == search["checkpoint"]
@@ -432,12 +680,28 @@ def audit_archive():
         ("spans", 33, exchange, ownership),
         ("cuts", 36, ownership, stripes),
         ("masks", 12, ownership, masks),
+        ("replica-controls", 39, radix, replicas),
+        ("interactions", 41, replicas, replicas),
     ):
         trials = read(path / f"inst-qwen4-{name}-h100.json.gz")
         assert (
-            trials["checkpoint"] == search["checkpoint"] and trials["backend"] == emitter["config"]["backend"]
+            trials["checkpoint"] == search["checkpoint"]
+            and trials["backend"] == emitter["config"]["backend"]
         )
-        assert trials["parent"] == source["validation"]["policy"][-1][1]
+        if emitter is replicas:
+            evidence.validate(trials, flow_version(), search["checkpoint"])
+            trace = read(path / f"inst-qwen4-{name}-signals-h100.json.gz")
+            assert trace["trials"] == digest(trials) and trace["uuid"] == trials["uuid"]
+            assert trace["deltas"] == list(deltas(trials, trace["profiles"]))
+            for profile in trace["profiles"].values():
+                assert profile["rows"].keys() == trials["rows"].keys()
+                for samples in profile["rows"].values():
+                    assert len(samples) == trace["repeats"]
+                    for sample in samples:
+                        assert 0 <= sample["active_edges"] <= profile["pdl"]
+                        assert sample["pdl_us"] >= 0 and 0 <= sample["idle"] <= sample["span"]
+        reference = source["peers"][-1] if name == "interactions" else source["validation"]["policy"][-1][1]
+        assert trials["parent"] == reference
         assert len(trials["arms"]) == count and set(trials["arms"]) == set(trials["paired"])
         for key, effect in trials["paired"].items():
             assert paired(trials["rows"], key, effect["parent"]) == effect["rows"]
@@ -454,7 +718,9 @@ def audit_archive():
         (ownership, exchange),
         (stripes, ownership),
         (masks, stripes),
-        (search, masks),
+        (radix, masks),
+        (replicas, radix),
+        (search, replicas),
     ):
         baseline = previous if run is exchange else source
         if run is lift or run is exchange:
@@ -498,6 +764,7 @@ def audit_archive():
     result = search["validation"]
     layouts = read(path / "inst-qwen4-layout-h100.json.gz")
     assert layouts["backend"] == flow_version() and layouts["tile_widths"]
+    assert layouts["policy"] == options_for_window(result["policy"])
     sizing = layouts["widths"]["8"]["resized"]["incumbent"]
     assert any(c["before"] == 21 and c["after"] < 21 and c["rows"] == 248320 for c in sizing)
     assert set(placements()) == {2, 3, 4, 6, 8}
@@ -527,7 +794,7 @@ def audit_archive():
             for trial in b["samples"]:
                 assert sum(k for _, k in trial["commits"]) == r["warp"]["steps"]
                 assert all(0 < k <= w for w, k in trial["commits"])
-        for label, source in (("exchange", exchange), ("ownership", ownership)):
+        for label, source in (("exchange", exchange), ("ownership", ownership), ("radix", radix)):
             prior = read(path / f"inst-qwen4-{label}-{name}-h100.json.gz")
             assert prior["warp"]["policy"] == source["validation"]["policy"]
             assert prior["vllm"] == r["vllm"] and prior["vllm_window"] == r["vllm_window"]
@@ -618,6 +885,7 @@ def gpu():
     stream = torch.cuda.current_stream().cuda_stream
     check_lowering(original, stream)
     check_fp8(original, stream)
+    check_history(original, stream)
     check_strided_scan(original, stream)
     scratch = torch.zeros(9216, device="cuda", dtype=torch.int)
     cache = torch.randn((4 + 262144, 128), device="cuda", dtype=torch.bfloat16)

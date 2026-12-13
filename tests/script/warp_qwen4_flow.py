@@ -12,6 +12,7 @@ from warp_qwen4_prefixes import LENGTHS
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest, save
 from qwen4.cuda import flow_version
+from qwen4.evidence import validate
 from qwen4.explore import round_trip
 from qwen4.prefix import shared_prefixes
 from qwen4.runtime import MAX_CONTEXT, Decoder
@@ -75,6 +76,10 @@ def run(args):
         confirm=args.confirm,
         gain=args.gain,
     )
+    trials = [read(path) for path in args.trials]
+    for report in trials:
+        validate(report, config["backend"], checkpoint)
+        config.setdefault("trials", []).append(digest(report))
     if args.probe:
         config["probe"] = args.probe
     if args.exchange:
@@ -134,7 +139,7 @@ def run(args):
         stop = len(state["rounds"]) + args.epochs if args.extend else args.epochs
         while state["stale"] < args.patience and len(state["rounds"]) < stop:
             print("epoch", lengths, len(state["rounds"]), flush=True)
-            round_trip(m, state, subset, args, donors=parents if args.exchange else ())
+            round_trip(m, state, subset, args, donors=parents if args.exchange else (), trials=trials)
             save(args.output, result)
         for snap in subset.values():
             snap.resident(False)
@@ -157,6 +162,13 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--parent", type=Path, default=FACTORY / "results/inst-qwen4-converged-h100.json.gz")
+    p.add_argument(
+        "--trials",
+        type=Path,
+        action="append",
+        default=[],
+        help="Propose edits using paired connection experiments (repeatable)",
+    )
     p.add_argument("--warm", type=Path, help="Transfer a prior search over the same length sets")
     p.add_argument(
         "--exchange", action="store_true", help="Try new cuts and transfer placements across inputs"

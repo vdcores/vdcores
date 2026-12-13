@@ -145,8 +145,7 @@ D uint4 restore_fragment(const packed_packet::Quartet &v, const uint4 *repairs, 
                       __byte_perm(d.y, hi1, 0x5140), __byte_perm(d.y, hi1, 0x7362));
 }
 
-template <int Parts, unsigned Base, bool Early, int Stage = 0> D void packet_dot(Args a) {
-    int rank = blockIdx.x * (blockDim.x / 32) + warp;
+template <int Parts, unsigned Base, bool Early, int Stage = 0> D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
     // Two streams are independent of the incoming activation. Limit
     // their register lifetimes separately, including across a launch.
     B h[4], coeff[4];
@@ -232,17 +231,20 @@ D void local_reduce(Args a, Args norm) {
 
 // Lexicographic (BF16, -id) reduction. Preserve ascending ids for ties,
 // including a pair of differently signed zeros.
+D U rank_key(const B *scores, int id) {
+    U x = __bfloat16_as_ushort(scores[id]);
+    if (x == 32768)
+        x = 0;
+    x ^= (x & 32768) ? 65535 : 32768;
+    return (x << 8) | (255 - id);
+}
 D void run_ordered(Args a) {
     U keys[8];
     __shared__ float selected[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         int id = i * 32 + lane;
-        U x = __bfloat16_as_ushort(a.get(0)[id]);
-        if (x == 32768)
-            x = 0;
-        x ^= (x & 32768) ? 65535 : 32768;
-        keys[i] = (x << 8) | (255 - id);
+        keys[i] = rank_key(a.get(0), id);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
