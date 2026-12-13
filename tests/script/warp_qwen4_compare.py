@@ -129,6 +129,7 @@ def engine_warp(args, report):
         widths = [w for w in (1, 2, 3, 4, 6, 8) if w <= args.ngram + 1]
         windows = verifier(model, options, widths, direct=True)
         report["placements"] = {k: v.placement for k, v in windows.items() if v}
+        report["resized"] = {k: v.resized for k, v in windows.items() if v}
         report.update(
             windows=widths,
             window_options={k: v for k, v in options.items() if k != "flow"},

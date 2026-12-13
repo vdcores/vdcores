@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import torch
 
-from .runtime import compile_graph
+from .runtime import compile_graph, index_stage
 
 
 def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None, dense=False):
@@ -22,8 +22,7 @@ def observe(model, policy, points=(16, 1024), repeats=3, *, snapshots=None, dens
         if max(points) + repeats > 2051:
             raise ValueError("Cannot omit live index selection")
         # Mirror Decoder.capture(_dense=True) in the instrumented graph.
-        dead = {"index4", "index8", "index16", "index32", "histogram", "select_live"}
-        calls = [c for c in calls if c.name not in dead]
+        calls = [c for c in calls if not index_stage(c)]
     macros = []
     tiles = {}
     for i, c in enumerate(calls):

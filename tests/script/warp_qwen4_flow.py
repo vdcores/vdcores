@@ -75,6 +75,8 @@ def run(args):
         confirm=args.confirm,
         gain=args.gain,
     )
+    if args.probe:
+        config["probe"] = args.probe
     if args.exchange:
         if not warm:
             raise ValueError("Supply the source policies with --warm for exchange")
@@ -176,6 +178,7 @@ if __name__ == "__main__":
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--patience", type=int, default=3)
     p.add_argument("--gain", type=float, default=0.0015)
+    p.add_argument("--probe", help="Reserve up to half of the first screen for one proposal family")
     p.add_argument("--seed", type=int, default=61257)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--extend", action="store_true")

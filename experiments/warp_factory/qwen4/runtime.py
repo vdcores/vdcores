@@ -15,6 +15,7 @@ MAX_CONTEXT = 1 << 20
 DOMAIN = {
     "index_lanes": (0, 4, 8, 16, 32),
     "index_tiles": (132, 264, 528, 1056, 2112, 4224, 8448),
+    "mask_tiles": (0, 1, 2, 4, 8, 16),
     "direct_groups": (0, 1024, 2048, 4096, 8192),
     "hist_tiles": (0, 32, 64, 132, 264, 512),
     "pv_window": (0, 32, 64, 128),
@@ -91,6 +92,16 @@ class Call:
     def instructions(self):
         for lo, hi in ((self.first, self.end), *self.extra):
             yield from range(lo, hi)
+
+
+def index_stage(call):
+    return call.name.startswith("select_live") or call.name in (
+        "index4",
+        "index8",
+        "index16",
+        "index32",
+        "histogram",
+    )
 
 
 def schedule_edges(ir, calls):
@@ -336,9 +347,10 @@ def compile_graph(model, options):
                 )
                 result[-1].first = r.first + 1
         elif t == "select" and o.get("index_lanes"):
+            tiles = o.get("mask_tiles", 0)
             add(
-                "select_live",
-                512,
+                f"select_live{tiles or ''}",
+                512 // (tiles or 1),
                 512,
                 x + ["position"] + y + ["index_work"],
                 s=o.get("direct_groups", 0),
@@ -594,11 +606,7 @@ class Decoder:
         if _dense:
             # key_at uses identity indices through length 2051. Maintain
             # pool and KV writes for later runs but remove dead selection.
-            calls = [
-                c
-                for c in calls
-                if c.name not in ("index4", "index8", "index16", "index32", "histogram", "select_live")
-            ]
+            calls = [c for c in calls if not index_stage(c)]
         self.reset([42])
         stream = self.stream
         stream.wait_stream(torch.cuda.current_stream())

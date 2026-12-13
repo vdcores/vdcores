@@ -14,7 +14,7 @@ from warp_qwen4_prefixes import LENGTHS
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest, save
 from qwen4.converge import confirmed, ratio
-from qwen4.cuda import flow_version
+from qwen4.cuda import InfeasiblePlacement, flow_version
 from qwen4.prefix import shared_prefixes
 from qwen4.runtime import MAX_CONTEXT, Decoder
 from qwen4.tune import read
@@ -22,7 +22,7 @@ from qwen4.weights import load
 from qwen4.window import options_for_window, window_plan
 
 
-def moves(width, best, first):
+def moves(width, best, first, overrides=None):
     """Try independent neighbors and move several axes together on the first pass."""
     factors = [j for j in range(1, width + 1) if not width % j]
     if first:
@@ -37,11 +37,21 @@ def moves(width, best, first):
         for k in ("mix", "split_share"):
             for j in factors:
                 yield dict(best, **{k: j})
-        for k, options in dict(
-            out_warps=(2, 4, 8, 16), projection=(2, 4, 8), up_warps=(4, 8, 16)
-        ).items():
+        for k, options in dict(out_warps=(2, 4, 8, 16), projection=(2, 4, 8), up_warps=(4, 8, 16)).items():
             for j in options:
                 yield dict(best, grid={**best.get("grid", {}), k: j})
+
+        if overrides:
+            # The verifier changes live register counts. Re-tile each
+            # inherited projection independently, including odd widths.
+            grid = best.get("grid", {})
+            base = grid.get("tile_warps", overrides)
+            yield dict(best, grid=dict(grid, tile_warps={}))
+            for shape, original in overrides.items():
+                here = base.get(shape, original)
+                for w in sorted({1, 2, 4, 8, 16, 32, max(1, here - 1), min(32, here + 1)}):
+                    if w != base.get(shape):
+                        yield dict(best, grid=dict(grid, tile_warps={**base, shape: w}))
 
 
 def measure(snapshots, refs, candidates, repeats, rng):
@@ -70,9 +80,7 @@ def measure(snapshots, refs, candidates, repeats, rng):
                 stop.record()
                 stop.synchronize()
                 samples[key].append(start.elapsed_time(stop))
-        rows[n] = dict(
-            samples=samples, median_ms={k: median(v) for k, v in samples.items()}
-        )
+        rows[n] = dict(samples=samples, median_ms={k: median(v) for k, v in samples.items()})
     return rows
 
 
@@ -81,21 +89,22 @@ def search(args, m, options, width, snapshots, refs):
     record = dict(rounds=[], chosen={})
     seen = {digest({})}
     current = window_plan(m, width, options, {}, search=True)
+    overrides = options.get("tile_warps") if args.tile_widths else None
     for i in range(args.rounds):
         configs = {}
         screen = {}
-        for choice in moves(width, record["chosen"], i == 0):
+        for choice in moves(width, record["chosen"], i == 0, overrides):
             key = digest(choice)
             if key in seen:
                 continue
             seen.add(key)
+            try:
+                trial = window_plan(m, width, options, choice, states=current.rows, search=True)
+            except InfeasiblePlacement as error:
+                record.setdefault("infeasible", {})[key] = dict(plan=choice, reason=str(error))
+                continue
             configs[key] = choice
-            trial = window_plan(
-                m, width, options, choice, states=current.rows, search=True
-            )
-            screen[key] = measure(
-                snapshots, refs, {"incumbent": current, key: trial}, args.repeats, rng
-            )
+            screen[key] = measure(snapshots, refs, {"incumbent": current, key: trial}, args.repeats, rng)
             del trial
         if not configs:
             record["stop"] = "exhausted"
@@ -103,18 +112,14 @@ def search(args, m, options, width, snapshots, refs):
         finalists = sorted(configs, key=lambda k: ratio(screen[k], k))[:2]
         plans = {"incumbent": current}
         for k in finalists:
-            plans[k] = window_plan(
-                m, width, options, configs[k], states=current.rows, search=True
-            )
+            plans[k] = window_plan(m, width, options, configs[k], states=current.rows, search=True)
         check = measure(snapshots, refs, plans, args.confirm, rng)
         winner = min(
             (k for k in finalists if confirmed(check, k, args.gain)),
             key=lambda k: ratio(check, k),
             default=None,
         )
-        record["rounds"].append(
-            dict(configs=configs, screen=screen, confirmation=check, promotion=winner)
-        )
+        record["rounds"].append(dict(configs=configs, screen=screen, confirmation=check, promotion=winner))
         print(width, i, len(configs), configs.get(winner), flush=True)
         if not winner and i:
             record["stop"] = "plateau"
@@ -127,10 +132,9 @@ def search(args, m, options, width, snapshots, refs):
     start = window_plan(m, width, options, {}, states=current.rows)
     # Compile the selected forms in isolation just as the application does.
     end = window_plan(m, width, options, record["chosen"], states=current.rows)
-    final = measure(
-        snapshots, refs, dict(incumbent=start, chosen=end), args.confirm, rng
-    )
+    final = measure(snapshots, refs, dict(incumbent=start, chosen=end), args.confirm, rng)
     record["validation"] = final
+    record["resized"] = dict(incumbent=start.resized, chosen=end.resized)
     if not confirmed(final, "chosen", args.gain):
         record["rejected"] = record["chosen"]
         record["chosen"] = {}
@@ -148,9 +152,7 @@ def search(args, m, options, width, snapshots, refs):
 def main(args):
     torch.set_num_threads(4)
     parent = read(args.parent)
-    checkpoint = fingerprint(
-        json.loads((args.model / "model.safetensors.index.json").read_text())
-    )
+    checkpoint = fingerprint(json.loads((args.model / "model.safetensors.index.json").read_text()))
     if parent["checkpoint"] != checkpoint:
         raise ValueError("Checkpoint mismatch")
     policy = parent["validation"]["policy"]
@@ -160,9 +162,7 @@ def main(args):
     torch.cuda.empty_cache()
     m = Decoder(weights, MAX_CONTEXT)
     m.install(policy)
-    points = shared_prefixes(
-        m, args.prefix_bank, {n: inputs[n] for n in args.points}, checkpoint, 8
-    )
+    points = shared_prefixes(m, args.prefix_bank, {n: inputs[n] for n in args.points}, checkpoint, 8)
     refs = {}
     for n, s in points.items():
         s.rewind(m)
@@ -173,6 +173,14 @@ def main(args):
             m.run(1)
             logits.append(m.buf["logits"].clone())
         refs[n] = ids, torch.stack(logits)
+    # After the last reference replay, verifier plans read the original
+    # weights. Release the scalar graphs before their packet allocations.
+    torch.cuda.synchronize()
+    m.schedule = ()
+    m.graph = None
+    if hasattr(m, "packets"):
+        m.packets.clear()
+    torch.cuda.empty_cache()
     config = dict(
         checkpoint=checkpoint,
         backend=flow_version(),
@@ -185,6 +193,8 @@ def main(args):
         gain=args.gain,
         device=str(torch.cuda.get_device_properties(0).uuid),
     )
+    if args.tile_widths:
+        config["tile_widths"] = True
     result = read(args.output) if args.resume else dict(**config, widths={})
     if any(result[k] != v for k, v in config.items()):
         raise ValueError("Changed layout experiment")
@@ -199,9 +209,7 @@ if __name__ == "__main__":
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--parent", type=Path, required=True)
     p.add_argument("--prefix-bank", type=Path, required=True)
-    p.add_argument(
-        "--points", type=int, choices=LENGTHS, nargs="+", default=[16, 131072, 1048511]
-    )
+    p.add_argument("--points", type=int, choices=LENGTHS, nargs="+", default=[16, 131072, 1048511])
     p.add_argument(
         "--widths",
         type=int,
@@ -214,6 +222,11 @@ if __name__ == "__main__":
     p.add_argument("--confirm", type=int, default=7)
     p.add_argument("--gain", type=float, default=0.003)
     p.add_argument("--seed", type=int, default=18571)
+    p.add_argument(
+        "--tile-widths",
+        action="store_true",
+        help="Re-tile inherited projection widths per verification window",
+    )
     p.add_argument("--resume", action="store_true")
     p.add_argument("--output", type=Path, required=True)
     main(p.parse_args())

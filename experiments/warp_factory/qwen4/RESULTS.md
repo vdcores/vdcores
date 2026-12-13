@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-**The matched runs missed the 40% latency reduction target.** Ordinary WarpFactory (WF) had 22.2% lower geometric mean latency than ordinary vLLM across 14 prompt lengths. With up to seven n-gram drafts on both engines, WF latency was 6.0% higher. At 16 prompt tokens, reaching 40% requires 2.278 ms and leaves a gap of 0.413 ms. At 1,048,511 prompt tokens, reaching 40% requires 2.387 ms and leaves a gap of 0.915 ms.
+**The matched runs missed the 40% latency reduction target.** Ordinary WarpFactory (WF) had 23.7% lower geometric mean latency than ordinary vLLM across 14 prompt lengths. With up to seven n-gram drafts on both engines, WF latency was 3.8% higher. At 16 prompt tokens, reaching 40% requires 2.278 ms and leaves a gap of 0.397 ms. At 1,048,511 prompt tokens, reaching 40% requires 2.387 ms and leaves a gap of 0.837 ms.
 
 ## How to read the measurements
 
@@ -12,48 +12,63 @@ WF uses synchronized wall time through output transfer. The verified mode includ
 
 | Prompt tokens | Ordinary WF | Ordinary vLLM | Reduction | Verified WF | vLLM n-gram | Reduction | Verified WF vs ordinary vLLM |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 16 | 2.691 | 3.796 | 29.1% | 1.726 | 1.243 | -38.8% | 54.5% |
-| 256 | 2.712 | 3.801 | 28.7% | 1.439 | 1.251 | -15.0% | 62.1% |
-| 1,024 | 2.766 | 3.806 | 27.3% | 1.380 | 0.968 | -42.6% | 63.7% |
-| 2,048 | 2.928 | 3.847 | 23.9% | 1.862 | 1.378 | -35.1% | 51.6% |
-| 4,096 | 2.933 | 3.859 | 24.0% | 1.938 | 2.155 | 10.1% | 49.8% |
-| 8,192 | 2.942 | 3.863 | 23.8% | 1.867 | 1.976 | 5.5% | 51.7% |
-| 16,384 | 2.963 | 3.887 | 23.8% | 1.914 | 2.282 | 16.1% | 50.8% |
-| 32,768 | 3.027 | 3.909 | 22.6% | 1.906 | 1.689 | -12.8% | 51.3% |
-| 65,536 | 3.031 | 3.703 | 18.2% | 1.911 | 2.099 | 8.9% | 48.4% |
-| 131,072 | 3.048 | 3.730 | 18.3% | 1.936 | 1.802 | -7.5% | 48.1% |
-| 262,144 | 3.092 | 3.762 | 17.8% | 1.967 | 2.431 | 19.1% | 47.7% |
-| 524,288 | 3.157 | 3.837 | 17.7% | 2.031 | 1.777 | -14.3% | 47.1% |
-| 786,432 | 3.242 | 3.923 | 17.4% | 1.966 | 1.930 | -1.8% | 49.9% |
-| 1,048,511 | 3.302 | 3.978 | 17.0% | 2.165 | 2.194 | 1.3% | 45.6% |
-| **Geometric mean** | 2.983 | 3.835 | 22.2% | 1.845 | 1.741 | -6.0% | 51.9% |
+| 16 | 2.675 | 3.796 | 29.5% | 1.707 | 1.243 | -37.3% | 55.0% |
+| 256 | 2.682 | 3.801 | 29.4% | 1.415 | 1.251 | -13.1% | 62.8% |
+| 1,024 | 2.722 | 3.806 | 28.5% | 1.356 | 0.968 | -40.1% | 64.4% |
+| 2,048 | 2.849 | 3.847 | 25.9% | 1.825 | 1.378 | -32.5% | 52.6% |
+| 4,096 | 2.854 | 3.859 | 26.0% | 1.894 | 2.155 | 12.1% | 50.9% |
+| 8,192 | 2.863 | 3.863 | 25.9% | 1.828 | 1.976 | 7.5% | 52.7% |
+| 16,384 | 2.885 | 3.887 | 25.8% | 1.866 | 2.282 | 18.2% | 52.0% |
+| 32,768 | 2.969 | 3.909 | 24.1% | 1.868 | 1.689 | -10.6% | 52.2% |
+| 65,536 | 2.978 | 3.703 | 19.6% | 1.881 | 2.099 | 10.4% | 49.2% |
+| 131,072 | 3.004 | 3.730 | 19.5% | 1.869 | 1.802 | -3.7% | 49.9% |
+| 262,144 | 3.035 | 3.762 | 19.3% | 1.929 | 2.431 | 20.7% | 48.7% |
+| 524,288 | 3.098 | 3.837 | 19.3% | 1.988 | 1.777 | -11.9% | 48.2% |
+| 786,432 | 3.165 | 3.923 | 19.3% | 1.919 | 1.930 | 0.6% | 51.1% |
+| 1,048,511 | 3.224 | 3.978 | 19.0% | 2.115 | 2.194 | 3.6% | 46.8% |
+| **Geometric mean** | 2.924 | 3.835 | 23.7% | 1.807 | 1.741 | -3.8% | 52.9% |
 
-Repeated records can make draft acceptance unusually high. Verified WF had 51.9% lower latency than ordinary vLLM on this sweep. This mixed comparison changes the decoding method and cannot establish the matched target. With vLLM's learned embedding on the CPU, ordinary WF had 23.9% lower latency. See the [samples, prompt hashes, commit traces and generated IDs](../results/inst-qwen4-full-window-h100.json.gz).
+Repeated records can make draft acceptance unusually high. Verified WF had 52.9% lower latency than ordinary vLLM on this sweep. This mixed comparison changes the decoding method and cannot establish the matched target. With vLLM's learned embedding on the CPU, ordinary WF had 25.4% lower latency. See the [samples, prompt hashes, commit traces and generated IDs](../results/inst-qwen4-full-window-h100.json.gz).
 
-The [previous run](../results/inst-qwen4-exchange-full-window-h100.json.gz) measured 3.192 ms geometric mean for ordinary WF on the same prompts. The new schedule reduced that time by 6.5% and reproduced all 42 ordinary output sequences.
+The [previous run](../results/inst-qwen4-ownership-full-window-h100.json.gz) measured 2.983 ms geometric mean for ordinary WF on the same prompts. The new schedule reduced that time by 2.0% and reproduced all 42 ordinary output sequences. Its median was lower at all 14 measured lengths.
 
 ### Independent short prompts
 
 | Prompt tokens | Ordinary WF | Ordinary vLLM | Reduction | Verified WF | vLLM n-gram | Reduction | Verified WF vs ordinary vLLM |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 5 | 2.684 | 3.800 | 29.4% | 2.860 | 3.560 | 19.7% | 24.7% |
-| 24 | 2.683 | 3.802 | 29.4% | 3.042 | 5.220 | 41.7% | 20.0% |
-| 30 | 2.684 | 3.801 | 29.4% | 2.967 | 2.215 | -33.9% | 21.9% |
-| 28 | 2.685 | 3.801 | 29.4% | 2.292 | 3.601 | 36.3% | 39.7% |
-| 31 | 2.684 | 3.801 | 29.4% | 2.856 | 5.007 | 42.9% | 24.8% |
-| **Geometric mean** | 2.684 | 3.801 | 29.4% | 2.790 | 3.751 | 25.6% | 26.6% |
+| 5 | 2.674 | 3.800 | 29.6% | 2.841 | 3.560 | 20.2% | 25.3% |
+| 24 | 2.668 | 3.802 | 29.8% | 3.019 | 5.220 | 42.2% | 20.6% |
+| 30 | 2.670 | 3.801 | 29.8% | 2.937 | 2.215 | -32.6% | 22.7% |
+| 28 | 2.672 | 3.801 | 29.7% | 2.276 | 3.601 | 36.8% | 40.1% |
+| 31 | 2.675 | 3.801 | 29.6% | 2.845 | 5.007 | 43.2% | 25.2% |
+| **Geometric mean** | 2.672 | 3.801 | 29.7% | 2.770 | 3.751 | 26.2% | 27.1% |
 
-The [five prompts](holdout.json) include prose, arithmetic, code and Chinese. Ordinary WF latency was 29.4% lower than ordinary vLLM. Verified WF latency was 25.6% lower than speculative vLLM. [Raw samples](../results/inst-qwen4-holdout-h100.json.gz) include the number of outputs accepted per WF call.
+The [five prompts](holdout.json) include prose, arithmetic, code and Chinese. Ordinary WF latency was 29.7% lower than ordinary vLLM. Verified WF latency was 26.2% lower than speculative vLLM. [Raw samples](../results/inst-qwen4-holdout-h100.json.gz) include the number of outputs accepted per WF call.
 
 ### Correctness and scope
 
-* On the [qualification runs](../results/inst-qwen4-flow-h100.json.gz), every logit matched the earlier WarpFactory policy over 16 consecutive steps at each of the 14 lengths. In this separate CUDA-event comparison with the cache set to the model limit, the medians moved from 2.929 to 2.709 ms at 16 and from 3.538 to 3.323 ms at 1,048,511.
+* On the [qualification runs](../results/inst-qwen4-flow-h100.json.gz), every logit matched the earlier WarpFactory policy over 16 consecutive steps at each of the 14 lengths. The last two scalar passes retained identical schedules after the verifier’s resource check changed the compiler fingerprint. Their differences in qualification time reflect timing variation. The earlier [cross-cut](../results/inst-qwen4-stripes-h100.json.gz) and [mask](../results/inst-qwen4-mask-search-h100.json.gz) runs checked the same full logit vectors against their own parents. At 1,048,511 tokens, paired CUDA events moved from 3.328 to 3.275 ms and from 3.254 to 3.223 ms respectively. Each pair was measured in a separate run.
 * Verified WF reproduced the complete ordinary WF output on every timed request. The rejection test forces early and late mismatches and checks every accepted logit, recovered continuation, recurrent state and appended cache row through the limit.
 * The engines run independently. Their complete 65-ID outputs matched on 2 of 42 ordinary trials across lengths and 3 of 15 on short text. vLLM generated more than one sequence across repeats at 10 of 14 lengths. Different continuations can change expert routes and draft acceptance. These measurements do not establish quality equivalence.
 
 ## What changed the schedule
 
-The [new two-pass search](../results/inst-qwen4-flow-h100.json.gz) measured **1,100 candidate schedules in 43 rounds**. It promoted 16 changes, including 6 after reopening the four regions. A schedule can recur under a different parent. Every region stopped after three rounds without a confirmed gain both times. This is a bounded search over implemented instruction variants.
+Across the [cross-cut search](../results/inst-qwen4-stripes-h100.json.gz), the [mask search](../results/inst-qwen4-mask-search-h100.json.gz) and the [final search](../results/inst-qwen4-flow-h100.json.gz), the optimizer measured **1,530 candidates in 88 rounds** and promoted 13 changes. Of these, 3 came after restarting from a plateau. Every length group reached three consecutive rounds without confirmation in each pass. A candidate can recur under a different parent. The stopping condition applies to this search budget and the available instruction variants.
+
+| Profiled lengths | BF16 rows early + late | Query heads × keys per warp | Softmax copies | Mask tiles per CTA | PDL to value reduction |
+|---|---:|---:|---:|---:|---|
+| 16–1,024 | 8 + 8 | 4 × 2 | 1 | Inactive | Yes |
+| 2,048–32,768 | 8 + 8 | 2 × 2 | 1 | 1 | Yes |
+| 65,536–262,144 | 7 + 9 | 2 × 2 | 1 | 1 | Yes |
+| 524,288–1,048,511 | 8 + 8 | 2 × 2 | 1 | 4 | Yes |
+
+* The first launch splits the independent BF16 branch into groups of 16 rows. Some rows share the FP8 input projection's grid. The rest run on warps that also perform the next FP8 reduction. This eliminates the global write and read of each deferred result. The reduction's existing shared-memory barrier publishes those rows.
+* A warp reuses keys across multiple query heads. Independent value transposes can run before or after these warp jobs. The next stage retains its score fragments in registers through maximum and sum, then writes rounded BF16 probabilities. The normalizer can duplicate the reduction to parallelize disjoint output writes.
+* Each mask tile covers 512 pooled keys. Positive batch sizes use a single CTA scan over all warp ballot counts up to the short-input cutoff. Larger inputs issue several masks together, then publish a single arrival. The last worker keeps the exact threshold and physical order of ties.
+
+### Earlier work on nested reductions
+
+The [ownership search](../results/inst-qwen4-ownership-h100.json.gz) measured **1,100 candidate schedules in 43 rounds**. It promoted 16 changes, including 6 after reopening the four regions. A schedule can recur under a different parent. Every region stopped after three rounds without a confirmed gain both times. This is a bounded search over implemented instruction variants.
 
 * **Nested folds.** All 40 expert output projections per token keep the intermediate local. A CTA owns 16 output channels for all eight contributors. Two warps per contributor split the four K groups. Each lane keeps the same order of FP32 additions and BF16 conversions. Weight fragments enter registers before waiting on the incoming quantized activation.
 * **Independent reads.** The compiler can move loads and three history products ahead of a projection's completion. It waits for the final term before forwarding a trigger. Output projections can issue their residual and coefficient reads separately when the earlier writers are complete.
@@ -79,6 +94,46 @@ The [packet and handoff search](../results/inst-qwen4-lift-h100.json.gz) and [ex
 The exchange pass screened 56 single-group transfers, 54 multi-group transfers, 54 fresh partitions built from ready sets and 12 whole-region transfers. The fresh partitions cost a median 121.5 µs more than their own parents. None won alone. A promising transfer can still contribute to a combination. Of the five confirmed changes in this pass, one was a whole-region transfer and four combined changes.
 
 ## Controlled costs of composition and connection
+
+### Cross-cut placement and runtime queues
+
+The [36 paired changes](../results/inst-qwen4-cuts-h100.json.gz) hold the indexed parent fixed across four lengths. Values are median paired **µs per decode token** over nine shuffled trials of eight steps on a second H100. Negative changes are faster. Each change has its own control. All logits matched and the counters returned to zero.
+
+| Change | Control | 16 | 2,048 | 131,072 | 1,048,511 |
+|---|---|---:|---:|---:|---:|
+| All 16 rows early, generated split code | Parent | +10.1 | +9.4 | +10.8 | +10.5 |
+| All 16 rows late | All early | −2.7 | −4.5 | −3.9 | −4.3 |
+| 8 early and 8 late | All early | −18.0 | −16.8 | −16.4 | −15.5 |
+| 9 early and 7 late | All early | −17.6 | −16.9 | −18.4 | −17.5 |
+| Late rows after packet loads | 8 + 8, before loads | +29.0 | +27.0 | +25.8 | +23.0 |
+| Late rows after PDL wait | 8 + 8, before loads | +48.9 | +50.0 | +48.3 | +44.7 |
+| Ordinary stream edge | 8 + 8, PDL | +88.7 | +88.0 | +87.8 | +86.9 |
+| Keep scores in registers | Parent | −1.3 | −21.1 | −21.2 | −20.7 |
+| Atomic maximum | Shuffle and shared maximum | +0.1 | −0.8 | −1.7 | −2.0 |
+| Two heads and two keys | Parent | +8.6 | −11.1 | −9.5 | −11.7 |
+| 8 + 8 with key reuse and retained scores | Parent | −3.4 | −39.9 | −36.1 | −38.5 |
+| 264 cyclic workers | 8 + 8, full grid | +536.7 | +536.3 | +536.1 | +535.3 |
+| One queue | 264 cyclic workers | −279.5 | −276.8 | −277.2 | −277.2 |
+| Eight queues | 264 cyclic workers | −363.3 | −362.5 | −361.7 | −363.4 |
+| Eight queues after one static wave | 264 cyclic workers | −355.1 | −355.6 | −353.4 | −355.5 |
+| 264 cyclic workers for key tiles | Full grid for key tiles | +6.1 | +129.5 | +168.8 | +168.4 |
+| Eight queues for key tiles | 264 cyclic key workers | +33.6 | +32.7 | +28.3 | +28.6 |
+
+A capped grid can create an imbalance that tickets help correct. On the split projection, eight queues saved about 363 µs against the cyclic worker cap. Against the original uncapped parent they cost 166–169 µs. In contrast, adding tickets to the already capped key tiles slowed them further. Use `flow_report --incumbent` to compute these comparisons directly from the paired samples. The branch issue trials also show that deferring too much work beyond the activation wait can erase the benefit of the split.
+
+### Mask publication and selection
+
+The [12 paired variants](../results/inst-qwen4-masks-h100.json.gz) cover nine lengths. This subset shows µs per token relative to the original placement at the same 8,192-group cutoff. The trial starting at 32,768 tokens crosses from the single-CTA reduction to global mask publication during decoding.
+
+| Change | Control | 2,048 | 8,192 | 16,384 | 32,768 | 131,072 | 524,288 | 1,048,511 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 tile per CTA | Original | −16.5 | −27.8 | −29.5 | −14.5 | −5.4 | +5.6 | +20.8 |
+| 2 tiles per CTA | Original | −18.5 | −26.8 | −29.3 | −13.1 | −3.1 | −9.1 | −3.7 |
+| 4 tiles per CTA | Original | −16.4 | −23.6 | −29.0 | −9.7 | −0.4 | −8.0 | −19.2 |
+| 8 tiles per CTA | Original | −16.6 | −26.7 | −31.3 | −10.2 | −0.7 | −9.1 | −21.9 |
+| 16 tiles per CTA | Original | −16.5 | −25.9 | −30.0 | −11.4 | −0.3 | −7.0 | −20.9 |
+
+Batching helps where the cost of collecting many CTA arrivals dominates. At 131,072 the wider batches provided little benefit. At the limit, the one-tile version increased latency while the eight-tile version reduced it. This is why the width stays in the per-region search.
 
 ### Nested reductions, side branches and runtime work assignment
 
@@ -136,9 +191,9 @@ The first six rows cover 30 projections with 12,352 rows. A worker runs eight wa
 
 ### Remaining latency
 
-In the final CUPTI traces at 16 and 1,048,511 tokens, median time outside every kernel was 16.8 and 18.7 µs. Removing gaps alone would recover little of the remaining time. Summing concurrent kernel durations double counts 2276 and 2310 µs, including waits inside kernels. This overlap cannot quantify useful parallel work by itself. Run `python -m qwen4.flow_report --queues --timeline` on the search files for all lengths.
+In the final CUPTI traces at 16 and 1,048,511 tokens, median time outside every kernel was 17.9 and 18.3 µs. Removing gaps alone would recover little of the remaining time. Summing concurrent kernel durations double counts 2376 and 2363 µs, including waits inside kernels. This overlap cannot quantify useful parallel work by itself. Run `python -m qwen4.flow_report --queues --timeline` on the search files for all lengths.
 
-The final 16-token trace still has 603 launches, 491 of them PDL consumers. The longest trace has 633 launches and 481 PDL consumers. At full context, each of the ten sparse index passes takes about 30 µs. Even removing that entire cost would leave a substantial gap to 40%. Future experiments need to reduce time inside the projections and routed work as well as index selection.
+At the endpoints the profiler counted 603 and 633 logical calls with 491 and 491 PDL consumers. A compound call can emit several CUDA launches. Launch gaps are much smaller than the remaining latency gap in both cases.
 
 ### Earlier searches
 
@@ -165,16 +220,18 @@ The [discovery run](../results/inst-qwen4-discovery-h100.json.gz) and [previous 
 
 ## Cross-position composition
 
-The [layout search](../results/inst-qwen4-layout-h100.json.gz) tried 140 candidate layouts over 15 rounds. In the measured winners every position reads each ring slot from the latest writer, removing serialization through the preceding position's history copy. All positions share the low-rank weight packet, while the split output projections load their own packets. State updates that depend on prior arithmetic remain ordered.
+The [layout search](../results/inst-qwen4-layout-h100.json.gz) measured 401 candidates over 19 rounds. It skipped 13 infeasible placements. It varies how many positions share an immutable packet, how warps map to projection rows and which position supplies each slot of the convolution history. True recurrent dependencies stay ordered.
 
-Times here are **ms for one graph evaluating the entire width**. Each cell compares original and selected layouts in recompiled isolation on the same causal state. These measurements exclude proposal and commit. They should only be used for comparing layouts.
+Sharing a vocabulary packet across four positions increased register use to 111 per thread at verification width eight. The inherited 21-warp CTA had zero residency. The compiler therefore selected a 16-warp CTA before timing the control. The layout search then retiled this projection along with other changes. The improvement below measures the full combination.
 
-| Positions | Output warps per CTA | Mix warps per CTA | 16 tokens | 131,072 tokens | 1,048,511 tokens |
-|---:|---:|---:|---:|---:|---:|
-| 2 | 8 | 8 | 4.223 → 4.058 | 4.657 → 4.488 | 5.144 → 4.983 |
-| 3 | 8 | 16 | 4.965 → 4.500 | 5.439 → 4.975 | 6.121 → 5.656 |
-| 4 | 4 | 16 | 5.787 → 5.234 | 6.255 → 5.713 | 7.153 → 6.608 |
-| 6 | 4 | 16 | 7.527 → 6.575 | 8.217 → 7.284 | 9.485 → 8.542 |
-| 8 | 4 | 8 | 9.094 → 8.056 | 10.002 → 8.967 | 11.775 → 10.739 |
+Times are **ms for the entire verification graph** before drafting and committing tokens. The control and selected layouts were compiled in isolation and ran on the same causal state. The first three warp counts are per CTA. Split sharing is the number of positions using one output weight packet.
+
+| Positions | Output warps | Mix warps | Vocabulary warps | Split sharing | 16 tokens | 131,072 tokens | 1,048,511 tokens |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 4 | 16 | 20 | 1 | 4.197 → 4.032 | 4.629 → 4.469 | 5.087 → 4.932 |
+| 3 | 4 | 16 | 4 | 1 | 4.955 → 4.604 | 5.424 → 5.079 | 6.069 → 5.716 |
+| 4 | 4 | 16 | 4 | 2 | 5.839 → 5.258 | 6.351 → 5.770 | 7.150 → 6.567 |
+| 6 | 4 | 16 | 4 | 3 | 7.570 → 6.591 | 8.208 → 7.240 | 9.503 → 8.479 |
+| 8 | 4 | 16 | 2 | 2 | 9.282 → 8.001 | 10.234 → 8.943 | 11.867 → 10.538 |
 
 See the [reproduction commands](README.md#full-window-scheduling) and the [matched engine benchmark](README.md#matched-full-window-and-ordinary-text-runs).

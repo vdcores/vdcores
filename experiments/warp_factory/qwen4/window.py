@@ -15,6 +15,14 @@ import torch
 from .cuda import Args, compile_cuda, flow_version, substitute, virtual_actions
 from .runtime import compile_graph
 
+PROJECTIONS = {
+    "mv2048": (2048, 1),
+    "mv2048_stage": (2048, 1),
+    "mv4096x2": (2048, 2),
+    "mv4096_stage": (2048, 2),
+    "mv8192x8": (1024, 8),
+}
+
 
 def code(width, names):
     # One tile per (row, position). Adjacent CTAs reuse immutable packets.
@@ -56,13 +64,7 @@ def code(width, names):
         elif name == "up_mix" and share > 1:
             src += f"mix_run<{width // share}>(w);"
         elif share > 1:
-            cols, split = {
-                "mv2048": (2048, 1),
-                "mv2048_stage": (2048, 1),
-                "mv4096x2": (2048, 2),
-                "mv4096_stage": (2048, 2),
-                "mv8192x8": (1024, 8),
-            }[name]
+            cols, split = PROJECTIONS[name]
             src += f"project_run<{cols},{split},{width // share}>(w);"
         elif serial:
             src += f"""#pragma unroll 1
@@ -104,6 +106,33 @@ def library(width, names):
         ptr.restype = C.c_void_p
         result[spec] = ptr()
     return mod, result
+
+
+def fit_projection(rows, split, requested, resident, sms):
+    """Keep a feasible CTA or repack whole row teams by measured residency."""
+    if requested % split == 0 and resident(requested):
+        return requested
+    candidates = []
+    for w in range(split, 33, split):
+        capacity = resident(w) * sms
+        if not capacity:
+            continue
+        per_cta = w // split
+        blocks = (rows + per_cta - 1) // per_cta
+        coverage = min(rows, capacity * per_cta)
+        candidates.append((-coverage, blocks, blocks * per_cta - rows, w))
+    if not candidates:
+        raise ValueError("No resident row team for the compiled projection")
+    return min(candidates)[-1]
+
+
+@lru_cache(None)
+def residency(mod, fn, threads):
+    info = (C.c_int * 4)()
+    rc = mod.issue(fn, 1, threads, 0, 0, None, None, info)
+    if rc:
+        raise RuntimeError(f"Window occupancy lookup failed {rc}")
+    return tuple(info)
 
 
 class Window:
@@ -215,7 +244,24 @@ class Window:
                     )
         mod, fn = library(width, tuple(sorted(variants)))
         launches = []
+        sms = torch.cuda.get_device_properties(0).multi_processor_count
+        self.resized = []
         for c, spec in zip(calls, specs, strict=True):
+            grid, threads = c.grid, c.threads
+            # A new register lifetime can invalidate even a legal scalar
+            # CTA. Query the actual verifier function before capture.
+            regs, _, _, active = residency(mod, fn[spec], threads)
+            if not active:
+                if spec[0] not in PROJECTIONS or not c.n:
+                    raise ValueError(f"No resident CTA for {spec} at {threads} threads, {regs} registers")
+                split = PROJECTIONS[spec[0]][1]
+                def active_blocks(w, ptr=fn[spec]):
+                    return residency(mod, ptr, w * 32)[-1]
+
+                warps = fit_projection(c.n, split, threads // 32, active_blocks, sms)
+                self.resized.append(dict(pc=c.first, rows=c.n, registers=regs, before=threads // 32, after=warps))
+                grid = (c.n * split + warps - 1) // warps
+                threads = 32 * warps
             data = (Args * width)()
             for j, a in enumerate(data):
                 for k, t in enumerate(c.operands):
@@ -229,9 +275,8 @@ class Window:
             launches.append(
                 (
                     fn[spec],
-                    c.grid
-                    * (1 if spec[1] and spec[0] != "history" else width // spec[3]),
-                    c.threads,
+                    grid * (1 if spec[1] and spec[0] != "history" else width // spec[3]),
+                    threads,
                     c.flags & 1,
                     params,
                     data,
@@ -239,12 +284,12 @@ class Window:
             )
 
         def launch():
-            for f, blocks, threads, pdl, params, _ in launches:
+            for spec, (f, blocks, threads, pdl, params, _) in zip(specs, launches, strict=True):
                 rc = mod.issue(
                     f, blocks, threads, 0, pdl, params, m.stream.cuda_stream, None
                 )
                 if rc:
-                    raise RuntimeError(f"Window launch failed {rc}")
+                    raise RuntimeError(f"Window launch {spec} failed {rc} with {blocks} CTAs of {threads} threads")
             torch.argmax(self.logits, dim=1, out=self.output)
 
         m.reset([42])

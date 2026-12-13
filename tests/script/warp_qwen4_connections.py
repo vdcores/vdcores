@@ -12,7 +12,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import span
+from qwen4 import span, stripe
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -125,6 +125,64 @@ def spans(m, base, workers):
     return arms, parents
 
 
+def stripes(m, base, workers):
+    """Match payloads and grid sizes when isolating ticket overhead."""
+    calls = skeleton(m, base)
+    cuts = [i for i in range(len(calls)) if stripe.cut(m, calls[i : i + 4])]
+    scans = [
+        i
+        for i, c in enumerate(calls)
+        if stripe.form(m, c) == "reuse" and stripe.form(m, calls[i + 1]) == "retain"
+    ]
+    if len(cuts) != 40 or len(scans) != 10:
+        raise ValueError("Expected the two independent projections and packed scan")
+    arms, parents = {}, {}
+
+    def arm(name, parent="incumbent", *, cut=None, tile=None, fold=None, **opts):
+        flow = base["flow"].copy()
+        if cut:
+            for i in cuts:
+                for c in calls[i : i + 4]:
+                    flow.pop(str(c.first), None)
+                flow[str(calls[i].first)] = cut
+        for i in scans:
+            for c, cfg in zip(calls[i : i + 2], (tile, fold), strict=True):
+                if cfg:
+                    flow[str(c.first)] = cfg
+        arms[name] = dict(base, flow=flow, **opts)
+        parents[name] = parent
+
+    middle = dict(link="stripe", length=4, front=8, warps=2, rows=8, moment=0)
+    reuse = dict(link="reuse", heads=2, rows=2, warps=4, reverse=True)
+    keep = dict(link="retain", copies=1, atomic=False)
+    arm("early", cut=dict(middle, rows=16))
+    for n in (0, 2, 4, 6, 8, 9, 10, 12, 14):
+        arm(f"rows-{n}", "early", cut=dict(middle, rows=n))
+    for t in (1, 2):
+        arm(f"issue-{t}", "rows-8", cut=dict(middle, moment=t))
+    arm("stream", "rows-8", cut=middle, preload_dn=False, early_dn=False)
+    arm("retain", fold=keep)
+    arm("atomic-max", "retain", fold=dict(keep, atomic=True))
+    for copies in (2, 4, 8):
+        arm(f"replicate-{copies}", "retain", fold=dict(keep, copies=copies))
+    arm("reuse", tile=reuse)
+    for h, t in ((1, 1), (4, 2), (8, 1), (2, 4), (1, 8)):
+        arm(f"tile-{h}-{t}", "reuse", tile=dict(reuse, heads=h, rows=t))
+    arm("reverse", "reuse", tile=dict(reuse, reverse=False))
+    arm("joint", tile=reuse, fold=keep, cut=middle)
+    for stage, key, cfg, orig in (("fold", "cut", middle, "rows-8"), ("pairs", "tile", reuse, "reuse")):
+        fixed = stage + "-cyclic"
+        arm(fixed, orig, **{key: dict(cfg, workers=workers)})
+        for lanes in (1, 8):
+            for prefix in (0, 1):
+                arm(
+                    f"{stage}-q{lanes}-p{prefix}",
+                    fixed,
+                    **{key: dict(cfg, workers=workers, lanes=lanes, prefix=prefix)},
+                )
+    return arms, parents
+
+
 def paired(rows, key, parent):
     result = {}
     for n, row in rows.items():
@@ -150,7 +208,18 @@ def run(args):
     # arms alone can fill their first register packet before dependency acquire.
     base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
-    if args.spans:
+    if args.masks:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = {}, {}
+        for direct in (8192, 0):
+            for batch in (0, 1, 2, 4, 8, 16):
+                name = f"limit{direct}-batch{batch}"
+                arms[name] = dict(base, direct_groups=direct, mask_tiles=batch)
+                parents[name] = f"limit{direct}-batch0" if batch else "incumbent"
+    elif args.stripes:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = stripes(m, base, workers)
+    elif args.spans:
         base = version["validation"]["policy"][-1][1]
         arms, parents = spans(m, base, workers)
     else:
@@ -160,7 +229,12 @@ def run(args):
             for k in arms
         }
     snapshots = shared_prefixes(
-        m, args.prefix_bank, {n: inputs[n] for n in args.points}, checkpoint, args.steps
+        m,
+        args.prefix_bank,
+        {n: inputs[n] for n in args.points},
+        checkpoint,
+        args.steps,
+        offload=len(args.points) > 4,
     )
     valid = prepare(m, {k: ("connection", v) for k, v in arms.items()}, dict(seen=[], visits={}, rejected={}))
     if valid.keys() != arms.keys():
@@ -193,7 +267,10 @@ def run(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--spans", action="store_true", help="Measure nested folds, issue and warp ownership")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--masks", action="store_true", help="Measure direct scans and global arrivals")
+    group.add_argument("--stripes", action="store_true", help="Measure cross-cut tiles and ticket overhead")
+    group.add_argument("--spans", action="store_true", help="Measure nested folds, issue and warp ownership")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--prefix-bank", type=Path, required=True)
     p.add_argument("--parent", type=Path, required=True)

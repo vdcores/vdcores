@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from inst_sm import prefetch
 
-from . import packets, span
+from . import packets, span, stripe
 from .cuda import (
     Args,
     InfeasiblePlacement,
@@ -39,6 +39,7 @@ def header():
         + Path(__file__).with_suffix(".cuh").read_text()
         + Path(__file__).with_name("carry.cuh").read_text()
         + Path(__file__).with_name("span.cuh").read_text()
+        + Path(__file__).with_name("stripe.cuh").read_text()
         + Path(__file__).with_name("launch.cuh").read_text()
     )
 
@@ -309,10 +310,11 @@ def lower(model, calls, conf, prepare, operand=None):
             + hint
             + f"start(a0);packet_dot<{parts},{base}u,{early},{stage}>(a0);}}"
         )
-    elif link in ("local", "history", "interleave"):
+    elif link in ("local", "history", "interleave", "retain", "reuse", "stripe_front", "stripe_back"):
         if any(p.quantum or p.fragment for p in phases):
             raise ValueError("Conflicting warp assignment")
-        src, threads, shape_blocks = span.emit(model, calls, conf, hint)
+        emit_layout = span.emit if link in ("local", "history", "interleave") else stripe.emit
+        src, threads, shape_blocks = emit_layout(model, calls, conf, hint)
     elif link == "carry":
         group, width = conf["warps"], conf["terms"]
         convert = int(bool(conf.get("convert")))
@@ -531,7 +533,9 @@ def compose(model, options, flow, prepare=None):
                 from .ready import weave
 
                 output.append(weave(model, calls[i : i + n], conf, prepare))
-            elif conf.get("link") == "bundle":
+            elif conf.get("link") == "stripe":
+                output.extend(stripe.partition(model, calls[i : i + n], conf, prepare))
+            elif conf.get("link") in ("bundle", "stripe_front", "stripe_back"):
                 raise ValueError("Internal launch")
             else:
                 output.append(lower(model, calls[i : i + n], conf, prepare, operand))

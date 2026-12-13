@@ -11,7 +11,7 @@ from warp_qwen4_connections import paired
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest
-from qwen4 import span
+from qwen4 import span, stripe
 from qwen4.compare import compare
 from qwen4.converge import confirmed
 from qwen4.cuda import Library, flow_version
@@ -25,7 +25,7 @@ from qwen4.ready import Slice, Work, layers, split
 from qwen4.ready import plan as plan_ranges
 from qwen4.runtime import Call, compile_graph
 from qwen4.tune import read
-from qwen4.window import Lookup, accept, placements
+from qwen4.window import Lookup, accept, fit_projection, placements
 
 
 def span_cases():
@@ -52,6 +52,33 @@ def check_spans():
                 group = [replace(group[0], flags=(group[0].flags & ~1) | int(config["early"]))]
             _, threads, blocks = span.emit(model, group, config, "")
             assert 32 <= threads <= 1024 and blocks > 0
+    calls = groups["interleave"][1] + groups["local"][1]
+    assert stripe.cut(model, calls)
+    a, q, d, out = calls
+    assert not stripe.cut(
+        model, [a, q, d, replace(out, operands=out.operands[:2] + (q.operands[1],) + out.operands[3:])]
+    )
+    # An input read before the PDL acquire must precede the first launch.
+    hazard = replace(a, operands=a.operands[:7] + (q.operands[1], a.operands[8]))
+    assert not stripe.cut(model, [hazard, q, d, out])
+    writer = a.extra[0][1] - 1
+    model.readers[writer].add(d.first)
+    assert not stripe.cut(model, calls)
+    model.readers[writer].remove(d.first)
+    assert next(stripe.layouts("stripe", 132, 5))["rows"] == 8
+    for g in (4, 8, 16):
+        for n in range(17):
+            side = 128 * n // g
+            total = 512 + side
+            early, main = [], []
+            for job in range(total):
+                before = (job * side + total - 1) // total
+                if (job + 1) * side > before * total:
+                    early.extend(16 * (r // n) + r % n for r in range(before * g, (before + 1) * g))
+                else:
+                    main.append(job - before)
+            assert main == list(range(512))
+            assert early == [i for i in range(2048) if i % 16 < n]
     # A fully split import, with an old assignment crossing the new cut.
     old = compile_graph(model, {})
     start = next(c.first for c in old if c.name == "combine")
@@ -59,13 +86,20 @@ def check_spans():
     bindings = {}
     for move in rebind(model, imported, old, {}, 132):
         bindings.setdefault(move.kind, move.apply(imported))
-    assert bindings.keys() == {"local", "interleave"}
+    assert bindings.keys() == {"local", "interleave", "stripe"}
     for link, plan in bindings.items():
         assert str(start) not in plan["flow"] and len(plan["flow"]) == 40
         mapped = compile_graph(model, {k: v for k, v in plan.items() if k != "flow"})
         for i, c in enumerate(mapped):
             if str(c.first) in plan["flow"]:
-                assert span.form(model, mapped[i : i + 2]) == link
+                if link == "stripe":
+                    group = [
+                        replace(z, name=f"anon{j}", threads=32, grid=7)
+                        for j, z in enumerate(mapped[i : i + 4])
+                    ]
+                    assert stripe.cut(model, group)
+                else:
+                    assert span.form(model, mapped[i : i + 2]) == link
     a, b = groups["local"][1]
     assert span.form(model, [replace(a, name="first", threads=32), replace(b, name="second")]) == "local"
     assert not span.form(model, [a, replace(b, operands=(torch.empty(1), *b.operands[1:]))])
@@ -137,6 +171,8 @@ def check_fp8(lib, stream):
             ]
         a = replace(a, operands=args)
         b = replace(b, operands=(raw, *extra))
+        if link == "interleave":
+            front = [a, b]
         saved = [v.clone() for v in results]
         launch(a)
         launch(b)
@@ -158,9 +194,123 @@ def check_fp8(lib, stream):
                     assert raw.isnan().all()
                 assert not m.flow_workspace.any()
 
+    a, q = front
+    d = replace(groups["local"][1][0], operands=(args[0], args[1], *outputs, ids, raw))
+    out = replace(b, operands=(raw, extra[0], a.operands[8], *extra[2:]))
+    calls = [a, q, d, out]
+    residual = out.operands[4]
+    initial = residual.clone()
+    for op in calls:
+        launch(op)
+    expected = residual.clone()
+    shared = a.operands[8].clone().view(-1, 16)
+    policy = next(stripe.layouts("stripe", 132))
+    configs = [
+        dict(policy, rows=n, front=g, warps=w, moment=t)
+        for n, g, w, t in (
+            (0, 8, 2, 0),
+            (1, 4, 1, 1),
+            (7, 8, 2, 2),
+            (8, 8, 2, 0),
+            (15, 16, 2, 1),
+            (16, 8, 2, 0),
+        )
+    ]
+    configs += [dict(policy, workers=137, lanes=k, chunk=2, prefix=int(k > 1)) for k in (1, 8)]
+    programs = set()
+    for cfg in configs:
+        stripe.partition(m, calls, cfg, programs)
+    build(programs)
+    for cfg in configs:
+        parts = stripe.partition(m, calls, cfg, None)
+        assert sorted(pc for c in parts for pc in c.instructions()) == sorted(
+            pc for c in calls for pc in c.instructions()
+        )
+        n = cfg["rows"]
+        for _ in range(3):
+            residual.copy_(initial)
+            a.operands[8].fill_(torch.nan)
+            raw.fill_(torch.nan)
+            for op in parts:
+                op.invoke(stream)
+            got = a.operands[8].view(-1, 16)
+            assert got[:, n:].isnan().all() and torch.equal(got[:, :n], shared[:, :n]), cfg
+            assert raw.isnan().all() and torch.equal(residual, expected), cfg
+            assert not m.flow_workspace.any()
+
+
+def check_strided_scan(lib, stream):
+    m = shapes(8192)
+    m.buf.default_factory = lambda: torch.empty(1)
+    graph = compile_graph(m, dict(score_ctas=64, pack_values=True, pv_window=128))
+    m.lib = lib
+
+    def bf(n):
+        return torch.randn(n, dtype=torch.bfloat16, device="cuda")
+
+    p = torch.zeros(1, device="cuda", dtype=torch.int)
+    ids = torch.randperm(513, device="cuda", dtype=torch.int)[:512]
+    scores = torch.empty(16 * 2052 + 16 * 2176 // 2, device="cuda")
+    packed = bf(257 * 8 * 512)
+    args = (bf(4096), bf(8192 * 1024), bf(8192), p, bf(4096), scores, ids, packed)
+    a, b = [
+        replace(next(c for c in graph if stripe.form(m, c) == k), operands=args, flags=0)
+        for k in ("reuse", "retain")
+    ]
+    tile = next(stripe.layouts("reuse", 132))
+    tiles = [
+        tile,
+        dict(tile, heads=8, rows=1, warps=7, reverse=False),
+        dict(tile, heads=1, rows=8, workers=137),
+        dict(tile, workers=269, lanes=7, chunk=4, prefix=1),
+    ]
+    norms = list(stripe.layouts("retain", 132))
+    configs = [(a, c) for c in tiles] + [(replace(b, s=w), c) for c in norms for w in (32, 64, 128)]
+    programs = set()
+    for op, cfg in configs:
+        lower(m, [op], cfg, programs)
+    build(programs)
+    ops = [(op, cfg, lower(m, [op], cfg, None)) for op, cfg in configs]
+    for length in (1, 16, 255, 257, 2048, 2051, 2052, 8191):
+        p.fill_(length - 1)
+        packed.fill_(-1.0)
+        scores.fill_(-1.0)
+        lib.bind(a.name, a.grid, a.threads, *args, n=a.n)(stream)
+        original = scores.clone()
+        expected = packed.clone()
+        for op, cfg, call in ops:
+            if op is a:
+                packed.fill_(-1.0)
+                scores.fill_(-1.0)
+                call.invoke(stream)
+                assert torch.equal(scores, original) and torch.equal(packed, expected), cfg
+            else:
+                scores.copy_(original)
+                lib.bind(b.name, b.grid, b.threads, *args, s=op.s)(stream)
+                reference = scores[16 * 2052 :].clone()
+                scores.copy_(original)
+                call.invoke(stream)
+                assert torch.equal(scores[: 16 * 2052], original[: 16 * 2052]), cfg
+                assert torch.equal(scores[16 * 2052 :], reference), (length, cfg)
+        assert not m.flow_workspace.any()
+
 
 def cpu():
     check_spans()
+
+    # 111 registers per thread on the four-position shared projection
+    # leave no slot at 21 warps. Keep every lane of a collective together.
+    def active(w):
+        return 65536 // (112 * 32 * w)
+
+    assert fit_projection(248320, 1, 21, active, 132) == 18
+    assert fit_projection(248320, 1, 4, active, 132) == 4
+    assert fit_projection(2048, 8, 32, active, 132) % 8 == 0
+    try:
+        fit_projection(2048, 8, 32, lambda w: 0, 132)
+        raise AssertionError("No legal width")
+    except ValueError:
+        pass
     best = {"flow": {str(i): {"warps": 2} for i in range(4)}}
     move = Move("test", 1.0, {}, {k: {"warps": 4} for k in best["flow"]}, set(best["flow"]))
     assert edit_distance(move, best) == 1
@@ -259,6 +409,9 @@ def audit_archive():
     search = read(path / "inst-qwen4-flow-h100.json.gz")
     assert search["config"]["backend"] == flow_version()
     exchange = read(path / "inst-qwen4-exchange-h100.json.gz")
+    ownership = read(path / "inst-qwen4-ownership-h100.json.gz")
+    stripes = read(path / "inst-qwen4-stripes-h100.json.gz")
+    masks = read(path / "inst-qwen4-mask-search-h100.json.gz")
     archive_version = exchange["config"]["backend"]
     connections = read(path / "inst-qwen4-connections-h100.json.gz")
     assert connections["backend"] == archive_version and connections["checkpoint"] == search["checkpoint"]
@@ -275,26 +428,53 @@ def audit_archive():
         for r in connections["rows"].values():
             assert len(r["samples"][key]) == connections["repeats"]
             assert r["exact_logits"][key] and r["matching_tokens"][key] == connections["steps"]
-    trials = read(path / "inst-qwen4-spans-h100.json.gz")
-    assert trials["checkpoint"] == search["checkpoint"] and trials["backend"] == flow_version()
-    assert trials["parent"] == exchange["validation"]["policy"][-1][1]
-    assert len(trials["arms"]) == 33 and set(trials["arms"]) == set(trials["paired"])
-    for key, effect in trials["paired"].items():
-        assert paired(trials["rows"], key, effect["parent"]) == effect["rows"]
-        for row in trials["rows"].values():
-            assert len(row["samples"][key]) == trials["repeats"]
-            assert row["exact_logits"][key] and row["matching_tokens"][key] == trials["steps"]
+    for name, count, source, emitter in (
+        ("spans", 33, exchange, ownership),
+        ("cuts", 36, ownership, stripes),
+        ("masks", 12, ownership, masks),
+    ):
+        trials = read(path / f"inst-qwen4-{name}-h100.json.gz")
+        assert (
+            trials["checkpoint"] == search["checkpoint"] and trials["backend"] == emitter["config"]["backend"]
+        )
+        assert trials["parent"] == source["validation"]["policy"][-1][1]
+        assert len(trials["arms"]) == count and set(trials["arms"]) == set(trials["paired"])
+        for key, effect in trials["paired"].items():
+            assert paired(trials["rows"], key, effect["parent"]) == effect["rows"]
+            for row in trials["rows"].values():
+                assert len(row["samples"][key]) == trials["repeats"]
+                assert row["exact_logits"][key] and row["matching_tokens"][key] == trials["steps"]
     lift = read(path / "inst-qwen4-lift-h100.json.gz")
     previous = read(path / "inst-qwen4-previous-h100.json.gz")
     assert search["config"]["exchange"]
-    for run, source in ((lift, previous), (exchange, lift), (search, exchange)):
-        baseline = exchange if run is search else previous
-        assert run["config"]["backend"] == (flow_version() if run is search else archive_version)
+    assert masks["config"]["probe"] == "mask"
+    for run, source in (
+        (lift, previous),
+        (exchange, lift),
+        (ownership, exchange),
+        (stripes, ownership),
+        (masks, stripes),
+        (search, masks),
+    ):
+        baseline = previous if run is exchange else source
+        if run is lift or run is exchange:
+            assert run["config"]["backend"] == archive_version
+        assert run["checkpoint"] == source["checkpoint"]
         assert run["config"]["parent"] == digest(baseline["validation"]["policy"])
+        assert run["config"]["initial"] == digest(run["initial"])
         assert run["initial"] == [s["best"] for s in source["states"]]
         assert [n for n, *_ in timeline(run)] == list(map(int, run["validation"]["rows"]))
         for region, (start, state) in enumerate(zip(run["initial"], run["states"], strict=True)):
             assert state["stop"] == "plateau" and state["stale"] >= 3
+            if run is masks:
+                first = state["rounds"][0]
+                screened = next(iter(first["screen"].values()))["median_ms"]
+                widths = {
+                    cfg["mask_tiles"]
+                    for key, (kind, cfg) in first["candidates"].items()
+                    if kind == "mask" and key in screened
+                }
+                assert widths == ({1, 2, 4, 8, 16} if region else set())
             if run is not lift:
                 pivot = state["isolate_from"]
                 assert 3 <= pivot <= len(state["rounds"]) - 3
@@ -302,7 +482,7 @@ def audit_archive():
             assert not any(r.get("promotion") for r in state["rounds"][-3:])
             expected = start
             for i, r in enumerate(state["rounds"]):
-                if run is search and i == state["isolate_from"]:
+                if "peers" in run and i == state["isolate_from"]:
                     assert expected == run["peers"][region]
                 for label in ("screen", "confirmation"):
                     for row in r.get(label, {}).values():
@@ -317,12 +497,15 @@ def audit_archive():
             assert row["exact_logits"]["chosen"] and row["matching_tokens"]["chosen"] == 16
     result = search["validation"]
     layouts = read(path / "inst-qwen4-layout-h100.json.gz")
-    assert layouts["backend"] == flow_version()
+    assert layouts["backend"] == flow_version() and layouts["tile_widths"]
+    sizing = layouts["widths"]["8"]["resized"]["incumbent"]
+    assert any(c["before"] == 21 and c["after"] < 21 and c["rows"] == 248320 for c in sizing)
     assert set(placements()) == {2, 3, 4, 6, 8}
     for item in layouts["widths"].values():
         assert item["stop"] in ("exhausted", "plateau")
         parent = {}
         for step in item["rounds"]:
+            assert not set(step["configs"]).intersection(item.get("infeasible", {}))
             if winner := step["promotion"]:
                 assert confirmed(step["confirmation"], winner, layouts["gain"])
                 parent = step["configs"][winner]
@@ -333,6 +516,9 @@ def audit_archive():
         assert r["warp"]["policy"] == r["warp_window"]["policy"] == result["policy"]
         assert r["warp"]["backend"] == r["warp_window"]["backend"] == flow_version()
         assert r["warp_window"]["placements"] == {str(k): v for k, v in placements().items()}
+        for width, changes in r["warp_window"]["resized"].items():
+            assert int(width) in placements()
+            assert all(c["before"] != c["after"] and 0 < c["after"] <= 32 for c in changes)
         assert r["summary"]["vllm"] == compare(r["warp"], r["vllm"])
         assert r["summary"]["verified"] == compare(r["warp_window"], r["vllm_window"], mode="verified")
         assert r["summary"]["verified_vs_direct"] == compare(r["warp_window"], r["vllm"], mode="mixed")
@@ -341,12 +527,13 @@ def audit_archive():
             for trial in b["samples"]:
                 assert sum(k for _, k in trial["commits"]) == r["warp"]["steps"]
                 assert all(0 < k <= w for w, k in trial["commits"])
-        prior = read(path / f"inst-qwen4-exchange-{name}-h100.json.gz")
-        assert prior["warp"]["policy"] == exchange["validation"]["policy"]
-        assert prior["vllm"] == r["vllm"] and prior["vllm_window"] == r["vllm_window"]
-        for old, current in zip(prior["warp"]["results"], r["warp"]["results"], strict=True):
-            assert old["prompt_sha256"] == current["prompt_sha256"]
-            assert old["sequences"] == current["sequences"]
+        for label, source in (("exchange", exchange), ("ownership", ownership)):
+            prior = read(path / f"inst-qwen4-{label}-{name}-h100.json.gz")
+            assert prior["warp"]["policy"] == source["validation"]["policy"]
+            assert prior["vllm"] == r["vllm"] and prior["vllm_window"] == r["vllm_window"]
+            for old, current in zip(prior["warp"]["results"], r["warp"]["results"], strict=True):
+                assert old["prompt_sha256"] == current["prompt_sha256"]
+                assert old["sequences"] == current["sequences"]
         if name == "full-window":
             before = read(path / "inst-qwen4-previous-window-h100.json.gz")
             assert before["vllm"] == r["vllm"]
@@ -431,6 +618,7 @@ def gpu():
     stream = torch.cuda.current_stream().cuda_stream
     check_lowering(original, stream)
     check_fp8(original, stream)
+    check_strided_scan(original, stream)
     scratch = torch.zeros(9216, device="cuda", dtype=torch.int)
     cache = torch.randn((4 + 262144, 128), device="cuda", dtype=torch.bfloat16)
     q = torch.randn((4, 128), device="cuda", dtype=torch.bfloat16)
@@ -462,6 +650,28 @@ def gpu():
                 assert torch.equal(scores[:n], reference[:n]), (n, lanes)
                 assert torch.equal(ids, wanted), (n, lanes, hist)
                 assert not scratch[:513].any()
+    # Reuse the exact buffers across arrivals. Exercise clamped bins,
+    # zero cutoffs, partial masks and the direct/long crossover.
+    for n in (513, 1024, 1025, 2049, 4097, 8192, 8193, 65535, 262143, 262144):
+        pos[0] = 4 * n - 1
+        for level in (0, 1, 2, 3):
+            if level == 0:
+                scores.zero_()
+            elif level == 1:
+                scores.random_(0, 64)
+            else:
+                scores.uniform_(0, 1)
+                scores.mul_(1.0e-9 if level == 2 else 10000.0)
+            wanted = scores[:n].topk(512, sorted=False).indices
+            for batch in (1, 2, 4, 8, 16):
+                for limit in {0, 8192} if n <= 8192 else (8192,):
+                    ids.fill_(-1)
+                    lib.bind("histogram", 64, 512, scores, pos, scratch, s=limit)(stream)
+                    lib.bind(f"select_live{batch}", 512 // batch, 512, scores, pos, ids, scratch, s=limit)(
+                        stream
+                    )
+                    assert torch.equal(ids, wanted), (n, level, batch, limit)
+                    assert not scratch[:513].any()
     # Force an overflow bin with exact boundary ties in multiple blocks.
     for n in (1025, 1537, 262144):
         pos[0] = n * 4 - 1

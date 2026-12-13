@@ -142,26 +142,111 @@ D void overflow_select(const U *score, int n, int *out) {
     }
 }
 
-KERNEL(select_live) {
+// Each thread owns Items scores. All 16 warps publish their ballots
+// together and scan the counts once across both items and warps.
+// Histograms cover all bits, including zero and identical scores.
+template <int Items> D void compact_stripes(Args a, int n) {
+    U value[Items];
+    __shared__ int hist[512], needed;
+    __shared__ U key;
+    if (!tid) {
+        key = 0;
+        needed = 512;
+    }
+    hist[tid] = 0;
+#pragma unroll
+    for (int j = 0; j < Items; j++) {
+        int i = 512 * j + tid;
+        value[j] = i < n ? a.get<U>(0)[i] : 0;
+    }
+    __syncthreads();
+    U mask = 0;
+#pragma unroll
+    for (int shift = 27; shift >= 0; shift -= 9) {
+        U prefix = key;
+        int target = needed;
+#pragma unroll
+        for (int j = 0; j < Items; j++) {
+            U v = value[j];
+            if ((v & mask) == prefix && j * 512 + tid < n)
+                atomicAdd(hist + ((v >> shift) & 511), 1);
+        }
+        __syncthreads();
+        int count = hist[511 - tid];
+        int scan = block_prefix(count);
+        hist[511 - tid] = 0;
+        if (scan >= target && scan - count < target) {
+            key = prefix | (U(511 - tid) << shift);
+            needed = target - scan + count;
+        }
+        __syncthreads();
+        mask = ~0u << shift;
+    }
+    // Strictly greater values precede the threshold ties. The low
+    // and high halves each count at most 8192 entries.
+    U high[Items], equal[Items];
+#pragma unroll
+    for (int j = 0; j < Items; j++) {
+        high[j] = __ballot_sync(~0u, value[j] > key);
+        equal[j] = __ballot_sync(~0u, value[j] == key && j * 512 + tid < n);
+        if (!lane)
+            hist[j * 16 + warp] = __popc(high[j]) + (__popc(equal[j]) << 16);
+    }
+    __syncthreads();
+    int count = tid < Items * 16 ? hist[tid] : 0;
+    hist[tid] = block_prefix(count) - count;
+    __syncthreads();
+    U prior = (1u << lane) - 1;
+#pragma unroll
+    for (int j = 0; j < Items; j++) {
+        int start = hist[j * 16 + warp];
+        int dst = value[j] > key ? (start & 65535) + __popc(high[j] & prior)
+                                 : 512 - needed + (start >> 16) + __popc(equal[j] & prior);
+        int i = j * 512 + tid;
+        if (dst < 512 && i < n && value[j] >= key)
+            a.get<int>(2)[dst] = i;
+    }
+}
+
+template <int Items, int Batch> D void select_short(Args a, int n) {
+    if constexpr (Batch)
+        compact_stripes<Items>(a, n);
+    else
+        compact_groups<Items>(a);
+}
+
+// Batch consecutive mask tiles per CTA. Keep the logical mask layout
+// unchanged for the last arrival, including a partially populated CTA.
+template <int Batch> D void select_tiles(Args a) {
+    constexpr int Tiles = Batch ? Batch : 1;
     int n = (*a.get<int>(1) + 1) / 4;
     int blocks = (n + 511) / 512;
-    if (n <= 512 || cta >= blocks)
+    int workers = (blocks + Tiles - 1) / Tiles;
+    if (n <= 512 || cta >= workers)
         return;
     if (n <= a.s) {
         if (!cta) {
             if (n <= 1024)
-                compact_groups<2>(a);
+                select_short<2, Batch>(a, n);
             else if (n <= 2048)
-                compact_groups<4>(a);
+                select_short<4, Batch>(a, n);
             else if (n <= 4096)
-                compact_groups<8>(a);
+                select_short<8, Batch>(a, n);
             else
-                compact_groups<16>(a);
+                select_short<16, Batch>(a, n);
         }
         return;
     }
     auto scratch = a.get<int>(3);
     auto score = a.get<U>(0);
+    U cached[Tiles];
+    if constexpr (Batch) {
+#pragma unroll
+        for (int j = 0; j < Tiles; j++) {
+            int i = (cta * Tiles + j) * 512 + tid;
+            cached[j] = i < n ? score[i] : 0;
+        }
+    }
     int c = scratch[511 - tid];
     int s = block_prefix(c);
     __shared__ int cut, missing;
@@ -170,15 +255,26 @@ KERNEL(select_live) {
         missing = 512 - s + c;
     }
     __syncthreads();
-    int i = cta * 512 + tid;
-    U mask = __ballot_sync(~0u, i < n && coarse(score[i]) >= cut);
-    if (!lane)
-        scratch[1024 + warp * 512 + cta] = mask;
+    if constexpr (Batch) {
+        U limit = cut ? U(cut + 119 * 32) << 18 : 0;
+#pragma unroll
+        for (int j = 0; j < Tiles; j++) {
+            int block = cta * Tiles + j;
+            U mask = __ballot_sync(~0u, block * 512 + tid < n && cached[j] >= limit);
+            if (!lane && block < blocks)
+                scratch[1024 + warp * 512 + block] = mask;
+        }
+    } else {
+        int i = cta * 512 + tid;
+        U mask = __ballot_sync(~0u, i < n && coarse(score[i]) >= cut);
+        if (!lane)
+            scratch[1024 + warp * 512 + cta] = mask;
+    }
     __shared__ int last;
     __syncthreads();
     if (!tid) {
         cuda::atomic_ref<int, cuda::thread_scope_device> done(scratch[512]);
-        last = done.fetch_add(1, cuda::memory_order_acq_rel) + 1 == blocks;
+        last = done.fetch_add(1, cuda::memory_order_acq_rel) + 1 == workers;
     }
     __syncthreads();
     if (!last)
@@ -281,6 +377,13 @@ KERNEL(select_live) {
     __syncthreads();
     a.get<int>(2)[tid] = ids[chosen[tid]];
 }
+
+KERNEL(select_live) { select_tiles<0>(a); }
+KERNEL(select_live1) { select_tiles<1>(a); }
+KERNEL(select_live2) { select_tiles<2>(a); }
+KERNEL(select_live4) { select_tiles<4>(a); }
+KERNEL(select_live8) { select_tiles<8>(a); }
+KERNEL(select_live16) { select_tiles<16>(a); }
 
 KERNEL(histogram) {
     int n = (*a.get<int>(1) + 1) / 4;

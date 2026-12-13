@@ -1,13 +1,29 @@
+// A deferred row can run on the very warp that consumes the FP8 packet.
+// The existing partial-sum barrier also publishes these BF16 values.
+template <int N, int W> D void branch_tail(Args a, B *sh) {
+    for (int r = warp; r < 16 - N; r += 8 * W) {
+        int i = blockIdx.x * 16 + N + r;
+        float y = inner<512>(a.get(6) + i * 512, a.get(7));
+        if (!lane)
+            sh[N + r] = B(y);
+    }
+}
+
 // Local ownership of successive reductions. W lanes of the K axis
 // (one warp each), all eight contributors and J output tiles per CTA.
 // The two folds and their BF16 rounding points retain SSA order.
-template <int W, int Early, int J, bool Direct> D void reduce_experts(Args a, Args out_args) {
+template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0>
+D void reduce_experts(Args a, Args out_args) {
     static_assert(8 * W * J <= 32);
     start(out_args);
     constexpr int Groups = 4 / W;
     int e = warp / W % 8;
     int t = warp % W;
     int tile = blockIdx.x * J + warp / (8 * W);
+    static_assert(N == 16 || J == 1);
+    __shared__ B sh[16];
+    if constexpr (N < 16 && Moment == 0)
+        branch_tail<N, W>(a, sh);
     int expert = a.get<int>(4)[e];
     auto w = a.get<uint4>(0) + (expert * 128 + tile) * 512;
     auto scale = a.get<float>(1) + (expert * 16 + tile / 8) * 4;
@@ -27,7 +43,11 @@ template <int W, int Early, int J, bool Direct> D void reduce_experts(Args a, Ar
             for (int k = 0; k < 4; k++)
                 data[i][k] = w[((t + i * W) * 4 + k) * 32 + lane];
     }
+    if constexpr (N < 16 && Moment == 1)
+        branch_tail<N, W>(a, sh);
     wait_in(a);
+    if constexpr (N < 16 && Moment == 2)
+        branch_tail<N, W>(a, sh);
 
 #pragma unroll
     for (int i = 0; i < Groups; i++) {
@@ -62,7 +82,8 @@ template <int W, int Early, int J, bool Direct> D void reduce_experts(Args a, Ar
                 y = float(raw[j][h][c]);
             v += b(y * float(out_args.get(1)[h]));
         }
-        float out = b(b(v) + b(float(out_args.get(2)[id]) * float(out_args.get(1)[8])));
+        B side = N == 16 || tid < N ? out_args.get(2)[id] : sh[tid];
+        float out = b(b(v) + b(float(side) * float(out_args.get(1)[8])));
         update_streams(out_args.get(4), out_args.get(5), id, out);
     }
 }

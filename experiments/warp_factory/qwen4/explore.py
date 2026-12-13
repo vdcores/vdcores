@@ -13,7 +13,7 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import span
+from . import span, stripe
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -71,12 +71,15 @@ def rebind(m, options, calls, costs, sms):
         link = span.form(m, pair)
         if link:
             sites[link].append(pair)
+        if stripe.cut(m, rebound[i : i + 4]):
+            sites["stripe"].append(rebound[i : i + 4])
     for link, pairs in sites.items():
         touched = {pc for pair in pairs for c in pair for pc in c.instructions()}
         erase = removed | {str(owners[pc][0][0]) for pc in touched}
         weight = sum(costs.get(str(c.first), 0) for c in calls if touched.intersection(c.instructions()))
-        for layout in span.layouts(link, sms):
-            yield Move(link, weight, patch, {str(a.first): layout for a, _ in pairs}, erase)
+        layouts = stripe.layouts if link == "stripe" else span.layouts
+        for layout in layouts(link, sms):
+            yield Move(link, weight, patch, {str(group[0].first): layout for group in pairs}, erase)
 
 
 def choices(m, options, profile):
@@ -120,6 +123,41 @@ def choices(m, options, profile):
 
     sms = profile["sms"]
     yield from rebind(m, options, calls, costs, sms)
+    # A register axis is independent of the source grid and CTA shape.
+    starts = defaultdict(list)
+    for i, c in enumerate(calls):
+        axis = "stripe" if stripe.cut(m, calls[i : i + 4]) else stripe.form(m, c)
+        if axis:
+            starts[axis].append(i)
+    active = {}
+    if options.get("flow"):
+        for call in compile_graph(m, options):
+            active[call.first] = (
+                profile.get("resources", {}).get(f"{call.name}/{call.threads}", {}).get("active", 0)
+            )
+    # Carry a work set across dispatch policies. A joint move can
+    # replace an existing two-stage cut without a slower split parent.
+    for axis, eligible in starts.items():
+        c = calls[eligible[0]]
+        configs = list(stripe.layouts(axis, sms, active.get(c.first, 0), c.threads // 32))
+        for conf in configs:
+            yield change(axis, {str(calls[i].first): conf for i in eligible})
+        chosen = existing.get(str(c.first), {})
+        base = chosen if chosen.get("link") == axis else configs[0]
+        if axis in ("stripe", "reuse"):
+            for conf in stripe.dispatch(base, sms):
+                kind = axis + ("-queue" if conf.get("lanes") else "-cyclic")
+                yield change(kind, {str(calls[i].first): conf for i in eligible})
+        if axis == "reuse":
+            pairs = [i for i in eligible if stripe.form(m, calls[i + 1]) == "retain"]
+            if pairs:
+                for cfg in configs[:16]:
+                    for fold in stripe.layouts("retain", sms):
+                        yield change(
+                            "reuse-retain",
+                            {str(calls[i + k].first): v for i in pairs for k, v in enumerate((cfg, fold))},
+                        )
+
     for ids in groups.values():
         start = ids[0]
         c = calls[start]
@@ -391,6 +429,17 @@ def choices(m, options, profile):
     # live ranges and placement resources while keeping the SSA ports.
     if m.capacity > 2051:
         score = sum(costs[str(c.first)] for c in calls if c.name.startswith(("index", "select", "histogram")))
+        # Derive arrival pressure from the number of live tiles. A single
+        # CTA owns the direct case, while the longer path bids for enough
+        # workers to cover the device before adding a second wave.
+        live = max(int(n) for n in profile["rows"]) // 4
+        if live > 512 and options.get("index_lanes"):
+            tiles = (live + 511) // 512
+            for batch in sorted(
+                DOMAIN["mask_tiles"], key=lambda n: abs(tiles / max(1, n) - sms) if n else float("inf")
+            ):
+                if batch != options.get("mask_tiles", 0):
+                    yield field("mask", dict(mask_tiles=batch), score)
         for lanes, workers, hist in (
             (4, 32, 132),
             (4, 8, 64),
@@ -504,7 +553,7 @@ def restart_axes(state, profile, rng):
                 yield Move("axis/" + axis, 0, {axis: value}, {}, set())
 
 
-def propose(m, state, profile, width, seed):
+def propose(m, state, profile, width, seed, probe=None):
     rng = Random(seed)
     choices_by_kind = defaultdict(list)
     best = state["best"]
@@ -541,8 +590,13 @@ def propose(m, state, profile, width, seed):
         key=lambda k: (priority(k), -max(c.cost for c, _ in choices_by_kind[k])),
     )
     batch = {}
+    # After introducing a transform, spend at most half of the first
+    # screen on coverage. The other slots still explore competing moves.
+    if probe and not state["rounds"]:
+        for move, plan in choices_by_kind.get(probe, [])[: width // 2]:
+            batch[digest(plan)[:16]] = (move.kind, plan)
     if "isolate_from" in state:
-        batch = neighbors(state, choices_by_kind, width // 4, rng)
+        batch.update(neighbors(state, choices_by_kind, width // 4, rng))
     for kind in kinds:
         candidates = choices_by_kind[kind]
         candidates.sort(key=lambda pair: -pair[0].cost)
@@ -636,9 +690,13 @@ def round_trip(m, state, points, args, *, donors=()):
     if donors:
         from . import exchange
 
-        batch = exchange.propose(m, state, profile, donors, (args.width + 1) // 2, Random(seed))
+        # Leave room for at least one ordinary move alongside the probe.
+        reserved = int(bool(args.probe and not state["rounds"]))
+        count = (args.width + 1) // 2 - reserved
+        if count:
+            batch = exchange.propose(m, state, profile, donors, count, Random(seed))
     if len(batch) < args.width:
-        for key, trial in propose(m, state, profile, args.width, seed).items():
+        for key, trial in propose(m, state, profile, args.width, seed, args.probe).items():
             batch.setdefault(key, trial)
             if len(batch) == args.width:
                 break
