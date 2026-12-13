@@ -30,6 +30,9 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 | Measured signal | Search action | Cost to check |
 |---|---|---|
+| Computation in one lane serializes several independent terms | Split the terms between warps and reconstruct the ordered FP32 fold. Change the distribution of contiguous terms and which values stay in registers. | More shared traffic, register pressure and incomplete rows at the CTA boundary. |
+| A pointwise consumer reads separated pairs of producer rows | Co-locate each pair and complete the gate in the producing CTA. Move the second branch ahead of the next dependency wait when it becomes independent. | Eliding a global output needs exclusive readers. Atomic arrivals and private rank calculations have different costs. |
+| A coalesced vector load needs several shuffle reductions | Change the physical output columns of the earlier stores and reduce the high bits in registers. | All readers and restored prefixes must agree on the representation. |
 | Two ordered folds have a private intermediate | Factor the first reduction into consecutive warp work and parallel K groups. Move all contributors to one CTA or publish partial tiles to a global consumer. | Lost parallelism, live registers, synchronization scope and intermediate traffic |
 | A short branch has no data dependency on a longer one | Assign it independent CTAs, a subset of the same warps, or one to four disjoint warps per CTA. Vary publication scope and tile order separately. | Idle lanes, registers per block, barrier participants, load imbalance |
 | Some operands already exist at a launch cut | Move loads, unpacking or a prefix of the arithmetic ahead of the PDL wait. Respect outstanding writers and postpone a forwarded trigger when needed. | Longer register lifetimes and delayed overlap with downstream readers |
@@ -52,7 +55,49 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
 
-### Reproduce the full-window pass
+### Reproduce the reduction and connection search
+
+The latest experiment starts from the [previous full-decoder plateau](../results/inst-qwen4-wave-h100.json.gz). Use the environment above and the causal prefix bank from the next section. Prefix files retain canonical column order. A decoder reverses the five low column bits of completed index vectors during restore and at the output of pooling. This lets a scoring warp perform its first reductions within a register fragment. The raw four-key ring, RoPE inputs and attention KV keep their original layout. Choose the format once when constructing a decoder. Switching a live cache requires a conversion.
+
+```bash
+out="$PWD/.agentlog/qwen4-full"
+results="$PWD/experiments/warp_factory/results"
+parent="$results/inst-qwen4-wave-h100.json.gz"
+common=(--model "$model" --prefix-bank "$out/bank")
+na run python tests/script/warp_qwen4_columns.py "${common[@]}" --parent "$parent" \
+    --output "$out/columns.json.gz"
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$parent" \
+    --axes --seed 89729 --output "$out/axes.json.gz"
+train=(python tests/script/warp_qwen4_flow.py "${common[@]}" --warm "$parent" --parent "$parent"
+    --seed 25367 --probe axes --width 16 --epochs 16 --exchange --trials "$out/axes.json.gz"
+    --output "$out/flow.json.gz")
+na run "${train[@]}"
+cp "$out/flow.json.gz" "$out/plateau.json.gz"
+na run "${train[@]}" --resume --extend
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$out/plateau.json.gz" \
+    --coupled --seed 92371 --output "$out/coupled.json.gz"
+na run python tests/script/warp_qwen4_signals.py "${common[@]}" --trials "$out/axes.json.gz" \
+    --output "$out/axes-signals.json.gz" --arms tree-vector-pair-signal tree vector pair signal \
+    wait arrival published defer cyclic queue-8-1 queue-1-0
+na run python tests/script/warp_qwen4_signals.py "${common[@]}" --trials "$out/coupled.json.gz" \
+    --output "$out/coupled-signals.json.gz" --arms team-16-private team-16-arrival team-8 \
+    team-8-arrival team-4 team-4-arrival issue-2 tickets-1 tickets-4 tickets-16 \
+    signal-0-atomic-1 signal-1-atomic-1 signal-1-atomic-1-max lanes-1-split-2 lanes-2-split-4
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --isolate --points 524288 786432 1048511 --steps 16 --repeats 13 --seed 19349 \
+    --output "$out/isolate.json.gz"
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" --policy "$out/flow.json.gz" \
+    --output "$out/exposure.json.gz"
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --seed 23539 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+python -m qwen4.flow_report --queues --timeline "$out/flow.json.gz" "$out/axes.json.gz"
+```
+
+`axes.py` factors ordered operations into independent groups, enumerates their joint use and also proposes single changes. `stripe.rank_partition` checks readers before moving the activation into the grid producing its two rows. Only the owner of each observable result publishes it. A local rank calculation can coexist with one probability writer, or the final arriving CTA can publish both IDs and probabilities. `span.signal` adds PDL edges before the outstanding-writer check in `flow.protect`. Compiled register and SMEM use determine whether CUDA can place the resulting CTA.
+
+The controls hold the last indexed region fixed, including at short lengths. The optimizer separately retimes each proposed edit on the active region. For a restart that changes fields without changing cuts in the last region, `--isolate` retimes all nonempty subsets of up to six changed fields. A trace may show a larger kernel overlap when an atomic or a queue makes a kernel take longer. Use paired token latency to judge that tradeoff. Recheck the chosen schedule after any change to the layout of live state or to the graph making its inputs.
+
+### Prefix preparation and earlier full-window passes
 
 Use the repository-root setup above. Keep the temporary causal prefix bank outside source control. The full bank takes about 23 GiB beyond the checkpoint and can be resumed. The optional teacher-forced window reads known prompt IDs on the GPU. Omit `--window 8` for single-position prefill.
 

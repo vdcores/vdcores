@@ -121,10 +121,19 @@ def check_reuse(model, calls, conf, route):
     if stage & 2:
         early.append(out.operands[1])
     writers = [a.operands[5], a.operands[8], *q.operands[1:]]
+    if conf.get("pair") and conf["moment"] < 2:
+        early.extend(a.operands[6:8])
     if route:
-        if conf["rows"] or stage & 2 or conf["moment"] != 2 or conf.get("load", -1) < 0:
+        if (
+            conf["rows"]
+            or stage & 2
+            or (not conf.get("pair") and conf["moment"] != 2)
+            or conf.get("load", -1) < 0
+        ):
             raise ValueError("Replicated ranks must wait for side data and probabilities")
-        writers.extend(route.operands[1:3] + route.operands[6:])
+        writers.extend(route.operands[1:3])
+        if not conf.get("pair"):
+            writers.extend(route.operands[6:])
         early.append(route.operands[0])
     for x, y in product(early, writers):
         if x.data_ptr() < y.data_ptr() + y.nbytes and y.data_ptr() < x.data_ptr() + x.nbytes:
@@ -164,7 +173,12 @@ def rank_partition(model, group, conf, prepare):
     from . import ready
     from .flow import lower
 
-    if not rank_cut(model, group) or conf.get("rank") not in (1, 2):
+    publish = conf.get("publish", False)
+    if (
+        not rank_cut(model, group)
+        or conf.get("rank") not in ((0,) if publish else (1, 2))
+        or (publish and not conf.get("pair"))
+    ):
         raise ValueError("Incompatible rank inputs")
     # Recover the range writing the scores and independent activation
     # packets. Move the other jobs into the next independent tile grid.
@@ -173,6 +187,14 @@ def rank_partition(model, group, conf, prepare):
     first, spec = parts[0]
     if len(parts) != 2 or {c.first for c in first} != {p.first, r.extra[0][0]}:
         raise ValueError("Missing independent packets")
+    if conf.get("pair"):
+        if conf["rows"] or not model.readers.get(p.end - 1, set()) <= set(r.instructions()):
+            raise ValueError("Elided projection rows have other readers")
+        convert = next(c for c in first if c.first == r.extra[0][0])
+        side = replace(r, flags=0, extra=())
+        head = lower(model, [p, convert, side], dict(conf, link="pair_rows"), prepare)
+        head = replace(head, extra=r.extra + (((r.first, r.end),) if publish else ()))
+        return [head, *partition(model, group[2:], conf, prepare, None if publish else side)]
     head = lower(model, first, spec, prepare)
     # One logical output can have several grid slices. Publish each SSA port once.
     head = replace(head, extra=r.extra[:1])
@@ -205,12 +227,14 @@ def emit_grid(conf):
         args = "Args a0,Args a1,Args side,unsigned *sync"
         pre += "a0.p[9]=side.p[0];"
         job = f"""if(job<{count}){{{job}}}
-            else if(job=={count}){{if(!warp)run_ordered(side);}}
-            else {{
-               int i=(job-{count + 1})*blockDim.x+tid;
+            else if(job=={count}){{if(!warp)run_ordered(side);}}"""
+        count += 1
+        if not conf.get("pair"):
+            job += f"""else {{
+               int i=(job-{count})*blockDim.x+tid;
                side.get(6)[i]=B(b(silu(float(side.get(0)[i+257])))*float(side.get(0)[i+257+512]));
             }}"""
-        count += 1 + 16 // g
+            count += 16 // g
     body, blocks = workers(conf, count, job)
     return args, pre + body, 32 * g, blocks
 
@@ -241,7 +265,7 @@ def emit(model, calls, conf, hint):
 def partition(model, calls, conf, prepare, route=None):
     from .flow import lower
 
-    if not cut(model, calls) or "hint" in conf:
+    if not cut(model, calls) or "hint" in conf or (conf.get("pair") and conf["link"] != "ranks"):
         raise ValueError("Live or incompatible cross-cut rows")
     a, q, d, out = calls
     if bool(conf.get("rank")) != bool(route):

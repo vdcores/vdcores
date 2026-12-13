@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from itertools import combinations
 from pathlib import Path
 from statistics import median
 
@@ -12,7 +13,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import replica, span, stripe
+from qwen4 import axes, replica, span, stripe
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -307,6 +308,116 @@ def interactions(base, workers):
     return arms, parents
 
 
+def ablations(m, base, workers):
+    sites = axes.sites(m, skeleton(m, base), base["flow"], workers // 2)
+    arms, parents = {}, {}
+
+    def add(name, plan, parent="incumbent"):
+        arms[name] = dict(base, flow={**base["flow"], **plan})
+        parents[name] = parent
+
+    for kinds, plan in axes.combinations(sites):
+        add("-".join(kinds), plan)
+
+    def vary(kind, name, parent=None, **kwargs):
+        cfg = dict(next(axes.layouts(kind)), **kwargs)
+        add(name, axes.assign(sites, kind, cfg), parent or kind)
+
+    vary("tree", "one", parts=1, order=0, warps=8)
+    vary("tree", "four", parts=4, warps=32)
+    vary("tree", "keep", keep=True)
+    vary("tree", "contiguous", order=0)
+    vary("tree", "gather", gather=True)
+    vary("vector", "scalar", pack=1)
+    vary("vector", "wide", pack=4)
+    vary("vector", "split", split=2)
+    vary("vector", "late", advance=False)
+    vary("pair", "arrival", rank=0, publish=True)
+    vary("pair", "published", "arrival", rank=0, publish=True, ahead=7)
+    vary("pair", "defer", moment=2)
+    vary("pair", "scores", flip=False)
+    vary("pair", "narrow", width=4)
+    vary("pair", "cyclic", workers=workers)
+    for lanes in (1, 8):
+        for prefix in (0, 1):
+            vary("pair", f"queue-{lanes}-{prefix}", "cyclic", workers=workers, lanes=lanes, prefix=prefix)
+    vary("signal", "coefficient", residual=1)
+    vary("signal", "wait", residual=0, early=False)
+    plan = axes.assign(sites, "signal", next(axes.layouts("signal")))
+    add("stream", {pc: v for pc, v in plan.items() if v.get("packet")})
+    parents["signal"] = "stream"
+    return arms, parents
+
+
+def coupled(base, workers):
+    """Retime moves on the evolved schedule. Hold the neighboring regions fixed."""
+    arms, parents = {}, {}
+
+    def patch(name, link, parent="incumbent", **edits):
+        source = arms.get(parent, base)
+        delta = {pc: dict(v, **edits) for pc, v in source["flow"].items() if v.get("link") == link}
+        if not delta or (parent != "incumbent" and parent not in arms):
+            return
+        arms[name] = dict(source, flow={**source["flow"], **delta})
+        parents[name] = parent
+
+    if any(v.get("pair") for v in base["flow"].values()):
+        for g in (16, 8, 4):
+            team = f"team-{g}"
+            patch(team, "ranks", front=g)
+            patch(team + "-private", "ranks", team, rank=1)
+            patch(team + "-arrival", "ranks", team, rank=0, publish=True, ahead=7)
+            patch(team + "-narrow", "ranks", team, warps=2)
+            patch(team + "-staged", "ranks", team, direct=False)
+        for when in (0, 1, 2):
+            patch(f"issue-{when}", "ranks", moment=when)
+            patch(f"issue-{when}-late", "ranks", f"issue-{when}", ahead=0)
+        patch("cycle", "ranks", workers=workers)
+        for chunk in (1, 4, 16):
+            patch(f"tickets-{chunk}", "ranks", "cycle", lanes=8, chunk=chunk, prefix=1)
+    for pp in (False, True):
+        # All four handoffs preserve the same input and reduction tree.
+        anchor = f"signal-{int(pp)}"
+        patch(anchor, "carry", signal=pp)
+        for atomic in (False, True):
+            stage = f"{anchor}-atomic-{int(atomic)}"
+            patch(stage, "carry", anchor, atomic=atomic)
+            patch(stage + "-max", "retain", stage, atomic=True)
+    for pack in (1, 2, 4):
+        anchor = f"lanes-{pack}"
+        patch(anchor, "vector", pack=pack)
+        for degree in (1, 2, 4):
+            patch(f"{anchor}-split-{degree}", "tree", anchor, parts=degree, warps=degree * 8)
+    return arms, parents
+
+
+def isolate(base, target):
+    """Factor a restart winner into changes of shared placement fields at the same cuts."""
+    a, b = base["flow"], target["flow"]
+    if (
+        a.keys() != b.keys()
+        or base.keys() != target.keys()
+        or any(a[pc].keys() != v.keys() or a[pc].get("link") != v.get("link") for pc, v in b.items())
+    ):
+        raise ValueError("Changed partition or implementation")
+    fields = {(None, k) for k in base if k != "flow" and base[k] != target[k]}
+    fields.update((v.get("link", "direct"), k) for pc, v in b.items() for k in v if v[k] != a[pc][k])
+    if not 1 <= len(fields) <= 6:
+        raise ValueError("Expected one to six changed fields")
+    axes = sorted(fields, key=lambda pair: (pair[0] or "", pair[1]))
+    arms = {}
+    for size in range(1, len(axes) + 1):
+        for edits in combinations(axes, size):
+            flow = {
+                pc: {k: b[pc][k] if (v.get("link", "direct"), k) in edits else x for k, x in v.items()}
+                for pc, v in a.items()
+            }
+            patch = {k: target[k] for link, k in edits if link is None}
+            name = "+".join(f"{link}.{k}" if link else k for link, k in edits)
+            arms[name] = dict(base, flow=flow, **patch)
+    return arms, dict.fromkeys(arms, "incumbent")
+
+
 def paired(rows, key, parent):
     result = {}
     for n, row in rows.items():
@@ -332,7 +443,16 @@ def run(args):
     # arms alone can fill their first register packet before dependency acquire.
     base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
-    if args.interactions:
+    if args.isolate:
+        base = version["peers"][-1]
+        arms, parents = isolate(base, version["validation"]["policy"][-1][1])
+    elif args.coupled:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = coupled(base, workers)
+    elif args.axes:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = ablations(m, base, workers)
+    elif args.interactions:
         base = version["validation"]["policy"][-1][1]
         arms, parents = interactions(base, workers)
         if not arms:
@@ -401,6 +521,13 @@ def run(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--isolate", action="store_true", help="Separate field changes in the last region after restart"
+    )
+    group.add_argument("--coupled", action="store_true", help="Retime interacting choices at a plateau")
+    group.add_argument(
+        "--axes", action="store_true", help="Vary output and reduction partitions and their connections"
+    )
     group.add_argument("--interactions", action="store_true", help="Reprice the edges in an evolved plan")
     group.add_argument("--replicas", action="store_true", help="Measure warp replication and issue scopes")
     group.add_argument("--masks", action="store_true", help="Measure direct scans and global arrivals")

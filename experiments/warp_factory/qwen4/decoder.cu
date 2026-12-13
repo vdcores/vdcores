@@ -489,10 +489,12 @@ KERNEL(pool) {
         z = b(z * float(table[tid % 32])) +
             (tid < 32 ? -1.f : 1.f) * b(y[tid ^ 32] * float(table[32 + tid % 32]));
     }
+    // Permute only completed keys and queries, after pooling and RoPE.
+    int col = a.n ? (tid & ~31) + (__brev(tid) >> 27) : tid;
     if (cta == 4)
-        cache[(4 + p / 4) * 128 + tid] = B(z);
+        cache[(4 + p / 4) * 128 + col] = B(z);
     else
-        a.get(6)[cta * 128 + tid] = B(z);
+        a.get(6)[cta * 128 + col] = B(z);
 }
 KERNEL(group_scores) {
     int i = idx / 32;
@@ -507,7 +509,13 @@ KERNEL(group_scores) {
 #pragma unroll
             for (int j = lane; j < 128; j += 32)
                 dot += float(a.get(0)[128 * h + j]) * float(a.get(1)[(4 + i) * 128 + j]);
-            score += fmaxf(0.f, sum(dot));
+            if (a.s) {
+#pragma unroll
+                for (int d = 1; d < 32; d *= 2)
+                    dot += __shfl_xor_sync(~0u, dot, d);
+            } else
+                dot = sum(dot);
+            score += fmaxf(0.f, dot);
         }
         score *= 0.08838834765f;
     }

@@ -53,7 +53,7 @@ def code(width, names):
         for(int j=0;j<4;j++)a.get(10)[j*128+tid]=j==p%4?B(x):cache[j*128+tid];""",
     )
     src = substitute(
-        src, "cache[(4 + p / 4) * 128 + tid]", "a.get(11)[(4 + p / 4) * 128 + tid]"
+        src, "cache[(4 + p / 4) * 128 + col]", "a.get(11)[(4 + p / 4) * 128 + col]"
     )
     src += "\nstruct Window { Args values[" + str(width) + "]; };\n"
     src += f"#define WINDOW {width}\n" + Path(__file__).with_suffix(".cuh").read_text()

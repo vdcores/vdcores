@@ -90,6 +90,31 @@ def layouts(link, sms):
                 yield dict(link=link, warps=w, early=early, advance=advance, reverse=reverse)
 
 
+def signal(calls, flow):
+    """Let the next packet issue during the serial fold.
+
+    Set the requested edges before flow.protect checks all outstanding
+    writers, including forwarded triggers from earlier launches.
+    """
+    for i, c in enumerate(calls):
+        layout = flow.get(str(c.first), {})
+        if layout.get("link") != "carry" or not layout.get("signal"):
+            continue
+        if i + 1 == len(calls) or not flow.get(str(calls[i + 1].first), {}).get("packet"):
+            raise ValueError("Missing packet consumer")
+        nxt = calls[i + 1]
+        if (
+            len(c.operands) < 5
+            or len(nxt.operands) < 2
+            or nxt.flags & 1
+            or c.flags & 2
+            or c.operands[4].data_ptr() != nxt.operands[1].data_ptr()
+        ):
+            raise ValueError("Mismatched fold to packet edge")
+        calls[i] = replace(c, flags=c.flags | 2)
+        calls[i + 1] = replace(nxt, flags=nxt.flags | 1)
+
+
 def connect(m, calls, flow):
     """Insert an issue edge only for an adjacent writer with a trigger.
 
@@ -98,7 +123,7 @@ def connect(m, calls, flow):
     """
     for i, c in enumerate(calls):
         conf = flow.get(str(c.first), {})
-        if conf.get("link") not in ("history","replica") or not conf.get("early"):
+        if conf.get("link") not in ("history", "replica") or not conf.get("early"):
             continue
         prev = calls[i - 1]
         if (

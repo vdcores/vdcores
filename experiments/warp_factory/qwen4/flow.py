@@ -39,6 +39,7 @@ def header():
         + Path(__file__).with_suffix(".cuh").read_text()
         + Path(__file__).with_name("carry.cuh").read_text()
         + Path(__file__).with_name("replica.cuh").read_text()
+        + Path(__file__).with_name("axes.cuh").read_text()
         + Path(__file__).with_name("span.cuh").read_text()
         + Path(__file__).with_name("stripe.cuh").read_text()
         + Path(__file__).with_name("launch.cuh").read_text()
@@ -321,6 +322,12 @@ def lower(model, calls, conf, prepare, operand=None):
             raise ValueError("Conflicting job ownership")
         adapter = replica.ranges if link == "ranges" else replica.emit
         src, threads, shape_blocks = adapter(model, calls, conf)
+    elif link in ("tree", "vector", "pair_rows"):
+        from .axes import emit_axes
+
+        if hint or any(p.quantum or p.fragment for p in phases):
+            raise ValueError("Conflicting collective assignments")
+        src, threads, shape_blocks = emit_axes(model, calls, conf)
     elif link == "carry":
         group, width = conf["warps"], conf["terms"]
         convert = int(bool(conf.get("convert")))
@@ -333,13 +340,14 @@ def lower(model, calls, conf, prepare, operand=None):
             or width not in (32, 64, 128)
             or phases[0].quantum
             or phases[0].fragment
-            or calls[0].flags & 2
+            or bool(calls[0].flags & 2) != bool(conf.get("signal"))
         ):
             raise ValueError("Expected an ordered, packed dot product")
         threads = group * 32
         src = (
             "__global__ void ENTRY(Args a0,unsigned *sync){"
             + hint
+            + ("start(a0);" if conf.get("signal") else "")
             + f"ordered_fold<{group},{width},{convert},{broadcast},{signal}>(a0);}}"
         )
     elif link == "stage":
@@ -479,7 +487,7 @@ def early_inputs(c, conf=None):
         return (0, 1, 4)
     if c.name.startswith("window"):
         return (3, 7)
-    if c.name == "rms_stage":
+    if c.name == "rms_stage" or (conf and conf.get("link") == "vector"):
         return (1,)
     return (0,)
 
@@ -520,6 +528,7 @@ def protect(model, calls, flow):
 
 def compose(model, options, flow, prepare=None):
     calls = compile_graph(model, options)
+    span.signal(calls, flow)
     protect(model, calls, flow)
     span.connect(model, calls, flow)
     output = []
@@ -549,7 +558,7 @@ def compose(model, options, flow, prepare=None):
                 output.extend(stripe.rank_partition(model, calls[i : i + n], conf, prepare))
             elif conf.get("link") == "frontier":
                 output.extend(replica.merge(model, calls[i : i + n], conf, prepare))
-            elif conf.get("link") in ("bundle", "stripe_front", "stripe_back", "ranges"):
+            elif conf.get("link") in ("bundle", "stripe_front", "stripe_back", "ranges", "pair_rows"):
                 raise ValueError("Internal launch")
             else:
                 output.append(lower(model, calls[i : i + n], conf, prepare, operand))

@@ -13,7 +13,7 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import replica, span, stripe
+from . import axes, replica, span, stripe
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -127,6 +127,8 @@ def choices(m, options, profile):
 
     sms = profile["sms"]
     yield from rebind(m, options, calls, costs, sms)
+    for kind, changes in axes.proposals(m, calls, existing, sms):
+        yield change(kind, changes)
     # New assignments are built from the split ports even when the incumbent
     # owns a non-contiguous branch or has already fused several launches.
     replicas = defaultdict(list)

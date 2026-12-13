@@ -32,7 +32,8 @@ def prepare(args):
         raise ValueError("Model mismatch")
     weights = load(args.model)
     torch.cuda.empty_cache()
-    m = Decoder(weights, args.capacity)
+    # Store canonical columns regardless of the default decode layout.
+    m = Decoder(weights, args.capacity, reverse_index=False)
     # Capture size-specific index grids once. All graphs share the full KV allocation.
     full = m.buf["group_scores"]
     graphs = []

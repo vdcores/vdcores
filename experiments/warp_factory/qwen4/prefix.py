@@ -18,6 +18,11 @@ def slices(state, start, end, rolling=True):
             yield k, t
 
 
+def columns(t):
+    """Reverse the five low column bits. This permutation is its own inverse."""
+    return t.reshape(-1, 2, 2, 2, 2, 2).permute(0, 5, 4, 3, 2, 1).contiguous().reshape_as(t)
+
+
 def restore(model, root, ids, checkpoint, start=0):
     n = len(ids)
     if not 0 <= start < n <= model.capacity:
@@ -25,13 +30,19 @@ def restore(model, root, ids, checkpoint, start=0):
     while start < n:
         row = json.loads((root / f"after-{start}.json").read_text())
         end = row["end"]
-        if not start < end <= n or row["checkpoint"] != checkpoint or row["prompt"] != fingerprint(ids[:end]):
+        if (
+            not start < end <= n
+            or row["checkpoint"] != checkpoint
+            or row["prompt"] != fingerprint(ids[:end])
+        ):
             raise ValueError("Invalid causal state")
         tensors = torch.load(root / f"{end}.pt", map_location="cpu", weights_only=True, mmap=True)
         for k, t in slices(model.state, start, end, end == n):
             if tensors[k].shape != t.shape or tensors[k].dtype != t.dtype:
                 raise ValueError(f"Incompatible cached tensor {k}")
             t.copy_(tensors[k])
+            if k.endswith(".index_cache") and getattr(model, "reverse_index", False) and t.numel():
+                t.copy_(columns(t))
         start = end
     model.state["position"].copy_(torch.tensor([n, n], dtype=torch.int))
     model.state["history"][2 : n + 2].copy_(torch.tensor(ids, dtype=torch.int))

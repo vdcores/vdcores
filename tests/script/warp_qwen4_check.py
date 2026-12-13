@@ -176,7 +176,12 @@ def comparisons(path, report):
         pass
     else:
         raise AssertionError("Different GPUs compared")
-    for capacity, kernel in ((2052, "compact2"), (8448, "compact8"), (32771, "compact16"), (32772, "select")):
+    for capacity, kernel in (
+        (2052, "compact2"),
+        (8448, "compact8"),
+        (32771, "compact16"),
+        (32772, "select"),
+    ):
         m = shapes(capacity)
         names = [c.name for c in compile_graph(m, {"select_cta": True})]
         assert names.count(kernel) == 10
@@ -238,12 +243,20 @@ def sparse(call):
         u, w = v[..., :64].chunk(2, -1)
         return torch.cat((u * c - w * s, w * c + u * s, v[..., 64:]), -1)
 
+    from qwen4.prefix import columns
+
+    alt = torch.zeros_like(cache)
+    q = torch.empty_like(b["index_q"])
     tail = []
     for p in range(2048, 2052):
         pos[0] = p
         raw.normal_()
         tail.append(raw[-128:].float())
         call("pool", 5, 128, raw, gamma, gamma, cache, pos, b["trig"], b["index_q"])
+        call("pool", 5, 128, raw, gamma, gamma, alt, pos, b["trig"], q, n=1)
+        assert torch.equal(columns(q), b["index_q"])
+    assert torch.equal(alt[:4], cache[:4])
+    assert torch.equal(columns(alt[516]), cache[516])
     torch.testing.assert_close(cache[516], normalize(torch.stack(tail).mean(0).bfloat16(), 2048))
     query = b["index_q"].reshape(4, 128)
     torch.testing.assert_close(query, normalize(raw[:512].reshape(4, 128), 2051))
@@ -264,7 +277,11 @@ def sparse(call):
         ]
         call("scan", 16, 256, *ports, s=1)
         expected = b["context"].clone()
-        for score, pv in (("scores_pack", "packed_values"), ("scores", "index_values"), ("scores", "values")):
+        for score, pv in (
+            ("scores_pack", "packed_values"),
+            ("scores", "index_values"),
+            ("scores", "values"),
+        ):
             call(score, 256 + (4 * 257 if score == "scores_pack" else 0), 128, *ports, n=256)
             call("softmax", 16, 256, *ports)
             call(pv, 128, 32, *ports)

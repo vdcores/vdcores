@@ -25,7 +25,7 @@ template <int W> D void read_band(float (&dst)[W], const B *src) {
         dst[j] = float(reinterpret_cast<B *>(&packet)[j]);
 }
 
-template <int Width> D void issue_scores(Args a) {
+template <int Width, bool Reverse = false> D void issue_scores(Args a) {
     constexpr int W = 32 / Width;
     int total = (*a.get<int>(2) + 1) / 4;
     if (total <= 512)
@@ -51,16 +51,29 @@ template <int Width> D void issue_scores(Args a) {
                 for (int e = 0; e < W; e++)
                     r[e] += query[e] * key[j][e];
             }
+            if constexpr (Reverse) {
+                // The original high-bit-first fold now starts inside each
+                // register fragment. Exchange only one sum per lane.
 #pragma unroll
-            for (int d = Width / 2; d > 0; d /= 2)
+                for (int step = 1; step < W; step *= 2)
 #pragma unroll
-                for (int e = 0; e < W; e++)
-                    r[e] += __shfl_xor_sync(mask, r[e], d, Width);
+                    for (int e = 0; e < W; e += 2 * step)
+                        r[e] += r[e + step];
 #pragma unroll
-            for (int d = W / 2; d > 0; d /= 2)
+                for (int d = 1; d < Width; d *= 2)
+                    r[0] += __shfl_xor_sync(mask, r[0], d, Width);
+            } else {
 #pragma unroll
-                for (int e = 0; e < d; e++)
-                    r[e] += r[e + d];
+                for (int d = Width / 2; d > 0; d /= 2)
+#pragma unroll
+                    for (int e = 0; e < W; e++)
+                        r[e] += __shfl_xor_sync(mask, r[e], d, Width);
+#pragma unroll
+                for (int d = W / 2; d > 0; d /= 2)
+#pragma unroll
+                    for (int e = 0; e < d; e++)
+                        r[e] += r[e + d];
+            }
             score += fmaxf(0.f, r[0]);
         }
         if (!(lane % Width)) {
@@ -71,10 +84,30 @@ template <int Width> D void issue_scores(Args a) {
         }
     }
 }
-KERNEL(index4) { issue_scores<4>(a); }
-KERNEL(index8) { issue_scores<8>(a); }
-KERNEL(index16) { issue_scores<16>(a); }
-KERNEL(index32) { issue_scores<32>(a); }
+KERNEL(index4) {
+    if (a.n)
+        issue_scores<4, true>(a);
+    else
+        issue_scores<4>(a);
+}
+KERNEL(index8) {
+    if (a.n)
+        issue_scores<8, true>(a);
+    else
+        issue_scores<8>(a);
+}
+KERNEL(index16) {
+    if (a.n)
+        issue_scores<16, true>(a);
+    else
+        issue_scores<16>(a);
+}
+KERNEL(index32) {
+    if (a.n)
+        issue_scores<32, true>(a);
+    else
+        issue_scores<32>(a);
+}
 
 D int block_prefix(int v) {
     __shared__ int totals[16];

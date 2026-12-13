@@ -152,7 +152,16 @@ def compile_graph(model, options):
         run = (lib or model.lib).bind(name, grid, threads, *tensors, n=n, s=s, flags=flags)
         result.append(
             Call(
-                name, run, grid, threads, r.first, regions[last].end, flags, operands=tuple(tensors), n=n, s=s
+                name,
+                run,
+                grid,
+                threads,
+                r.first,
+                regions[last].end,
+                flags,
+                operands=tuple(tensors),
+                n=n,
+                s=s,
             )
         )
 
@@ -199,7 +208,10 @@ def compile_graph(model, options):
         y = r.writes
         if t == "embed":
             add(
-                t, 32, 256, ["history", "position", "embedding", "h", "meta", "table", "table_scale", "ngram"]
+                t,
+                32,
+                256,
+                ["history", "position", "embedding", "h", "meta", "table", "table_scale", "ngram"],
             )
         elif t == "inject" and o.get("inject_rms") and nxt.kind == "norm" and nxt.reads[0] == y[0]:
             last = i + 1
@@ -319,7 +331,7 @@ def compile_graph(model, options):
         elif t == "rope":
             add(t, 18, 256, x[:3] + y[:1] + x[3:])
         elif t == "pool":
-            add(t, 5, 128, x + y[:1])
+            add(t, 5, 128, x + y[:1], n=int(getattr(model, "reverse_index", False)))
         elif t == "group_scores" and o.get("index_lanes"):
             if not hasattr(model, "index_lib"):
                 model.index_lib = Library(index=True)
@@ -332,6 +344,7 @@ def compile_graph(model, options):
                 128,
                 x + y + ["index_work"],
                 flags=4 if hist else 0,
+                n=int(getattr(model, "reverse_index", False)),
                 s=o.get("direct_groups", 0),
                 lib=model.index_lib,
             )
@@ -358,7 +371,7 @@ def compile_graph(model, options):
             )
         elif t == "group_scores":
             groups = b[y[0]].numel()
-            add(t, ceil(groups / 4), 128, x + y, n=groups)
+            add(t, ceil(groups / 4), 128, x + y, n=groups, s=int(getattr(model, "reverse_index", False)))
         elif t == "select" and o.get("select_cta") and model.capacity // 4 <= 8192:
             items = next(w for w in (2, 4, 8, 16) if w * 512 >= model.capacity // 4)
             add(f"compact{items}", 1, 512, x + ["position"] + y)
@@ -567,7 +580,8 @@ def buffers(capacity):
 
 
 class Decoder:
-    def __init__(self, w, capacity=2048):
+    def __init__(self, w, capacity=2048, *, reverse_index=True):
+        self.reverse_index = reverse_index
         if not 1 <= capacity <= MAX_CONTEXT:
             raise ValueError("Expected 1 to 1048576 text positions")
         self.ir, self.regions = program(capacity > 2051)
