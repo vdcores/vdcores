@@ -7,13 +7,13 @@ times. Every alternative is a delta on an incumbent, never a frozen deck.
 
 from collections import defaultdict
 from dataclasses import dataclass
-from itertools import chain
+from itertools import chain, product
 from random import Random
 from statistics import mean
 
 from inst_evolve import digest
 
-from . import axes, movement, registers, replica, span, stripe, tiling
+from . import axes, movement, registers, replica, span, stripe, tiling, traffic
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -86,6 +86,47 @@ def rebind(m, options, calls, costs, sms):
             yield Move(link, weight, patch, {str(group[0].first): layout for group in pairs}, erase)
 
 
+def memory_moves(flow, info, costs):
+    """Retune a read and its live register budget at emitted grid granularity.
+
+    Two uses of the same read port at the same CTA width may have very
+    different grids. Split those decisions using the compiled launch
+    groups. A multi-launch owner keeps its other register limits.
+    """
+
+    def price(group):
+        return sum(costs.get(pc, 0) for _, pc in group["sites"])
+
+    for group in sorted(info.values(), key=price, reverse=True):
+        active = group.get("active")
+        if not active:
+            continue
+        subset = {owner: flow[owner] for owner, _ in group["sites"]}
+        # Price both sides of the current allocation boundary. The compiler
+        # can select fewer registers than requested. Recheck actual residency.
+        full = 65536 // (group["threads"] * active) // 8 * 8
+        caps = [v for v in (full, full + 8) if 24 <= v <= registers.ceiling(group)]
+        for field, _, _, changed in traffic.proposals(subset):
+            if field == "all":
+                continue
+            yield changed
+            sites = [pair for pair in group["sites"] if pair[0] in changed]
+            for cap in caps:
+                yield registers.bind(changed, [(dict(group, sites=sites), cap)])
+
+
+def private_grids(sms, resident):
+    """Explore CTA-private accumulation around one wave at the observed occupancy."""
+    widths = DOMAIN["index_threads"]
+    # Shared bins add barriers and consume SM storage. Allow smaller
+    # grids to amortize publication and larger grids to expose more work.
+    for threads, blocks in sorted(
+        product(widths, DOMAIN["index_tiles"]),
+        key=lambda p: (abs(p[0] * p[1] / sms - resident), abs(p[0] - 256)),
+    ):
+        yield dict(index_threads=threads, index_tiles=blocks, hist_tiles="cta")
+
+
 def choices(m, options, profile):
     """Generate moves over repeated operand shapes. Ranges can cross cuts."""
     calls = skeleton(m, options)
@@ -127,6 +168,8 @@ def choices(m, options, profile):
 
     sms = profile["sms"]
     yield from rebind(m, options, calls, costs, sms)
+    for _, _, _, layout in traffic.proposals(existing):
+        yield change("cache", layout)
     for layout in movement.proposals(m, calls, existing, costs):
         kind = "write-team" if "writers" in next(iter(layout.values())) else "movement"
         yield change(kind, layout)
@@ -180,6 +223,8 @@ def choices(m, options, profile):
     if options.get("flow"):
         compiled = compile_graph(m, options)
         slots = registers.groups(m, calls, existing, compiled)
+        for layout in memory_moves(existing, slots, costs):
+            yield change("memory", layout)
         for layout in registers.proposals(existing, slots, sms, costs):
             yield change("registers", layout)
         for call in compiled:
@@ -491,22 +536,32 @@ def choices(m, options, profile):
         live = max(int(n) for n in profile["rows"]) // 4
         if live > 512 and options.get("index_lanes"):
             tiles = (live + 511) // 512
+            for read in DOMAIN["index_read"]:
+                if read != options.get("index_read", "default"):
+                    yield field("read", dict(index_read=read), score)
             # Score ownership is independent of publication and scan shape.
             # Start with enough live warps for one device wave. Keep the
             # other shapes available after a stall or a changed partition.
             if getattr(m, "reverse_index", False):
-                from itertools import product
-
-                for rows, lanes, threads in product((2, 4, 1), (8, 16, 4, 32), (128, 64, 256, 512)):
+                for rows, lanes, threads in product((2, 4, 1), (8, 16, 4, 32), DOMAIN["index_threads"]):
                     yield field(
                         "reuse-query", dict(index_rows=rows, index_lanes=lanes, index_threads=threads), score
                     )
             if live > options.get("direct_groups", 0):
+                resident = max(
+                    (c.threads * active.get(c.first, 0) for c in calls if c.name.startswith("index")),
+                    default=0,
+                )
+                for placement in private_grids(sms, resident or 1024):
+                    yield field("privatize", placement, score)
                 for batch in sorted((1, 2, 4, 8, 16), key=lambda n: abs(tiles / n - sms)):
                     yield field(
                         "publish-pairs",
                         dict(mask_pairs=not options.get("mask_pairs"), mask_tiles=batch),
                         score,
+                    )
+                    yield field(
+                        "vote", dict(mask_vote=not options.get("mask_vote"), mask_tiles=batch), score
                     )
             for n in () if options.get("mask_pairs") else DOMAIN["mask_columns"]:
                 if n != options.get("mask_columns", 0):

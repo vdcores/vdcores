@@ -320,7 +320,7 @@ template <int W, int V, int Stage, int Scope = 0, bool Transpose = false> D void
 // One or several independent output tiles per 16-warp K reduction.
 // Activation lanes can issue alongside the rank reduction. Two separated
 // tiles place both inputs of the pointwise operation in one warp.
-template <int Count, int Dist, int Phase, int Lane, int Index, int Layout, int Route>
+template <int Count, int Dist, int Phase, int Lane, int Index, int Layout, int Route, int Read = 0>
 D void column_tiles(Args a, int block) {
     static_assert(Count == 1 || Count == 2 || Count == 4);
     static_assert(!Phase || (Count == 2 && !Layout));
@@ -360,7 +360,7 @@ D void column_tiles(Args a, int block) {
         scales[k] = a.get<float>(1)[(target * 8 + t / 8) * 16 + warp];
 #pragma unroll
         for (int l = 0; l < 4; l++)
-            w[k][l] = W[l * 32];
+            w[k][l] = weight_packet<Read>(W + l * 32);
     }
     WarpDot d[Count];
 #pragma unroll

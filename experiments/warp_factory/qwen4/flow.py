@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from inst_sm import prefetch
 
-from . import packets, replica, span, stripe
+from . import packets, replica, span, stripe, traffic
 from .cuda import (
     Args,
     InfeasiblePlacement,
@@ -339,7 +339,8 @@ def lower(model, calls, conf, prepare, operand=None):
             )
         ):
             raise ValueError("Output handoff needs aligned two-warp rows")
-        tail = f",{group},{order}" if group else ""
+        read = traffic.operand(conf, "weight_read")
+        tail = f",{group},{order},{read}" if read else (f",{group},{order}" if group else "")
         band = conf.get("band", 108)
         base = packets.constant(band)
         early = int(bool(conf.get("early")))

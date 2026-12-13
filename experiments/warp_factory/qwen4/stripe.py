@@ -209,6 +209,8 @@ def rank_partition(model, group, conf, prepare):
 
 
 def emit_grid(conf):
+    from . import traffic
+
     g, w, n, t = conf["front"], conf["warps"], conf["rows"], conf["moment"]
     if g not in (4, 8, 16) or w not in (1, 2, 4) or n not in range(17) or t not in (0, 1, 2):
         raise ValueError("Invalid cut geometry")
@@ -248,13 +250,17 @@ def emit_grid(conf):
     if conf["link"] == "stripe_back":
         tail = f"{int(conf.get('direct', True))},{n},{t},{copy},{conf.get('ahead', 0)},{int(bool(rank))}"
         tail += f",{encoding},{gated}"
+        if read := traffic.operand(conf, "back_read"):
+            tail += f",{read}"
         return args, f"reduce_experts<{w},2,1,{tail}>(a0,a1);", 256 * w, 128
     count = 512 + 128 * n // g
     job = f"issue_stripe<{g},{n},{copy},{load},{cache},{order},{rank}>(a0,a1,sync,job);"
     pre = ""
     if columns:
         count = 512 // columns
-        job = f"column_tiles<{columns},{dist},{gated},{shuffle},{encoding},{consecutive},{rank}>(a0,job);"
+        read = traffic.operand(conf, "front_read")
+        tail = f",{read}" if read else ""
+        job = f"column_tiles<{columns},{dist},{gated},{shuffle},{encoding},{consecutive},{rank}{tail}>(a0,job);"
         if hint:
             # Distribute L2 issues independently of ticket ownership.
             blocks = 2097152 // hint

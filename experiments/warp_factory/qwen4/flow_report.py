@@ -3,6 +3,7 @@
 import argparse
 import json
 from collections import Counter, defaultdict
+from math import ceil
 from pathlib import Path
 from statistics import median
 
@@ -88,13 +89,47 @@ def connections(report, incumbent=False):
             # Medians of adjacent comparisons generally do not add up.
             parent = "incumbent"
             deltas = [
-                median(1000 * (a - b) for a, b in zip(row["samples"][k], row["samples"][parent], strict=True))
+                median(
+                    1000 * (a - b) for a, b in zip(row["samples"][k], row["samples"][parent], strict=True)
+                )
                 for row in report["rows"].values()
             ]
         else:
             parent = effect["parent"]
             deltas = [effect["rows"][n]["median_us"] for n in report["rows"]]
         print(f"{k:29} {parent:12}", " ".join(f"{d:9.1f}" for d in deltas))
+
+
+def resource_changes(report, incumbent=False):
+    """Match emitted entry points, even when one resource group splits into two."""
+
+    def index(arm):
+        result = {}
+        for group in report["resources"][arm].values():
+            active = group["active"]
+            waves = ceil(group["blocks"] / (active * report["sms"]))
+            value = (
+                group["blocks"],
+                group["threads"],
+                group["registers"],
+                group["local"],
+                group["shared"],
+                active,
+                waves,
+            )
+            for owner, pc in group["sites"]:
+                result[owner, pc] = value
+        return result
+
+    for arm, effect in report["paired"].items():
+        parent = "incumbent" if incumbent else effect["parent"]
+        a, b = index(parent), index(arm)
+        merged = defaultdict(list)
+        for key in a.keys() & b.keys():
+            if a[key] != b[key]:
+                merged[a[key], b[key]].append(int(key[1]))
+        for (before, after), pcs in sorted(merged.items()):
+            yield arm, parent, min(pcs), len(pcs), before, after
 
 
 def display(search, queues=False):
@@ -106,7 +141,8 @@ def display(search, queues=False):
     epochs = [r for state in search["states"] for r in state["rounds"]]
     trials = sum(len(set(costs(r, "screen")) | set(costs(r, "confirmation"))) for r in epochs)
     promoted = sum(bool(r.get("promotion")) for r in epochs)
-    print(f"{len(epochs)} rounds, {trials} measured candidates, {promoted} promotions")
+    noun = "promotion" if promoted == 1 else "promotions"
+    print(f"{len(epochs)} rounds, {trials} measured candidates, {promoted} {noun}")
     print("Replay delta in µs/token. Negative values are faster. Each screen compares with its own parent.")
     print(f"{'variant':20} {'screens':>9} {'median':>9} {'best':>9} {'promoted':>9} {'best win':>9}")
     for kind, row in summary(search, queues).items():
@@ -135,12 +171,28 @@ if __name__ == "__main__":
     parser.add_argument(
         "--incumbent", action="store_true", help="Re-pair every controlled trial with its original incumbent"
     )
+    parser.add_argument(
+        "--resources", action="store_true", help="Show changes in resources and estimated grid waves"
+    )
     args = parser.parse_args()
     for path in args.search:
         print(path.name)
         report = read(path)
         if "paired" in report:
             connections(report, args.incumbent)
+            if args.resources and "resources" in report:
+                print("Matched launches. Grid waves are estimates for each launch in isolation.")
+                print(
+                    "Variant, control, first PC, sites, blocks, threads, registers, local B, shared B, CTAs/SM, waves"
+                )
+                for name, ref, pc, count, old, new in resource_changes(report, args.incumbent):
+                    print(
+                        name,
+                        ref,
+                        pc,
+                        count,
+                        *(a if a == b else f"{a}→{b}" for a, b in zip(old, new, strict=True)),
+                    )
             continue
         display(report, args.queues)
         if args.placements:

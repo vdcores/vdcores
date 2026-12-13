@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM.
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [joint search](#reproduce-the-joint-search).
 
 ## Reproduce
 
@@ -30,6 +30,9 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 | Measured signal | Search action | Cost to check |
 |---|---|---|
+| A large read has little reuse and competes with activation data | Vary L1 allocation and streaming eviction per read port. Try an earlier L2 hint for future iterations. | Additional memory traffic, live registers and cache pressure on other warps |
+| A grid has fewer CTAs than can reside on the device | Budget registers for the number of resident CTAs needed to preserve its wave count. Test individual and combined changes. | Extra live values may delay a dependent launch even if the wave count stays fixed |
+| Many lanes update the same output counts | Compare direct global updates, a separate reduction and CTA-private bins. Place prefix calculations across warp lanes independently. | Global contention versus CTA barriers, publication traffic and reduced residency |
 | A shared reduction feeds several independent dot products | Replicate the producer with each row tile, keep the local edge in shared memory and vary which subgroups can proceed independently | Repeated arithmetic and live weight registers versus launch and synchronization time |
 | Several tiles need the same rank key | Move key formation to the writer, distribute activation words across lanes and overlap them with rank selection | Local rank work versus global arrival cost, plus the tail from extra tiles |
 | A sparse gather leaves most readers idle | Transpose ballots to use more threads and reduce prior warp totals with an integer warp reduction | A full cache requires all mask columns. Time short and long inputs separately |
@@ -61,6 +64,99 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the grid and register search
+
+Set up the environment above and prepare the [causal prefix bank](#prefix-preparation-and-earlier-full-window-passes). Use an empty output directory for the search. These commands start from the [preceding register policy](../results/inst-qwen4-budget-h100.json.gz). Keep the controls and traces on the same GPU. On a host managed by `na`, the two commands can run sequentially in one allocated foreground shell.
+
+```bash
+out="$PWD/.agentlog/qwen4-waves"
+mkdir -p "$out"
+results="$PWD/experiments/warp_factory/results"
+parent="$results/inst-qwen4-budget-h100.json.gz"
+common=(--model "$model" --prefix-bank "$PWD/.agentlog/qwen4-full/bank")
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" \
+    --parent "$parent" --waves --seed 440441 --output "$out/controls.json.gz"
+na run python tests/script/warp_qwen4_signals.py "${common[@]}" \
+    --trials "$out/controls.json.gz" --output "$out/signals.json.gz" \
+    --arms pc48-fit all-fit private split global t256-b396 t256-b528 vote-b4 vote-b8 \
+    joined stream published w264-q8-p1 w512-q1-p1
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" \
+    --parent "$parent" --warm "$parent" --trials "$out/controls.json.gz" \
+    --exchange --seed 521381 --probe privatize --width 16 --epochs 28 \
+    --output "$out/flow.json.gz")
+na run "${search[@]}"
+cp "$out/flow.json.gz" "$out/first.json.gz"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" \
+    --policy "$out/flow.json.gz" --output "$out/exposure.json.gz"
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" \
+    --parent "$out/flow.json.gz" --seed 44923 --tile-widths --rounds 10 \
+    --output "$out/layout.json.gz"
+python -m qwen4.flow_report --queues --timeline --resources "$out/flow.json.gz" "$out/controls.json.gz"
+```
+
+* `registers.slack` considers even low-register launch groups. For a group with B blocks, A resident blocks per SM and S SMs, estimate W = ceil(B / (A × S)) waves. Target at least ceil(B / (W × S)) resident blocks per SM. Round the estimated ceiling down to an eight-register step. Check actual occupancy after compilation. Different placements in the same grid can have different interference with other launches.
+* `hist_tiles` places coarse counts. Zero updates global bins directly. A positive count launches that many CTAs to reread the scores. The `cta` setting combines repeated updates locally before publishing nonempty bins. Block count and width change the price of this exchange. `mask_vote` can replace the two serial prefix computations with a single warp scan for both stripes, independently of the input representation selected by `mask_pairs`.
+* The `--waves` experiment uses the last region's full assignment for four matched comparisons, including short prefixes. The controls reference that particular parent and the 132-SM device. The search uses each region's own incumbent. Its initial probe reserves up to half a screen for private bins only where live work can use them. It also tries changes inferred from the controlled timings, including edits to multiple disjoint sites. Repeat a budget stop with more epochs and `--resume`. Use `--extend` after reaching a plateau to exchange winners and reopen the search.
+* Use `--resources` to inspect the measured occupancy change at matched launch sites. Vary `--incumbent` to compare against the initial policy instead of each immediate parent. The four-length controls verify complete logits and check ticket drainage for every replayed plan. Traces measure overlap separately. The [wall measurement](#matched-full-window-and-ordinary-text-runs) includes token injection and output transfer.
+
+### Reproduce the read policy search
+
+Use the same `common`, `results` and `out` variables as above. To use the saved [first search](../results/inst-qwen4-grid-search-h100.json.gz) directly, start here. The controls use its last region before exchange. The optimizer starts with every region's final winner and measures each transferred edit again.
+
+```bash
+parent="$results/inst-qwen4-grid-search-h100.json.gz"
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" \
+    --parent "$parent" --reads --seed 917316 --output "$out/reads.json.gz"
+na run python tests/script/warp_qwen4_signals.py "${common[@]}" \
+    --trials "$out/reads.json.gz" --output "$out/read-signals.json.gz" \
+    --arms back_read54-stream front_read54-stream all-stream all-no_allocate \
+    stream ahead stream_ahead t192-b528-stream joint-no_allocate link-stream \
+    link-published link-w264-q8-p1 link-w512-q1-p1
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" \
+    --parent "$parent" --warm "$parent" --trials "$out/reads.json.gz" \
+    --exchange --seed 121799 --probe cache --width 10 --epochs 28 \
+    --output "$out/read-search.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" \
+    --policy "$out/read-search.json.gz" --output "$out/read-exposure.json.gz"
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" \
+    --parent "$out/read-search.json.gz" --seed 52819 --tile-widths --rounds 10 \
+    --output "$out/read-layout.json.gz"
+python -m qwen4.flow_report --queues --timeline "$out/read-search.json.gz" "$out/reads.json.gz"
+```
+
+`traffic.py` groups immutable reads by port, CTA width and existing cache choice. It proposes single and combined edits, including a return to the default loads. `weight_read` applies to the three streams of a lossless packet. `front_read` and `back_read` apply independently to the two expert weight reads that straddle a reduction. `stream` requests streaming eviction. `no_allocate` requests no new L1 allocation. Cache hints are advisory. The arithmetic and data dependencies stay the same.
+
+For the live key stream, `index_read` also varies issue distance. `ahead` hints the first key owned by that lane group in its next grid iteration. `stream_ahead` combines that hint with streaming loads of the current group. In the read controls, `stream` describes a key load. `link-stream` removes the programmatic handoff on the joint weight and key placement. Regenerate controls for a changed emitter. A new run can have different entry addresses and winners.
+
+### Reproduce the joint search
+
+Start with the [read search winners](../results/inst-qwen4-read-search-h100.json.gz) and the same variables as above. This is the build that shares `cuda.index_actions()` between standalone and cross-position emission. The previous two searches used earlier compiler versions. Their archives preserve their measured inputs and costs. Use newly captured controls when running the earlier procedures on the current version.
+
+```bash
+parent="$results/inst-qwen4-read-search-h100.json.gz"
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" \
+    --parent "$parent" --warm "$parent" --exchange --probe memory \
+    --width 8 --epochs 28 --seed 291209 --output "$out/joint-search.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" \
+    --policy "$out/joint-search.json.gz" --output "$out/joint-exposure.json.gz"
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" \
+    --parent "$out/joint-search.json.gz" --seed 52819 --tile-widths --rounds 10 \
+    --output "$out/joint-layout.json.gz"
+python -m qwen4.flow_report --queues --timeline --placements "$out/joint-search.json.gz"
+na run python tests/script/warp_qwen4_connections.py "${common[@]}" \
+    --parent "$results/inst-qwen4-flow-h100.json.gz" --factor-first 3 \
+    --points 524288 786432 1048511 --seed 320351 --output "$out/joint-costs.json.gz"
+```
+
+`explore.memory_moves` splits compatible read ports by the actual emitted launch groups, including grid size. It tries each read policy at the current setting, at the estimated maximum register allocation for current residency and one allocation step above. It orders those groups by measured time on the graph. A change to an internal launch keeps the other limits within the same owner. The regular partition and connection proposals remain active during this pass.
+
+`--factor-first` takes the first promotion in a region before exchange. `--factor-restart` takes the first promotion after exchange. Both enumerate every nonempty subset of the changed placement groups, up to six groups, when the owner boundaries match. The example uses the saved search to keep the parent and the six changes fixed. Compare each edit with the initial placement and compare the complete plan with the same plan minus that edit. Use the raw paired samples for both comparisons.
 
 ### Reproduce the movement and register searches
 

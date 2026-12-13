@@ -145,7 +145,19 @@ D uint4 restore_fragment(const packed_packet::Quartet &v, const uint4 *repairs, 
                       __byte_perm(d.y, hi1, 0x5140), __byte_perm(d.y, hi1, 0x7362));
 }
 
-template <int Parts, unsigned Base, bool Early, int Stage = 0, int Span = 0, int Map = 0>
+template <int Read> D uint4 weight_packet(const uint4 *p) {
+    if constexpr (Read == 1)
+        return __ldcs(p);
+    if constexpr (Read == 2) {
+        uint4 v;
+        asm("ld.global.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+        return v;
+    }
+    return *p;
+}
+
+template <int Parts, unsigned Base, bool Early, int Stage = 0, int Span = 0, int Map = 0, int Read = 0>
 D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
     // Two streams are independent of the incoming activation. Limit
     // their register lifetimes separately, including across a launch.
@@ -179,7 +191,13 @@ D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
     packed_packet::Quartet parts[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
-        parts[i] = packed_packet::load<2>(a.get<uint4>(9), rank, 1, 0, i, lane);
+        if constexpr (!Read)
+            parts[i] = packed_packet::load<2>(a.get<uint4>(9), rank, 1, 0, i, lane);
+        else {
+            auto ptr = a.get<uint4>(9) + (rank * 2 + i) * 96 + lane;
+            parts[i] = {weight_packet<Read>(ptr), weight_packet<Read>(ptr + 32),
+                        weight_packet<Read>(ptr + 64)};
+        }
     // The issue-to-consume dependency can be placed on either side of
     // unpacking. All escapes address immutable weight records.
     if constexpr (!Early)

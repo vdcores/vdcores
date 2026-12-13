@@ -48,6 +48,27 @@ def virtual_actions():
     )
 
 
+def index_entries():
+    """Materialize legal combinations of lane, row, scratch and read placements."""
+    from itertools import product
+
+    from .traffic import INDEX
+
+    for lanes, rows, private, mode in product((4, 8, 16, 32), (1, 2, 4), (0, 1), range(len(INDEX))):
+        name = f"index{lanes}" + (f"x{rows}" if rows > 1 else "")
+        name += ("local" if private else "") + (INDEX[mode] if mode else "")
+        args = f"{rows},{private},{mode}"
+        action = f"issue_scores<{lanes},true,{args}>(a);"
+        if rows == 1:
+            action = f"if(a.n) {action} else issue_scores<{lanes},false,{args}>(a);"
+        yield f"KERNEL({name}){{{action}}}"
+
+
+def index_actions():
+    """Keep standalone and cross-position lowering on the same set of entries."""
+    return (HERE / "index.cuh").read_text() + "\n" + "\n".join(index_entries()) + "\n"
+
+
 def build(index=False):
     src = actions()
     if index:
@@ -57,7 +78,7 @@ def build(index=False):
             "#define KERNEL(name) __device__ void name(Args a)",
         )
         src = "#include <cuda/atomic>\n" + src.replace("KERNEL(", "NATIVE(")
-        src += "\n#define KERNEL(name) __global__ void name(Args a)\n" + (HERE / "index.cuh").read_text()
+        src += "\n#define KERNEL(name) __global__ void name(Args a)\n" + index_actions()
     names = re.findall(r"^KERNEL\((\w+)\)", src, re.M)
     src += (
         """
@@ -191,6 +212,7 @@ def flow_version():
             "tiling.py",
             "movement.py",
             "registers.py",
+            "traffic.py",
             "stripe.py",
             "stripe.cuh",
             "program.py",

@@ -12,7 +12,14 @@ from pathlib import Path
 
 import torch
 
-from .cuda import Args, compile_cuda, flow_version, substitute, virtual_actions
+from .cuda import (
+    Args,
+    compile_cuda,
+    flow_version,
+    index_actions,
+    substitute,
+    virtual_actions,
+)
 from .runtime import compile_graph, key_stage
 
 PROJECTIONS = {
@@ -28,9 +35,8 @@ def code(width, names):
     # One tile per (row, position). Adjacent CTAs reuse immutable packets.
     # Use the same scalar order as the single-token kernels.
     src = "#include <cuda/atomic>\n" + virtual_actions()
-    src += "\n" + Path(__file__).with_name("index.cuh").read_text().replace(
-        "gridDim.x", f"(gridDim.x/{width})"
-    )
+    # KERNEL expands to a run_* device function for each virtual CTA.
+    src += "\n" + index_actions().replace("gridDim.x", f"(gridDim.x/{width})")
     # Convert in-place state updates into functional outputs. Cache rows
     # beyond the first four use causal addressing and can stay in place.
     src = substitute(src, "*state = t;", "a.get<float4>(10)[i * 32 + lane] = t;")

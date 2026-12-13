@@ -132,12 +132,12 @@ def edits(calls, plan, source, trials, points):
         return
     for gain, before, after, better in pairs(trials, points):
         # Retarget private score/reduction placements as a single edit.
-        # Preserve unrelated choices, including the destination grid size.
+        # Keep the measured CTA width, grid and scratch scope together.
         delta = changes(before, after)
         if delta and plan.get("index_lanes"):
             for keys, threshold in (
-                ({"mask_columns", "mask_pairs", "mask_tiles"}, max(512, plan.get("direct_groups", 0))),
-                ({"index_lanes", "index_rows", "index_threads"}, 512),
+                ({"mask_columns", "mask_pairs", "mask_tiles", "mask_vote"}, max(512, plan.get("direct_groups", 0))),
+                ({"index_lanes", "index_rows", "index_threads", "index_tiles", "hist_tiles", "index_read"}, 512),
             ):
                 if delta.keys() <= keys and max(points) // 4 > threshold:
                     patch = {k: v for k, v in delta.items() if plan.get(k, ABSENT) != v}

@@ -1,6 +1,7 @@
 """Explore register ceilings for the launches actually emitted by a placement."""
 
 from collections import defaultdict
+from math import ceil
 
 from .runtime import compile_graph
 
@@ -70,6 +71,28 @@ def ceiling(info):
     return min(255, 65536 // info["threads"])
 
 
+def wave_budget(info, sms):
+    """Largest allocation step predicted to keep the same number of CTA waves.
+
+    Estimate only. Register allocation granularity, SM subpartitions and
+    overlapping grids can change residency. Query the emitted kernel and
+    reprice the complete graph before accepting a move.
+    """
+    waves = ceil(info["blocks"] / (sms * info["active"]))
+    required = ceil(info["blocks"] / (sms * waves))
+    return min(255, 65536 // (info["threads"] * required) // 8 * 8)
+
+
+def slack(groups, sms):
+    """Group grid-limited opportunities by actual launch, even at low register counts."""
+    for group in groups:
+        if not group.get("active"):
+            continue
+        cap = wave_budget(group, sms)
+        if cap >= 24 and cap > (group["registers"] + 7) // 8 * 8:
+            yield group, cap
+
+
 def frontier(info):
     """Test both sides of residency cliffs and allocation steps around the current count."""
     used = info["registers"]
@@ -94,8 +117,12 @@ def proposals(flow, info, sms, costs):
         return sum(costs.get(pc, 0) for _, pc in g["sites"]) * (2 if g["local"] else 1)
 
     by_cost = sorted(info.values(), key=priority, reverse=True)
-    flexible = [g for g in by_cost if g["registers"] > 32 and ceiling(g) > 64]
-    for batch in orders(flexible, sms):
+    adjustable = list(slack(by_cost, sms))
+    if adjustable:
+        yield bind(flow, adjustable)
+        for edit in adjustable:
+            yield bind(flow, [edit])
+    for batch in orders(by_cost, sms):
         if batch:
             yield bind(flow, batch)
     for group in by_cost:

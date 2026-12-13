@@ -13,7 +13,7 @@ template <int N, int W> D void branch_tail(Args a, B *sh) {
 // (one warp each), all eight contributors and J output tiles per CTA.
 // The two folds and their BF16 rounding points retain SSA order.
 template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0, bool Rebuild = false,
-          int Ahead = 0, bool Route = false, int Encoding = 0, bool Gated = false>
+          int Ahead = 0, bool Route = false, int Encoding = 0, bool Gated = false, int Read = 0>
 D void reduce_experts(Args a, Args out_args) {
     static_assert(8 * W * J <= 32);
     start(out_args);
@@ -42,7 +42,7 @@ D void reduce_experts(Args a, Args out_args) {
         for (int i = 0; i < Groups; i++)
 #pragma unroll
             for (int k = 0; k < 4; k++)
-                data[i][k] = w[((t + i * W) * 4 + k) * 32 + lane];
+                data[i][k] = weight_packet<Read>(w + ((t + i * W) * 4 + k) * 32 + lane);
     }
     if constexpr (N < 16 && Moment == 1)
         branch_tail<N, W>(a, sh);

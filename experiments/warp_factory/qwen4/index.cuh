@@ -16,12 +16,13 @@ D int inclusive(int x) {
     return x;
 }
 
-template <int W> D void read_band(float (&dst)[W], const B *src) {
+template <int W, bool Stream = false> D void read_band(float (&dst)[W], const B *src) {
     using V = typename std::conditional<
-        W == 1, B,
+        W == 1, unsigned short,
         typename std::conditional<W == 2, U,
                                   typename std::conditional<W == 4, uint2, uint4>::type>::type>::type;
-    V packet = *reinterpret_cast<const V *>(src);
+    auto p = reinterpret_cast<const V *>(src);
+    V packet = Stream ? __ldcs(p) : *p;
 #pragma unroll
     for (int j = 0; j < W; ++j)
         dst[j] = float(reinterpret_cast<B *>(&packet)[j]);
@@ -30,7 +31,8 @@ template <int W> D void read_band(float (&dst)[W], const B *src) {
 // One logical instruction covers Rows adjacent keys. Each lane owns W columns.
 // Expand only the independent axis so even the last partial tile retains
 // the single-row FMA, shuffle and head order.
-template <int Width, bool Reverse = false, int Rows = 1> D void issue_scores(Args a) {
+template <int Width, bool Reverse = false, int Rows = 1, bool Private = false, int Read = 0>
+D void issue_scores(Args a) {
     constexpr int W = 32 / Width;
     int total = (*a.get<int>(2) + 1) / 4;
     if (total <= 512)
@@ -39,14 +41,30 @@ template <int Width, bool Reverse = false, int Rows = 1> D void issue_scores(Arg
     auto cache = a.get(1) + 512;
     int pos = (lane % Width) * W;
     U mask = unsigned(0xffffffffu >> (32 - Width)) << (lane / Width * Width);
+    // Privatize the reduction independently of the number of score
+    // fragments per lane. Idle warps must join both CTA barriers.
+    __shared__ int bins[512];
+    if constexpr (Private) {
+        for (int i = tid; i < 512; i += nt)
+            bins[i] = 0;
+        __syncthreads();
+    }
     for (int base = idx / Width * Rows; base < total; base += gridDim.x * nt / Width * Rows) {
+        // Strip-mined rows belong to this same warp on the next trip.
+        // A hint never replaces the actual data read or crosses the live prefix.
+        if constexpr (Read & 2) {
+            int next = base + gridDim.x * nt / Width * Rows;
+            if (next < total && !(lane % Width))
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0],256;" ::"l"(cache + next * 128)
+                             : "memory");
+        }
         float key[Rows][4][W] = {};
 #pragma unroll
         for (int t = 0; t < Rows; t++)
             if (!t || base + t < total) {
 #pragma unroll
                 for (int j = 0; j < 4; j++)
-                    read_band<W>(key[t][j], cache + 128 * (base + t) + j * 32 + pos);
+                    read_band<W, Read & 1>(key[t][j], cache + 128 * (base + t) + j * 32 + pos);
             }
         float score[Rows] = {};
 #pragma unroll
@@ -98,63 +116,21 @@ template <int Width, bool Reverse = false, int Rows = 1> D void issue_scores(Arg
                 if (!t || base + t < total) {
                     float v = score[t] * 0.08838834765f;
                     a.get<float>(3)[base + t] = v;
-                    if (!a.flags && total > a.s)
-                        atomicAdd(a.get<int>(4) + coarse(__float_as_uint(v)), 1);
+                    if (total > a.s && (Private || !a.flags))
+                        atomicAdd((Private ? bins : a.get<int>(4)) + coarse(__float_as_uint(v)), 1);
                 }
             }
         }
     }
+    if constexpr (Private) {
+        __syncthreads();
+        for (int i = tid; i < 512; i += nt) {
+            int count = bins[i];
+            if (count)
+                atomicAdd(a.get<int>(4) + i, count);
+        }
+    }
 }
-KERNEL(index4) {
-    if (a.n)
-        issue_scores<4, true>(a);
-    else
-        issue_scores<4>(a);
-}
-KERNEL(index8) {
-    if (a.n)
-        issue_scores<8, true>(a);
-    else
-        issue_scores<8>(a);
-}
-KERNEL(index16) {
-    if (a.n)
-        issue_scores<16, true>(a);
-    else
-        issue_scores<16>(a);
-}
-KERNEL(index32) {
-    if (a.n)
-        issue_scores<32, true>(a);
-    else
-        issue_scores<32>(a);
-}
-
-KERNEL(index4x2) {
-    issue_scores<4, true, 2>(a);
-}
-KERNEL(index4x4) {
-    issue_scores<4, true, 4>(a);
-}
-KERNEL(index8x2) {
-    issue_scores<8, true, 2>(a);
-}
-KERNEL(index8x4) {
-    issue_scores<8, true, 4>(a);
-}
-KERNEL(index16x2) {
-    issue_scores<16, true, 2>(a);
-}
-KERNEL(index16x4) {
-    issue_scores<16, true, 4>(a);
-}
-KERNEL(index32x2) {
-    issue_scores<32, true, 2>(a);
-}
-KERNEL(index32x4) {
-    issue_scores<32, true, 4>(a);
-}
-
 template <bool Redux = false> D int block_prefix(int v) {
     __shared__ int totals[16];
     int x = inclusive(v);
@@ -366,9 +342,39 @@ D void gather_pairs(const int *scratch, int end, int hits, int len, int *ids, U 
     }
 }
 
+// One warp scans the counts for both 512-item stripes. The two fields
+// hold at most 1024 entries apiece. Preserve input order within each
+// class, with every strictly greater entry before the threshold ties.
+D void write_ballots(Args a, const U (&val)[2], U key, int missing, const int *ids) {
+    __shared__ int prior[32];
+    U high[2], equal[2];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        high[j] = __ballot_sync(~0u, val[j] > key);
+        equal[j] = __ballot_sync(~0u, val[j] == key);
+        if (!lane)
+            prior[warp + j * 16] = __popc(high[j]) + 65536 * __popc(equal[j]);
+    }
+    __syncthreads();
+    if (!warp) {
+        int v = prior[lane];
+        prior[lane] = inclusive(v) - v;
+    }
+    __syncthreads();
+    U lower = (1u << lane) - 1;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+        int off = prior[warp + j * 16];
+        int dst = val[j] > key ? (off & 65535) + __popc(high[j] & lower)
+                               : 512 - missing + (off >> 16) + __popc(equal[j] & lower);
+        if (val[j] >= key && dst < 512)
+            a.get<int>(2)[dst] = ids[j * 512 + tid];
+    }
+}
+
 // Batch consecutive mask tiles per CTA. Keep the logical mask layout
 // unchanged for the last arrival, including a partially populated CTA.
-template <int Batch, bool Redux, bool Pairs = false> D void select_masks(Args a) {
+template <int Batch, bool Redux, bool Pairs = false, bool Vote = false> D void select_masks(Args a) {
     constexpr int Tiles = Batch ? Batch : 1;
     int n = (*a.get<int>(1) + 1) / 4;
     int blocks = (n + 511) / 512;
@@ -524,6 +530,10 @@ template <int Batch, bool Redux, bool Pairs = false> D void select_masks(Args a)
             }
             __syncthreads();
         }
+        if constexpr (Vote) {
+            write_ballots(a, val, key, missing, ids);
+            return;
+        }
         int base = 512 - missing, offset = 0;
         __shared__ int count;
         for (int j = 0; j < 2; j++) {
@@ -588,6 +598,39 @@ KERNEL(select_live8pairs) {
 }
 KERNEL(select_live16pairs) {
     select_masks<16, true, true>(a);
+}
+KERNEL(select_livescan) {
+    select_masks<0, true, false, true>(a);
+}
+KERNEL(select_live1scan) {
+    select_masks<1, true, false, true>(a);
+}
+KERNEL(select_live2scan) {
+    select_masks<2, true, false, true>(a);
+}
+KERNEL(select_live4scan) {
+    select_masks<4, true, false, true>(a);
+}
+KERNEL(select_live8scan) {
+    select_masks<8, true, false, true>(a);
+}
+KERNEL(select_live16scan) {
+    select_masks<16, true, false, true>(a);
+}
+KERNEL(select_live1votes) {
+    select_masks<1, true, true, true>(a);
+}
+KERNEL(select_live2votes) {
+    select_masks<2, true, true, true>(a);
+}
+KERNEL(select_live4votes) {
+    select_masks<4, true, true, true>(a);
+}
+KERNEL(select_live8votes) {
+    select_masks<8, true, true, true>(a);
+}
+KERNEL(select_live16votes) {
+    select_masks<16, true, true, true>(a);
 }
 
 KERNEL(histogram) {

@@ -13,7 +13,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import axes, movement, registers, replica, span, stripe, tiling
+from qwen4 import axes, movement, registers, replica, span, stripe, tiling, traffic
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -457,8 +457,85 @@ def queue_controls(base, sms):
     return arms, parents
 
 
+def controlled_edits(base):
+    """Apply single or joint edits relative to an explicit matched control."""
+    arms, parents = {}, {}
+
+    def add(name, parent="incumbent", *, edits=None, **patch):
+        ref = base if parent == "incumbent" else arms[parent]
+        arms[name] = dict(ref, flow={**ref["flow"], **(edits or {})}, **patch)
+        parents[name] = parent
+
+    return arms, parents, add
+
+
+def reprice_links(arms, parents, joint, sms, prefix=""):
+    """Compare the same handoff, publication and worker choices on each new placement."""
+    plans, refs = queue_controls(arms[joint], sms)
+    count = min(2 * sms, 512)
+    for name in ("stream", "published", f"static-{count}", f"w{count}-q8-p1", "static-512", "w512-q1-p1"):
+        arms[prefix + name] = plans[name]
+        parents[prefix + name] = joint if refs[name] == "incumbent" else prefix + refs[name]
+
+
+def read_controls(base, sms):
+    """Vary cache retention separately for independent operands and connection choices."""
+    arms, parents, add = controlled_edits(base)
+
+    for field, pc, mode, edits in traffic.proposals(base["flow"]):
+        add(f"{field}{pc}-{mode}", edits=edits)
+    # Measure the read hint at fixed geometry, then retile the same
+    # reads. Include next-trip issue on its own and with streaming.
+    for threads, blocks in [(0, 0), (128, 8), (192, 4), (256, 3), (320, 2), (384, 3), (512, 2)]:
+        ref = "incumbent"
+        prefix = ""
+        if threads:
+            ref = f"t{threads}-b{blocks * sms}"
+            prefix = ref + "-"
+            add(ref, index_threads=threads, index_tiles=blocks * sms, hist_tiles="cta")
+        for mode in traffic.INDEX[1:]:
+            add(prefix + mode, ref, index_read=mode)
+    for mode in traffic.POLICIES[1:]:
+        add("joint-" + mode, "all-" + mode, index_read="stream")
+    reprice_links(arms, parents, "joint-no_allocate", sms, "link-")
+    return arms, parents
+
+
+def wave_controls(base, resources, sms):
+    """Test wave headroom, counter placement and ownership on the same causal inputs."""
+    arms, parents, add = controlled_edits(base)
+
+    groups = sorted(resources.values(), key=lambda g: int(g["sites"][0][1]))
+    spare = list(registers.slack(groups, sms))
+    for group, cap in spare:
+        pc = group["sites"][0][1]
+        for step in range((group["registers"] + 7) // 8 * 8 + 8, min(65, cap), 8):
+            add(f"pc{pc}-r{step}", edits=registers.bind(base["flow"], [(group, step)]))
+        add(f"pc{pc}-fit", edits=registers.bind(base["flow"], [(group, cap)]))
+    add("all-fit", edits=registers.bind(base["flow"], spare))
+
+    add("private", hist_tiles="cta")
+    for threads in range(128, 513, 64):
+        for n in (1, 2, 3, 4, 6, 8):
+            add(f"t{threads}-b{n * sms}", index_threads=threads, index_tiles=n * sms, hist_tiles="cta")
+    shape = dict(index_threads=256, index_tiles=3 * sms)
+    add("split", **shape)
+    add("global", "split", hist_tiles=0)
+    for tiles in (1, 2, 4, 8, 16):
+        ref = "incumbent"
+        if tiles != base["mask_tiles"]:
+            ref = f"pairs-b{tiles}"
+            add(ref, mask_tiles=tiles)
+        add(f"vote-b{tiles}", ref, mask_vote=True)
+    # Reprice queue bookkeeping with the same geometry and altered register pressure.
+    joint = f"t256-b{3 * sms}"
+    add("joined", joint, edits=registers.bind(base["flow"], spare), mask_vote=True, mask_tiles=8)
+    reprice_links(arms, parents, "joined", sms)
+    return arms, parents
+
+
 def register_controls(base, resources, sms):
-    """Choose independent and joint limits by occupancy, without naming any decoder op."""
+    """Reconstruct the original high-register controls for earlier archives."""
     groups = sorted(resources.values(), key=lambda g: int(g["sites"][0][1]))
     hot = [g for g in groups if g["registers"] > 32 and registers.ceiling(g) > 64]
     arms, parents = {}, {}
@@ -634,11 +711,19 @@ def factor_restart(version, region):
     if "peers" not in version or not 0 <= region < len(version["states"]):
         raise ValueError("Choose a region from a resumed search")
     state = version["states"][region]
-    base = version["peers"][region]
-    post = state["rounds"][state["isolate_from"] :]
-    step = next((r for r in post if r.get("promotion")), None)
+    return factor_promotion(version["peers"][region], state["rounds"][state["isolate_from"] :])
+
+
+def factor_first(version, region):
+    """Separate a promotion before the first regional exchange."""
+    state = version["states"][region]
+    return factor_promotion(version["initial"][region], state["rounds"][: state.get("isolate_from")])
+
+
+def factor_promotion(base, rounds):
+    step = next((r for r in rounds if r.get("promotion")), None)
     if step is None:
-        raise ValueError("No promotion after this region's restart")
+        raise ValueError("No promotion in the requested interval")
     target = step["candidates"][step["promotion"]][1]
 
     def placements(options):
@@ -702,24 +787,31 @@ def run(args):
     # The same indexed parent covers the dense identity path and longest cache.
     # Disable early register issue for this matched comparison. Otherwise some
     # arms alone can fill their first register packet before dependency acquire.
-    if args.factor_restart is None:
+    factor = args.factor_restart is not None or args.factor_first is not None
+    if not factor:
         base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
     if args.factor_restart is not None:
         base, arms, parents = factor_restart(version, args.factor_restart)
+    elif args.factor_first is not None:
+        base, arms, parents = factor_first(version, args.factor_first)
     elif args.isolate:
         base = version["peers"][-1]
         arms, parents = isolate(base, version["validation"]["policy"][-1][1])
     elif args.coupled:
         base = version["validation"]["policy"][-1][1]
         arms, parents = coupled(base, workers)
+    elif args.reads:
+        base = version["peers"][-1] if "peers" in version else version["validation"]["policy"][-1][1]
+        arms, parents = read_controls(base, workers // 2)
     elif args.queue_costs:
         base = version["validation"]["policy"][-1][1]
         arms, parents = queue_controls(base, workers // 2)
-    elif args.registers:
+    elif args.registers or args.waves:
         base = version["validation"]["policy"][-1][1]
         info = registers.inspect(m, base)
-        arms, parents = register_controls(base, info, workers // 2)
+        generate = wave_controls if args.waves else register_controls
+        arms, parents = generate(base, info, workers // 2)
     elif args.movement:
         base = version["validation"]["policy"][-1][1]
         arms, parents = movement_controls(m, base, workers)
@@ -772,7 +864,7 @@ def run(args):
     valid = prepare(m, {k: ("connection", v) for k, v in arms.items()}, trial)
     if valid.keys() != arms.keys():
         raise ValueError(f"Missing paired measurement {trial['rejected']}")
-    dense = args.factor_restart is not None and max(args.points) + args.steps <= 2051
+    dense = factor and max(args.points) + args.steps <= 2051
     rows = evaluate(
         m, valid, snapshots, args.steps, args.repeats, args.seed, True, control=base, dense=dense
     )
@@ -796,10 +888,10 @@ def run(args):
                         **{key: registers.inspect(m, options) for key, options in arms.items()},
                     },
                 )
-                if args.registers
+                if args.registers or args.waves
                 else {}
             ),
-            **({"dense": dense} if args.factor_restart is not None else {}),
+            **({"dense": dense} if factor else {}),
             checkpoint=checkpoint,
             parent=base,
             arms=arms,
@@ -823,6 +915,12 @@ if __name__ == "__main__":
         "--isolate", action="store_true", help="Separate field changes in the last region after restart"
     )
     group.add_argument(
+        "--reads", action="store_true", help="Measure cache policy at fixed placement and after retiling"
+    )
+    group.add_argument(
+        "--waves", action="store_true", help="Price grid headroom and private vs shared updates"
+    )
+    group.add_argument(
         "--registers", action="store_true", help="Price register budgets with fixed CTA ownership"
     )
     group.add_argument(
@@ -837,6 +935,12 @@ if __name__ == "__main__":
         "--issuers",
         action="store_true",
         help="Reprice subgroup barriers and cross-cut physical weight hints",
+    )
+    group.add_argument(
+        "--factor-first",
+        type=int,
+        choices=range(4),
+        help="Retime all subsets of the first promoted placement before a regional restart",
     )
     group.add_argument(
         "--factor-restart",

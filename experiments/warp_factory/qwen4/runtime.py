@@ -6,6 +6,7 @@ from math import ceil
 
 import torch
 
+from . import traffic
 from .cuda import Library
 from .program import program, tile_dataflow
 
@@ -14,14 +15,18 @@ MAX_CONTEXT = 1 << 20
 # Candidate dimensions are independent. A missing field is the split control.
 DOMAIN = {
     "index_lanes": (0, 4, 8, 16, 32),
-    "index_tiles": (132, 264, 528, 1056, 2112, 4224, 8448),
+    "index_tiles": (132, 264, 396, 528, 660, 792, 924, 1056, 2112, 4224, 8448),
     "index_rows": (1, 2, 4),
-    "index_threads": (64, 128, 256, 512),
+    "index_read": traffic.INDEX,
+    "index_threads": tuple(range(64, 513, 64)),
     "mask_pairs": (False, True),
+    "mask_vote": (False, True),
     "mask_columns": (0, 1, 2, 4, 8, 16),
     "mask_tiles": (0, 1, 2, 4, 8, 16),
     "direct_groups": (0, 1024, 2048, 4096, 8192),
-    "hist_tiles": (0, 32, 64, 132, 264, 512),
+    # Zero uses direct global updates. A positive grid reads completed
+    # scores. The CTA variant publishes private counts from the score grid.
+    "hist_tiles": (0, 32, 64, 132, 264, 512, "cta"),
     "pv_window": (0, 32, 64, 128),
     "pv_pdl": (False, True),
     "select_cta": (False, True),
@@ -354,6 +359,10 @@ def compile_graph(model, options):
             if rows > 1 and not getattr(model, "reverse_index", False):
                 raise ValueError("Batched keys require reversed columns")
             suffix = f"x{rows}" if rows > 1 else ""
+            if hist == "cta":
+                suffix += "local"
+            if o.get("index_read", "default") != "default":
+                suffix += o["index_read"]
             add(
                 f"index{o['index_lanes']}{suffix}",
                 o.get("index_tiles", 4224),
@@ -364,7 +373,7 @@ def compile_graph(model, options):
                 s=o.get("direct_groups", 0),
                 lib=model.index_lib,
             )
-            if hist:
+            if hist and hist != "cta":
                 result[-1].end = r.first + 1
                 add(
                     "histogram",
@@ -378,10 +387,12 @@ def compile_graph(model, options):
         elif t == "select" and o.get("index_lanes"):
             tiles = o.get("mask_tiles", 0)
             pairs = o.get("mask_pairs", False)
+            vote = o.get("mask_vote", False)
             if pairs and not tiles:
                 raise ValueError("Pair publication needs a positive tile count")
+            suffix = ("votes" if pairs else "scan") if vote else ("pairs" if pairs else "")
             add(
-                f"select_live{tiles or ''}{'pairs' if pairs else ''}",
+                f"select_live{tiles or ''}{suffix}",
                 512 // (tiles or 1),
                 512,
                 x + ["position"] + y + ["index_work"],
