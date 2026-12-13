@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the pipeline search](#replay-the-pipeline-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the joint search](#replay-the-joint-search).
 
 ## Reproduce
 
@@ -72,7 +72,7 @@ The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read fo
 
 ### Reproduce the greedy output search
 
-The demo defaults to the [qualified greedy schedule](../results/inst-qwen4-pipeline-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
+The demo defaults to the [qualified greedy schedule](../results/inst-qwen4-joint-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
 
 [greedy.py](greedy.py) recognizes a private 2048-wide BF16 projection feeding stable argmax and token publication. It replaces that subgraph after checking instruction ownership and the output contract. The scheduler reuses the prefix policy and can remove its final prefetch or redirect it to the new storage. [greedy.cuh](greedy.cuh) separates the following work.
 
@@ -146,6 +146,36 @@ bench=(python tests/script/warp_qwen4_compare.py --engine warp --model "$model"
 RUN
 ```
 
+### Replay the joint search
+
+[Joint search](../../../tests/script/warp_qwen4_joint.py) starts with the [qualified pipeline](../results/inst-qwen4-pipeline-h100.json.gz). It can change both the prefix and the greedy projection. [Repartitioning](repartition.py) starts from the split calls and their instruction dependencies. Replacing part of an owner dissolves the whole owner, including disjoint ranges it had claimed. Unclaimed work falls back to separate calls. Candidate order uses CTA width, expected waves and idle SMs. Each pass samples both repeated footprints and individual occurrences. The compiler still requires implemented operand adapters and bounds the cooperative interval to 16 phases.
+
+| Observation | Candidates to compare | Main cost |
+|---|---|---|
+| Adjacent phases leave SMs idle | A common cooperative grid, atomic rendezvous, last CTA, queues, or separate launches | Residency, waiting for the slowest block and the work serialized onto the last CTA |
+| A reader needs only part of a result | Split at dependency endpoints, assign independent warp ranges or publish tiles with tickets | Extra stores, barrier participants and uneven worker loads |
+| A short continuation follows a reduction | One CTA, cluster, or independent arriving blocks | Replication, cluster occupancy and the cost of a global counter |
+| Immutable data can move before the acquire | Keep register fragments, move the hint between warps, or postpone it until the address is known | Live registers, L2 eviction and duplicate reads |
+| Few candidates survive the score bound | Local or warp work, striped global queues, separate publication or last-CTA publication | Ballot and ticket costs, load imbalance and release/acquire on a shared counter |
+
+[The joint emitter](joint.py) binds fixed score reads to the chosen storage. For data-dependent dispatch it removes an early projection hint and can issue 1, 2 or 4 MiB after the block agrees on the buffer. The PDL wait still governs consumption of the activation. Final publication can run on the last arriving worker using a counter private to the captured stream. The earlier pipeline emitter remains available for replaying its own archive.
+
+Each region begins with a control sweep. Search rounds rotate the screening length and test the two fastest candidates on all regional lengths. Every control goes straight to confirmation. Seven shuffled blocks of 64 decode steps must clear 0.06% on both the geometric ratio of medians and the median paired ratio. At least five blocks must win and every point's median paired regression must be below 1%. A candidate passing on the three longest prefixes must also pass on their union with ten appended-text cases timed for 32 steps each. These texts influence selection. Every qualifying control can restart the search. After three unsuccessful search rounds the optimizer repeats the controls and qualifies the policy only if none passes.
+
+Use the [causal prefix bank](#prefix-preparation-and-earlier-full-window-passes) with the environment above. Set `out` to a scratch directory. To distribute the search, use disjoint `--regions` and separate outputs, then run `python tests/script/warp_qwen4_joint.py --merge FILES... --output "$out/joint.json.gz"`. An interrupted or budget-limited search can resume on the same GPU per region with `--resume --rounds 48`. A qualified report is validated and left intact. To start another search from it, give it as `--parent` with a separate output.
+
+```bash
+na run python tests/script/warp_qwen4_joint.py --model "$model" --prefix-bank "$bank" \
+    --output "$out/joint.json.gz"
+python tests/script/warp_qwen4_joint_check.py --archive "$out/joint.json.gz"
+na run python tests/script/warp_qwen4_joint_check.py --model "$model"
+na run python tests/script/warp_qwen4_joint_replay.py --model "$model" --prefix-bank "$bank" \
+    --policy "$out/joint.json.gz"
+python tests/script/warp_qwen4_joint_check.py --archive --wall
+```
+
+With `--model`, the checker exercises one placement from each of the twelve partition families and all three fused publication paths on H100. The replay compares 70 steps across each policy cut and near capacity against full logits. The last command checks the shipped [search](../results/inst-qwen4-joint-h100.json.gz), [length sweep](../results/inst-qwen4-joint-full-window-h100.json.gz) and [short texts](../results/inst-qwen4-joint-holdout-h100.json.gz). For a fresh comparison, run the [full-window benchmark](#matched-vllm-run) with both policies in the same allocation as vLLM. Use `python -m qwen4.compare --warp NEW.json --parent-warp PARENT.json --vllm VLLM.json --output REPORT.json.gz` separately for the length sweep and the text prompts.
+
 ### Replay the pipeline search
 
 Start from the qualified packet policy. The first pass assigns independent reads to issue slots inside existing warp streams. For a repeated stream it can choose an iteration. Each movement chooses a future immutable buffer, bytes, warp range, order and optional SM parity. It can change the carrier team, switch between a named barrier and block-scoped atomics, place the final writer and its publication group together and retime PDL announcements. The placement keeps the real data dependency on the consumer. The adapters in [pipeline.py](pipeline.py) expose specific instruction bodies. They do not support arbitrary CUDA source.
@@ -170,7 +200,7 @@ RUN
 
 For wall timing use the two `bench` commands above with the qualified policy and fresh output paths. Add `--plain-winner` to benchmark the long-prefix winner before the prompt-ending checks. Use `python tests/script/warp_qwen4_pipeline_check.py --archive --wall` to check the distributed archives on CPU.
 
-The first pass uses 12-step screens on the longest point of each region. The second uses 64 steps to cover variable queue occupancy. Both confirm the two finalists over 64 steps in seven shuffled blocks at every point of the region. The paired promotion rule in [converge.py](converge.py) requires a win in at least two thirds of blocks, both median and aggregate gains, and less than 1% regression at each point. Three unsuccessful rounds stop a pass. Qualification repeats that check on the three plain prefixes and on all 13 inputs including appended texts. It ranks eligible plans by the plain-prefix geometric ratio.
+The first pass uses 12-step screens on the longest point of each region. The second uses 64 steps to cover variable queue occupancy. Both confirm the two finalists over 64 steps in seven shuffled blocks at every point of the region. The paired promotion rule in [converge.py](converge.py) requires a win in at least two thirds of blocks, both median and aggregate gains, and less than 1% regression at each point. In the archived pipeline, three unsuccessful rounds ended the proposal pass. The current first pass tests its controls at that point and restarts on a qualifying gain. Qualification repeats that check on the three plain prefixes and on all 13 inputs including appended texts. It ranks eligible plans by the plain-prefix geometric ratio.
 
 #### Why a transformed screen preserves the greedy decision
 

@@ -26,6 +26,7 @@ from qwen4.cuda import InfeasiblePlacement, flow_version
 from qwen4.pipeline import Move, Placement
 from qwen4.prefix import shared_prefixes
 from qwen4.runtime import MAX_CONTEXT, Decoder
+from qwen4.selection import resolve
 from qwen4.tune import read
 from qwen4.weights import load
 
@@ -75,6 +76,16 @@ def controls(p, group, terms):
     for m in p.moves:
         jobs["remove_" + m.site] = edit(p, drop=(m.site,))
     return jobs
+
+
+def best_control(rows, plans, gain):
+    """A faster measured alternative invalidates a provisional plateau."""
+    eligible = [
+        k
+        for k, p in plans.items()
+        if name(p) != name(plans["incumbent"]) and confirmed(rows, k, gain)
+    ]
+    return min(eligible, key=lambda k: ratio(rows, k), default=None)
 
 
 def mutate(p, rng, shape):
@@ -150,7 +161,7 @@ def propose(state, rng, width):
             plans.append(p)
             seen.add(name(p))
 
-    recent = state["rounds"][-1]
+    recent = next(r for r in reversed(state["rounds"]) if not r.get("control"))
     elite = sorted(recent["plans"], key=lambda k: ratio(recent["screen"], k))[:3]
     parents = [current] + [Placement(**recent["plans"][k]) for k in elite]
     for i in range(width * 10):
@@ -210,7 +221,6 @@ def run(args):
     groups = parent["config"]["groups"]
     if [n for ns in groups for n in ns] != LENGTHS:
         raise ValueError("Changed length matrix")
-    prop = torch.cuda.get_device_properties(0)
     cfg = dict(
         backend=flow_version(),
         selector=greedy.version(),
@@ -218,6 +228,7 @@ def run(args):
         pipeline=pipeline.version(),
         parent=digest(parent),
         groups=groups,
+        promote_controls=True,
         **{
             k: getattr(args, k)
             for k in (
@@ -234,10 +245,18 @@ def run(args):
     policy = parent["validation"]["policy"]
     if args.resume:
         out = read(args.output)
+        if out["checkpoint"] != check or out["policy"] != policy:
+            raise ValueError("Changed search parent")
+        if "validation" in out:
+            resolve(out)
+            if out["config"]["parent"] != cfg["parent"]:
+                raise ValueError("Changed search parent")
+            return
         if out["config"] != cfg:
             raise ValueError("Changed search configuration")
     else:
         out = {"checkpoint": check, "config": cfg, "policy": policy, "states": {}}
+    prop = torch.cuda.get_device_properties(0)
     model = Decoder(load(args.model), MAX_CONTEXT)
     torch.cuda.empty_cache()
     c = pipeline.Compiler(model)
@@ -277,107 +296,140 @@ def run(args):
         )
         refs = {n: reference(model, original, snap, 64) for n, snap in snaps.items()}
         print("loaded region", i, points, flush=True)
-        while state["stale"] < args.patience and len(state["rounds"]) < args.rounds:
-            j = len(state["rounds"])
-            rng = random.Random(args.seed + i * 1009 + j)
-            variants = {name(p): p for p in propose(state, rng, args.width)}
-            if not variants:
-                raise RuntimeError("No distinct placements")
-            trials = dict(incumbent=Placement(**state["best"]), **variants)
-            graphs, rejected = capture(c, option, trials, i == 0)
-            print(
-                "testing", i, j, len(graphs) - 1, "rejected", len(rejected), flush=True
-            )
-            screen = measure(
+        while True:
+            while state["stale"] < args.patience and len(state["rounds"]) < args.rounds:
+                j = len(state["rounds"])
+                rng = random.Random(args.seed + i * 1009 + j)
+                variants = {name(p): p for p in propose(state, rng, args.width)}
+                if not variants:
+                    raise RuntimeError("No distinct placements")
+                trials = dict(incumbent=Placement(**state["best"]), **variants)
+                graphs, rejected = capture(c, option, trials, i == 0)
+                print(
+                    "testing",
+                    i,
+                    j,
+                    len(graphs) - 1,
+                    "rejected",
+                    len(rejected),
+                    flush=True,
+                )
+                screen = measure(
+                    c,
+                    graphs,
+                    {points[-1]: snaps[points[-1]]},
+                    refs,
+                    args.steps,
+                    args.repeats,
+                    rng,
+                )
+                candidates = sorted(
+                    (k for k in graphs if k != "incumbent"),
+                    key=lambda k: ratio(screen, k),
+                )
+                if not candidates:
+                    raise RuntimeError(rejected)
+                finalists = candidates[:2]
+                confirmation = measure(
+                    c,
+                    {k: graphs[k] for k in ("incumbent", *finalists)},
+                    snaps,
+                    refs,
+                    64,
+                    args.confirm,
+                    rng,
+                    verify=True,
+                )
+                winner = min(
+                    (k for k in finalists if confirmed(confirmation, k, args.gain)),
+                    key=lambda k: ratio(confirmation, k),
+                    default=None,
+                )
+                state["rounds"].append(
+                    {
+                        "incumbent": state["best"],
+                        "plans": {k: variants[k].record() for k in candidates},
+                        "rejected": rejected,
+                        "screen": screen,
+                        "confirmation": confirmation,
+                        "promotion": winner,
+                    }
+                )
+                state["seen"].extend(variants)
+                if winner:
+                    state.update(best=variants[winner].record(), stale=0)
+                else:
+                    state["stale"] += 1
+                print(
+                    "decision",
+                    i,
+                    j,
+                    winner,
+                    state["stale"],
+                    confirmation[str(points[-1])]["median_ms"],
+                    flush=True,
+                )
+                save(args.output, out)
+                del graphs
+            if state["stale"] < args.patience:
+                break
+            p = Placement(**state["best"])
+            shapes = (p.group, p.terms) if p.group else state["shape"]
+            ablations = controls(p, *shapes)
+            ablations["parent"] = plans[i]
+            graphs, fail = capture(c, option, ablations, i == 0)
+            if fail:
+                raise RuntimeError(fail)
+            rows = measure(
                 c,
                 graphs,
-                {points[-1]: snaps[points[-1]]},
-                refs,
-                args.steps,
-                args.repeats,
-                rng,
-            )
-            candidates = sorted(
-                (k for k in graphs if k != "incumbent"), key=lambda k: ratio(screen, k)
-            )
-            if not candidates:
-                raise RuntimeError(rejected)
-            finalists = candidates[:2]
-            confirmation = measure(
-                c,
-                {k: graphs[k] for k in ("incumbent", *finalists)},
                 snaps,
                 refs,
                 64,
                 args.confirm,
-                rng,
+                random.Random(args.seed + 20319 + i + len(state["rounds"])),
                 verify=True,
+                queue_stats=True,
             )
-            winner = min(
-                (k for k in finalists if confirmed(confirmation, k, args.gain)),
-                key=lambda k: ratio(confirmation, k),
-                default=None,
-            )
-            state["rounds"].append(
-                {
-                    "incumbent": state["best"],
-                    "plans": {k: variants[k].record() for k in candidates},
-                    "rejected": rejected,
-                    "screen": screen,
-                    "confirmation": confirmation,
-                    "promotion": winner,
-                }
-            )
-            state["seen"].extend(variants)
+            winner = best_control(rows, ablations, args.gain)
             if winner:
-                state.update(best=variants[winner].record(), stale=0)
-            else:
-                state["stale"] += 1
-            print(
-                "decision",
-                i,
-                j,
-                winner,
-                state["stale"],
-                confirmation[str(points[-1])]["median_ms"],
-                flush=True,
+                state["rounds"].append(
+                    dict(
+                        control=True,
+                        incumbent=state["best"],
+                        plans={k: v.record() for k, v in ablations.items()},
+                        confirmation=rows,
+                        promotion=winner,
+                    )
+                )
+                state.update(best=ablations[winner].record(), stale=0)
+                state["seen"].extend(name(v) for v in ablations.values())
+                save(args.output, out)
+                print("reopening", i, winner, flush=True)
+                del graphs
+                continue
+            state.update(
+                stop="plateau",
+                controls={
+                    "plans": {k: v.record() for k, v in ablations.items()},
+                    "rows": rows,
+                },
             )
+            print("controls", i, rows[str(points[-1])]["median_ms"], flush=True)
             save(args.output, out)
             del graphs
-        if state["stale"] < args.patience:
-            continue
-        p = Placement(**state["best"])
-        shapes = (p.group, p.terms) if p.group else state["shape"]
-        ablations = controls(p, *shapes)
-        ablations["parent"] = plans[i]
-        graphs, fail = capture(c, option, ablations, i == 0)
-        if fail:
-            raise RuntimeError(fail)
-        rows = measure(
-            c,
-            graphs,
-            snaps,
-            refs,
-            64,
-            args.confirm,
-            random.Random(args.seed + 20319 + i),
-            verify=True,
-            queue_stats=True,
-        )
-        state.update(
-            stop="plateau",
-            controls={
-                "plans": {k: v.record() for k, v in ablations.items()},
-                "rows": rows,
-            },
-        )
-        print("controls", i, rows[str(points[-1])]["median_ms"], flush=True)
-        save(args.output, out)
-        del graphs, refs, snaps
+            break
+        del refs, snaps
     finish(out, args.output)
 
 
 def finish(out, path):
+    # A qualified child signs its exact parent. Validate instead of rehashing
+    # the parent with its own child in the digest.
+    if "validation" in out or "adaptive" in out:
+        resolve(out)
+        save(path, out)
+        return
     states = out["states"]
     if len(states) == len(out["policy"]) and all(
         s.get("stop") == "plateau" for s in states.values()

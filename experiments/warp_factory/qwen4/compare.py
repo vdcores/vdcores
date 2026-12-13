@@ -66,6 +66,7 @@ def main(args):
         k: json.loads(path.read_text())
         for k, path in (
             ("warp", args.warp),
+            ("parent_warp", args.parent_warp),
             ("vllm", args.vllm),
             ("offload", args.offload),
             ("warp_window", args.warp_window),
@@ -80,6 +81,19 @@ def main(args):
         if report[key]["cpu_offload"] != (key == "offload"):
             raise ValueError("Wrong n-gram table placement")
         summary[key] = compare(report["warp"], report[key])
+    if "parent_warp" in report:
+        if "vllm" not in report:
+            raise ValueError("Need a common vLLM run for the two WarpFactory policies")
+        before = report["parent_warp"]
+        after = report["warp"]
+        summary["parent_vllm"] = compare(before, report["vllm"])
+        for a, b in zip(before["results"], after["results"], strict=True):
+            if a["sequences"] != b["sequences"]:
+                raise ValueError("Policy change affected greedy IDs")
+        summary["parent_latency_reduction"] = 1 - geometric_mean(
+            b["median_ms"] / a["median_ms"]
+            for a, b in zip(before["results"], after["results"], strict=True)
+        )
     if "warp_window" in report or "vllm_window" in report:
         if not {"warp_window", "vllm_window"} <= report.keys():
             raise ValueError("Both speculative runs are required")
@@ -101,6 +115,7 @@ def main(args):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--warp", type=Path, required=True)
+    p.add_argument("--parent-warp", type=Path)
     p.add_argument("--vllm", type=Path, required=True)
     p.add_argument("--offload", type=Path)
     p.add_argument("--warp-window", type=Path)

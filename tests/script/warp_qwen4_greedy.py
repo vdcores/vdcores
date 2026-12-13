@@ -193,7 +193,8 @@ def measure(compiler, graphs, snaps, refs, steps, repeats, rng, *, verify=False,
                         trace.append(
                             torch.stack(
                                 (
-                                    (upper < full).sum(),
+                                    # An unordered comparison cannot certify a bound.
+                                    (~(upper >= full)).sum(),
                                     (m.buf["x"] != refs[n][0][j]).sum(),
                                     (upper >= full.max()).sum(),
                                 )

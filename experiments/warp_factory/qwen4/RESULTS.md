@@ -1,20 +1,63 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-**The default WarpFactory schedule reduced median decode latency by at least 40% at all 14 measured prompt lengths.** The geometric mean reduction was **43.46%**. At the model limit the reduction was **40.035%**, with 1.4 µs of headroom. This last result is sensitive to trial variation. Both engines used ordinary greedy decoding with speculation disabled.
+The [joint schedule](../results/inst-qwen4-joint-h100.json.gz) reduced decode latency by **44.47%** geometrically against a fresh vLLM run over 14 lengths. At the longest prompt the reduction was **39.954%**. Joint latency was **0.064% lower** than the preceding WarpFactory policy on the same H100. This small difference between schedules is sensitive to trial variation.
 
 ## How to read the measurements
 
-Each time is **milliseconds per emitted decode token** at batch one. The token interval excludes prefill and the first generated ID. Each trial emits 65 IDs and times the last 64. Each row gives the median of three trials after warmup. The longest request reaches the checkpoint limit of 1,048,576 positions. Both engines used the same H100 80 GB HBM3 UUID, FP8 checkpoint index, tokenized prompts, BF16 KV and greedy decoding. No prefix cache was enabled. The vLLM samples are from the earlier benchmark on this same GPU. The vLLM build was `0.35.0rc1.dev887+g5d8fb5b03` with the learned n-gram table on device.
+Each time is **milliseconds per emitted decode token** at batch one. The token interval excludes prefill and the first generated ID. Each trial emits 65 IDs and times the last 64. Each row gives the median of three trials after warmup. The longest request reaches the checkpoint limit of 1,048,576 positions. Both engines used the same H100 80 GB HBM3 UUID, FP8 checkpoint index, tokenized prompts, BF16 KV and greedy decoding. No prefix cache was enabled. The joint comparison reran all three policies on the same GPU. Earlier tables reused vLLM samples from their respective benchmark GPU. The vLLM build was `0.35.0rc1.dev887+g5d8fb5b03` with the learned n-gram table on device.
 
 WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. In the earlier speculative comparison, the last column compares verified WF with ordinary vLLM and changes both the engine and the decoding method.
 
+### Joint schedule and fresh engine comparison
+
+The [14 lengths](../results/inst-qwen4-joint-full-window-h100.json.gz) and [five short texts](../results/inst-qwen4-joint-holdout-h100.json.gz) include the raw samples for both WarpFactory policies and vLLM on GPU `9f44187f-5d42-6d12-f16d-ab1d2251019c`. Each engine ran separately. **Earlier WF** replays the preceding pipeline policy. **Joint WF** is the current default.
+
+| Prompt tokens | Earlier WF | Joint WF | vLLM | Joint reduction vs vLLM |
+|---:|---:|---:|---:|---:|
+| 16 | 1.99566 | 1.99369 | 3.79532 | 47.470% |
+| 256 | 1.99841 | 1.99775 | 3.79956 | 47.422% |
+| 1,024 | 2.03390 | 2.03572 | 3.81454 | 46.632% |
+| 2,048 | 2.13157 | 2.12757 | 3.84841 | 44.716% |
+| 4,096 | 2.13546 | 2.13520 | 3.86248 | 44.719% |
+| 8,192 | 2.14282 | 2.14238 | 3.86343 | 44.547% |
+| 16,384 | 2.15514 | 2.15387 | 3.88404 | 44.546% |
+| 32,768 | 2.19389 | 2.19476 | 3.90609 | 43.812% |
+| 65,536 | 2.18101 | 2.17886 | 3.93738 | 44.662% |
+| 131,072 | 2.19963 | 2.19457 | 3.95692 | 44.538% |
+| 262,144 | 2.23045 | 2.22851 | 3.99726 | 44.249% |
+| 524,288 | 2.27361 | 2.27427 | 4.06957 | 44.115% |
+| 786,432 | 2.33276 | 2.33105 | 3.92733 | 40.645% |
+| 1,048,511 | 2.38971 | 2.38622 | 3.97400 | 39.954% |
+| **Geometric mean** | 2.16817 | 2.16679 | 3.90184 | 44.467% |
+
+On the five short texts joint WF took 1.98274 ms geometrically, compared with 3.79619 ms for vLLM (47.77% lower). Both WF policies reproduced all 57 sequences from the archived full projection. vLLM followed its own greedy history and matched WF on 3 of 42 complete sequences in the length sweep and 3 of 15 on short texts. Different continuations can change expert routes and the number of rows rescored. This comparison measures free-running latency and does not establish numerical parity with vLLM.
+
+### What changed during joint scheduling
+
+The [search archive](../results/inst-qwen4-joint-h100.json.gz) records 17 proposal rounds and nine control sweeps on four H100s, one per region. Of 481 attempted alternatives, 475 ran and six were infeasible. These are trial counts, including repeated controls. Of the 336 alternatives screened outside the controls, 185 changed instruction ownership. None of those changes reached the promotion threshold in confirmation. Local work sharing, warp-local exact work, atomic handoffs and last-CTA publication also competed with the previous policy.
+
+| Cached positions | Rounds including controls | Changes accepted | Final controls |
+|---|---:|---|---:|
+| 0–2,047 | 5 | Drop the 12 MiB hint on the last carry iteration | 14 |
+| 2,048–65,535 | 11 | Change both packet readers, issue 1 MiB from two warps on even SMs and enable PDL between activation preparation and the row scan | 15 |
+| 65,536–524,287 | 5 | Keep the starting placement | 14 |
+| 524,288–1,048,575 | 5 | Keep runtime selection and suppress the early read of the undetermined projection | 20 |
+
+The previous pipeline archive had one missed win. With prefix work enabled, a single queue beat eight in all seven paired blocks at short context. The fresh entry and exit sweeps measured gains of 0.021% and 0.005% for that control, below the 0.06% threshold. In the second region PDL passed a control sweep, reopening the search for three more rounds and another full control sweep. All four regions stopped under the [same rule](README.md#replay-the-joint-search). This establishes a plateau among tested candidates. Implemented instruction adapters, sampling and the two-finalist screen limit coverage.
+
+The final long-context sweep favored a fixed three-bit scan by 0.269% on three plain prefixes. Across all 13 cases it cost 0.993% and the worst median regression was 5.96%. Keeping the query packed gained 0.069% on plain prefixes and only 0.048% overall. Waiting for the dispatch choice before issuing 1, 2 or 4 MiB cost 0.150%, 0.274% and 0.617% respectively. The selected graph skips that hint. These figures use whole-decoder CUDA events, separately from the synchronized engine comparison.
+
+The [boundary replay](../../../tests/script/warp_qwen4_joint_replay.py) covered 70 steps each from 2,042, 65,530, 524,282 and 1,048,505. All 280 IDs matched full-logit argmax. All 69,529,600 bounds held. Single-step and batched runs reproduced recurrent state, history, position, activation and appended KV and index rows. Teacher forcing to each milestone reproduced its cached causal state and first prediction.
+
 ### Pipeline scheduling and per-token work
 
-The [search and prompt checks](../results/inst-qwen4-pipeline-h100.json.gz) tested 306 proposals in 28 rounds. The four region searches promoted eight changes. Reopening the longest region with rolling key reads and a transformed vocabulary scan added one promotion. Every pass stopped after three consecutive rounds without another confirmed improvement. The [replay procedure](README.md#replay-the-pipeline-search) describes the search budget and numerical checks.
+The earlier schedule reduced latency by 43.46% geometrically. Its smallest reduction was 40.035% with 1.4 µs of headroom. This table uses the earlier H100 and its original vLLM samples.
 
-The **plain** column uses the winner before testing alternative text endings. **Default** is the policy in the text demo after that test. Only the last region changes policy between columns. The headroom is 60% of the vLLM median minus the default median, in µs/token.
+The [search and prompt checks](../results/inst-qwen4-pipeline-h100.json.gz) tested 306 proposals in 28 rounds. The four region searches promoted eight changes. Reopening the longest region with rolling key reads and a transformed vocabulary scan added one promotion. The original search stopped after three failed rounds and recorded controls separately. The joint search above makes those controls eligible for promotion. The [replay procedure](README.md#replay-the-pipeline-search) describes the search budget and numerical checks.
 
-| Prompt tokens | Plain WF | Default WF | vLLM | Default reduction | Headroom (µs) |
+The **plain** column uses the winner before testing alternative text endings. **Pipeline** is the earlier policy after that test. Only the last region changes policy between columns. The headroom is 60% of the vLLM median minus the pipeline median, in µs/token.
+
+| Prompt tokens | Plain WF | Pipeline WF | vLLM | Pipeline reduction | Headroom (µs) |
 |---:|---:|---:|---:|---:|---:|
 | 16 | 1.99339 | 1.99708 | 3.79636 | 47.395% | 280.7 |
 | 256 | 2.00026 | 2.00106 | 3.80144 | 47.360% | 279.8 |
@@ -32,9 +75,9 @@ The **plain** column uses the winner before testing alternative text endings. **
 | 1,048,511 | 2.38061 | 2.38556 | 3.97827 | 40.035% | 1.4 |
 | **Geometric mean** | 2.16753 | 2.16853 | 3.83511 | **43.456%** | |
 
-The [default sweep](../results/inst-qwen4-pipeline-full-window-h100.json.gz) and [plain sweep](../results/inst-qwen4-plain-full-window-h100.json.gz) store the raw trials. For the default policy all nine combinations of engine samples cleared 40% at 13 lengths. At 1,048,511 tokens seven of nine cleared 40%, with reductions of 39.887–40.359%. Those combinations reuse the same three samples per engine. The plain winner reached 2.38061 ms there, with a 40.160% reduction and all nine combinations above 40%. These measurements sample the context range and do not bound the cost of every input or run.
+The [pipeline sweep](../results/inst-qwen4-pipeline-full-window-h100.json.gz) and [plain sweep](../results/inst-qwen4-plain-full-window-h100.json.gz) store the raw trials. For the pipeline policy all nine combinations of engine samples cleared 40% at 13 lengths. At 1,048,511 tokens seven of nine cleared 40%, with reductions of 39.887–40.359%. Those combinations reuse the same three samples per engine. The plain winner reached 2.38061 ms there, with a 40.160% reduction and all nine combinations above 40%. These measurements sample the context range and do not bound the cost of every input or run.
 
-On [five short texts](../results/inst-qwen4-pipeline-holdout-h100.json.gz) default WF took 1.98585 ms geometrically against 3.80105 ms for vLLM, a 47.76% reduction. The [plain control](../results/inst-qwen4-plain-holdout-h100.json.gz) took 1.98498 ms. Each WF variant matched the full-projection WF sequence on all 57 timed requests. WF and vLLM agreed on 2 of 42 complete sweep sequences and 3 of 15 short-text sequences. These are independent trajectories. The timing comparison does not establish quality equivalence.
+On [five short texts](../results/inst-qwen4-pipeline-holdout-h100.json.gz) pipeline WF took 1.98585 ms geometrically against 3.80105 ms for vLLM, a 47.76% reduction. The [plain control](../results/inst-qwen4-plain-holdout-h100.json.gz) took 1.98498 ms. Each WF variant matched the full-projection WF sequence on all 57 timed requests. WF and vLLM agreed on 2 of 42 complete sweep sequences and 3 of 15 short-text sequences. These are independent trajectories. The timing comparison does not establish quality equivalence.
 
 #### Why the demo uses the adaptive scan
 

@@ -14,10 +14,10 @@ FACTORY = Path(__file__).resolve().parents[3] / "experiments/warp_factory"
 sys.path.insert(0, str(FACTORY))
 from qwen4.cuda import flow_version
 from qwen4.runtime import MAX_CONTEXT, Decoder
-from qwen4.selection import install
+from qwen4.selection import install, resolve
 from qwen4.weights import load
 
-DEFAULT = FACTORY / "results/inst-qwen4-pipeline-h100.json.gz"
+DEFAULT = FACTORY / "results/inst-qwen4-joint-h100.json.gz"
 
 
 def read_report(path, model):
@@ -30,6 +30,7 @@ def read_report(path, model):
     backend = report.get("config", {}).get("backend")
     if backend is not None and backend != flow_version():
         raise ValueError("Emitter changed since policy qualification")
+    resolve(report)
     return report
 
 

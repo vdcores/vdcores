@@ -12,6 +12,7 @@ import torch
 from warp_qwen4_adaptive import control_plans, decide, variants
 from warp_qwen4_greedy import FACTORY, LENGTHS, name
 from warp_qwen4_greedy_check import REFERENCE, check_counters, checked, rejected
+from warp_qwen4_pipeline import best_control
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest
@@ -69,8 +70,20 @@ def decisions(state, starts, kind, cfg, points):
     last = starts
     stale = 0
     total = wins = 0
-    for i, r in enumerate(state["rounds"]):
-        assert stale < cfg["patience"] and kind(**r["incumbent"]) == last
+    for r in state["rounds"]:
+        assert kind(**r["incumbent"]) == last
+        if r.get("control"):
+            assert cfg["promote_controls"] and stale == cfg["patience"]
+            checked(r["confirmation"], points, cfg["confirm"])
+            counters(r["confirmation"], r["plans"])
+            plans = {k: kind(**v) for k, v in r["plans"].items()}
+            pick = best_control(r["confirmation"], plans, cfg["gain"])
+            assert plans["incumbent"] == last and pick and pick == r["promotion"]
+            last = plans[pick]
+            wins += 1
+            stale = 0
+            continue
+        assert stale < cfg["patience"]
         plans = r["plans"]
         keys = [k for k in plans if k not in r["rejected"]]
         for k in keys:
@@ -133,6 +146,15 @@ def archive(path, wall):
         assert controls["plans"]["incumbent"] == s["best"]
         checked(controls["rows"], points, cfg["confirm"])
         counters(controls["rows"], controls["plans"])
+        winner = best_control(
+            controls["rows"],
+            {k: pipeline.Placement(**v) for k, v in controls["plans"].items()},
+            cfg["gain"],
+        )
+        if cfg.get("promote_controls"):
+            assert winner is None, (i, winner)
+        elif winner:
+            print("Historical control passed outside the promotion loop", i, winner)
     if "adaptive" in r:
         a = r["adaptive"]
         init = adaptive.Placement(**r["validation"]["placements"][-1])

@@ -107,7 +107,7 @@ def engine_warp(args, report):
     from qwen4.cuda import flow_version
     from qwen4.prefix import Rewind, restore
     from qwen4.runtime import Decoder
-    from qwen4.selection import install
+    from qwen4.selection import install, resolve
     from qwen4.weights import load
 
     with gzip.open(args.policy, "rt") as f:
@@ -116,6 +116,7 @@ def engine_warp(args, report):
         raise ValueError("Checkpoint mismatch")
     if r.get("config", {}).get("backend", flow_version()) != flow_version():
         raise ValueError("Changed flow code since qualification")
+    resolve(r, plain=args.plain_winner)
     policy = r["validation"]["policy"]
     torch.set_num_threads(4)
     w = load(args.model)
@@ -275,11 +276,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--engine", choices=("vllm", "warp"), required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument(
-        "--policy",
-        type=Path,
-        default=FACTORY / "results/inst-qwen4-pipeline-h100.json.gz",
-    )
+    parser.add_argument("--policy", type=Path)
     parser.add_argument(
         "--lengths", nargs="+", type=int, default=[16, 256, 1024, 2048, 4096, 8192]
     )
@@ -299,6 +296,9 @@ if __name__ == "__main__":
     parser.add_argument("--ngram", type=int, default=0, choices=(0, 1, 2, 3, 5, 7))
     parser.add_argument("--cpu-offload", action="store_true")
     args = parser.parse_args()
+    if args.policy is None:
+        backend = "pipeline" if args.plain_winner else "joint"
+        args.policy = FACTORY / f"results/inst-qwen4-{backend}-h100.json.gz"
     if args.plain_winner and (args.engine != "warp" or args.ngram):
         parser.error("--plain-winner is for ordinary WarpFactory greedy decode")
     if (
