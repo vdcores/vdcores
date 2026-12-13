@@ -21,6 +21,22 @@ def collective(m, c):
     return None
 
 
+def joint(m, calls):
+    """The first result remains visible to later readers. Only the local edge is private."""
+    if len(calls) != 2:
+        return False
+    a, d = calls
+    return (
+        len(a.operands) == 3
+        and not a.s
+        and span.matches(m, a, "norm")
+        and collective(m, d) == "tree"
+        and a.operands[2].data_ptr() == d.operands[1].data_ptr()
+        and all(x.numel() == 8192 for x in a.operands)
+        and all(x in m.weights for x in m.actions["instructions"][d.first]["inputs"])
+    )
+
+
 def layouts(kind):
     if kind == "vector":
         for pack, split, advance in product((2, 1, 4, 8), (1, 2, 4, 8), (True, False)):
@@ -63,8 +79,34 @@ def emit_axes(model, calls, conf):
             raise ValueError("Paired rows need complete two-warp teams")
         args = "Args a0,Args act,Args side,unsigned *sync"
         flip, late, publish = (int(bool(conf[k])) for k in ("flip", "late", "publish"))
-        body = f"pair_rows<{w},{flip},{late},{publish}>(a0,act,side,sync);"
+        encoded = int(bool(conf.get("encoding")))
+        body = f"pair_rows<{w},{flip},{late},{publish},{encoded}>(a0,act,side,sync);"
         threads, blocks = 32 * w, ceil(273 / w) + 1024 // w
+    elif link == "joint":
+        if not joint(model, calls):
+            raise ValueError("Missing local reduction edge")
+        pack = conf["pack"]
+        parts = conf["parts"]
+        sync = conf["sync"]
+        fold = conf["fold"]
+        order = conf["order"]
+        interleave = int(bool(conf["interleave"]))
+        if (
+            pack not in (1, 2, 4)
+            or parts not in (1, 2, 4)
+            or pack * parts > 4
+            or sync not in range(4)
+            or fold not in range(3)
+            or order not in range(4)
+            or any(t.data_ptr() % (2 * pack) for t in a.operands)
+            or (sync & 2 and ((pack * parts < 4 and not interleave) or (parts > 1 and order & 1)))
+        ):
+            raise ValueError("Local readers cross a reduction team or incomplete tiles")
+        args = "Args a0,Args a1,unsigned *sync"
+        w = 32 // pack
+        gather, keep, advance = (int(bool(conf[k])) for k in ("gather", "keep", "advance"))
+        body = f"split_dot<{parts},{w},{gather},{order},{keep},{pack},{advance},{sync},{fold},{interleave}>(a1,a0);"
+        threads, blocks = 32 * w, calls[1].n // (4 // (pack * parts))
     elif len(calls) != 1 or link != collective(model, a):
         raise ValueError("Invalid reduction ports")
     elif link == "vector":

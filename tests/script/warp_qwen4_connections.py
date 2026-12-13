@@ -13,7 +13,7 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import axes, replica, span, stripe
+from qwen4 import axes, replica, span, stripe, tiling
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -349,6 +349,103 @@ def ablations(m, base, workers):
     return arms, parents
 
 
+def tile_controls(m, base, workers):
+    calls = skeleton(m, base)
+    sites = tiling.sites(m, calls)
+    joint = next(tiling.teams())
+    stream = next(tiling.columns(workers // 2))
+    arms, parents = {}, {}
+    # A local handoff also owns the former reader. Remove both old owners.
+    downstream = {str(calls[i + 1].first) for i, c in enumerate(calls) if str(c.first) in sites["joint"]}
+
+    def add(name, parent="incumbent", mask=None, **layouts):
+        flow = base["flow"].copy()
+        if "joint" in layouts:
+            for pc in downstream:
+                flow.pop(pc, None)
+        flow.update(tiling.bind(sites, **layouts))
+        arms[name] = dict(base, flow=flow)
+        if mask is not None:
+            arms[name]["mask_columns"] = mask
+        parents[name] = parent
+
+    add("joint", joint=joint)
+    for name, kwargs in [
+        ("cta", dict(sync=0)),
+        ("fold-group", dict(sync=1)),
+        ("load-group", dict(sync=2)),
+        ("linear", dict(interleave=False, sync=1)),
+        ("fold-xor", dict(fold=0)),
+        ("fold-half", dict(fold=2)),
+        ("late", dict(advance=False)),
+        ("wide", dict(pack=4)),
+        ("scalar", dict(pack=1)),
+        ("split", dict(parts=2)),
+        ("owner", dict(gather=False)),
+    ]:
+        add(name, "fold-group" if name == "linear" else "joint", joint=dict(joint, **kwargs))
+    add("columns", columns=stream)
+
+    def vary(name, parent="columns", **kwargs):
+        add(name, parent, columns=dict(stream, **kwargs))
+
+    vary("no-hint", prefetch=0)
+    vary("fine", prefetch=4096)
+    vary("stream", handoff=False)
+    vary("plain", "no-hint", handoff=False, prefetch=0)
+    vary("warp-private", rank=1)
+    vary("published", rank=0, publish=True)
+    vary("residual", "published", rank=0, publish=True, ahead=7)
+    vary("bf16", encoding=0)
+    vary("strided", encoding=1)
+    vary("broadcast", shuffle=False)
+    vary("serial", distribution=1)
+    vary("reverse", "serial", distribution=2)
+    vary("two", columns=2)
+    vary("neighbors", "two", columns=2, consecutive=True)
+    vary("gated", "two", columns=2, gated=True)
+    vary("four", "two", columns=4)
+    vary("cyclic", workers=workers)
+    for lanes, prefix in ((1, 0), (8, 0), (1, 1), (8, 1)):
+        vary(f"queue-{lanes}-{prefix}", "cyclic", workers=workers, lanes=lanes, prefix=prefix)
+    add("combined", "columns", joint=joint, columns=stream)
+    for columns in (1, 2, 4, 8, 16):
+        add(f"mask-{columns}", mask=columns)
+    add("all", "combined", joint=joint, columns=stream, mask=4)
+    add("mask-columns", "columns", columns=stream, mask=4)
+    return arms, parents
+
+
+def issuer_controls(m, base, workers):
+    """Separate launch width, fold placement, and hint coverage."""
+    sms = workers // 2
+    sites = list(tiling.followers(m, skeleton(m, base)))
+    arms, parents = {}, {}
+
+    def add(name, parent="incumbent", **options):
+        assignment = tiling.issue(sites, sms, **options)
+        arms[name] = dict(base, flow={**base["flow"], **assignment})
+        parents[name] = parent
+
+    add("half-grid", scope=0, transpose=False, chunk=0)
+    add("pair-sync", "half-grid", transpose=False, chunk=0)
+    add("lane-order", "pair-sync", chunk=0)
+    for route in ("odd", "even", "sm", "cta"):
+        add(route, "lane-order", route=route)
+        add(f"{route}-8", route, route=route, chunk=8192)
+        add(f"{route}-4", f"{route}-8", route=route, chunk=4096)
+        add(f"{route}-forward", route, route=route, late=False)
+        add(f"{route}-last", route, route=route, warp=15)
+    add("unpacked", "odd", physical=False)
+    add("cta-sync", "odd", scope=0)
+    add("group-4", "odd", scope=4)
+    add("linear-order", "odd", transpose=False)
+    add("late-read", "odd", stage=False)
+    add("narrow", "odd", warps=8)
+    add("wide", "odd", warps=32)
+    return arms, parents
+
+
 def coupled(base, workers):
     """Retime moves on the evolved schedule. Hold the neighboring regions fixed."""
     arms, parents = {}, {}
@@ -418,6 +515,56 @@ def isolate(base, target):
     return arms, dict.fromkeys(arms, "incumbent")
 
 
+def factor_restart(version, region):
+    """Separate changes to a repeated placement from changes to each input geometry."""
+    if "peers" not in version or not 0 <= region < len(version["states"]):
+        raise ValueError("Choose a region from a resumed search")
+    state = version["states"][region]
+    base = version["peers"][region]
+    post = state["rounds"][state["isolate_from"] :]
+    step = next((r for r in post if r.get("promotion")), None)
+    if step is None:
+        raise ValueError("No promotion after this region's restart")
+    target = step["candidates"][step["promotion"]][1]
+
+    def placements(options):
+        return {pc: (cfg.get("link"), cfg.get("length", 1)) for pc, cfg in options["flow"].items()}
+
+    if placements(base) != placements(target):
+        raise ValueError("Changed ownership cannot be separated at individual sites")
+
+    def groups(options):
+        out = {}
+        for k, v in options.items():
+            if k == "flow":
+                for pc, cfg in v.items():
+                    out.setdefault("site." + cfg.get("link", "direct"), {})[pc] = cfg
+            elif k == "tile_warps":
+                for shape, width in v.items():
+                    out["width." + shape] = width
+            else:
+                out.setdefault("options", {})[k] = v
+        return out
+
+    a, b = groups(base), groups(target)
+    if a.keys() != b.keys():
+        raise ValueError("Missing layout or width assignment")
+    axes = sorted(k for k in a if a[k] != b[k])
+    if not 1 <= len(axes) <= 6:
+        raise ValueError("Factor one to six simultaneous edits")
+    arms = {}
+    for n in range(1, len(axes) + 1):
+        for fields in combinations(axes, n):
+            merged = {k: b[k] if k in fields else v for k, v in a.items()}
+            flow = {pc: cfg for k, v in merged.items() if k.startswith("site.") for pc, cfg in v.items()}
+            options = dict(merged["options"], flow=flow)
+            if "tile_warps" in target:
+                options["tile_warps"] = {k[6:]: v for k, v in merged.items() if k.startswith("width.")}
+            arms["+".join(fields)] = options
+    assert options == target
+    return base, arms, dict.fromkeys(arms, "incumbent")
+
+
 def paired(rows, key, parent):
     result = {}
     for n, row in rows.items():
@@ -441,14 +588,23 @@ def run(args):
     # The same indexed parent covers the dense identity path and longest cache.
     # Disable early register issue for this matched comparison. Otherwise some
     # arms alone can fill their first register packet before dependency acquire.
-    base = dict(version["validation"]["policy"][-1][1], stage_in=False)
+    if args.factor_restart is None:
+        base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
-    if args.isolate:
+    if args.factor_restart is not None:
+        base, arms, parents = factor_restart(version, args.factor_restart)
+    elif args.isolate:
         base = version["peers"][-1]
         arms, parents = isolate(base, version["validation"]["policy"][-1][1])
     elif args.coupled:
         base = version["validation"]["policy"][-1][1]
         arms, parents = coupled(base, workers)
+    elif args.issuers:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = issuer_controls(m, base, workers)
+    elif args.tiles:
+        base = version["validation"]["policy"][-1][1]
+        arms, parents = tile_controls(m, base, workers)
     elif args.axes:
         base = version["validation"]["policy"][-1][1]
         arms, parents = ablations(m, base, workers)
@@ -492,7 +648,10 @@ def run(args):
     valid = prepare(m, {k: ("connection", v) for k, v in arms.items()}, trial)
     if valid.keys() != arms.keys():
         raise ValueError(f"Missing paired measurement {trial['rejected']}")
-    rows = evaluate(m, valid, snapshots, args.steps, args.repeats, args.seed, True, control=base)
+    dense = args.factor_restart is not None and max(args.points) + args.steps <= 2051
+    rows = evaluate(
+        m, valid, snapshots, args.steps, args.repeats, args.seed, True, control=base, dense=dense
+    )
     if m.flow_workspace.any():
         raise AssertionError("Nonzero counters after replay")
     paired_us = {}
@@ -505,6 +664,7 @@ def run(args):
         args.output,
         dict(
             backend=flow_version(),
+            **({"dense": dense} if args.factor_restart is not None else {}),
             checkpoint=checkpoint,
             parent=base,
             arms=arms,
@@ -523,6 +683,20 @@ if __name__ == "__main__":
     group = p.add_mutually_exclusive_group()
     group.add_argument(
         "--isolate", action="store_true", help="Separate field changes in the last region after restart"
+    )
+    group.add_argument(
+        "--tiles", action="store_true", help="Measure in-CTA handoffs, lane packets and issue edges"
+    )
+    group.add_argument(
+        "--issuers",
+        action="store_true",
+        help="Reprice subgroup barriers and cross-cut physical weight hints",
+    )
+    group.add_argument(
+        "--factor-restart",
+        type=int,
+        choices=range(4),
+        help="Factor the first promotion after a regional restart",
     )
     group.add_argument("--coupled", action="store_true", help="Retime interacting choices at a plateau")
     group.add_argument(

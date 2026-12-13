@@ -15,6 +15,7 @@ MAX_CONTEXT = 1 << 20
 DOMAIN = {
     "index_lanes": (0, 4, 8, 16, 32),
     "index_tiles": (132, 264, 528, 1056, 2112, 4224, 8448),
+    "mask_columns": (0, 1, 2, 4, 8, 16),
     "mask_tiles": (0, 1, 2, 4, 8, 16),
     "direct_groups": (0, 1024, 2048, 4096, 8192),
     "hist_tiles": (0, 32, 64, 132, 264, 512),
@@ -366,6 +367,7 @@ def compile_graph(model, options):
                 512 // (tiles or 1),
                 512,
                 x + ["position"] + y + ["index_work"],
+                n=o.get("mask_columns", 0),
                 s=o.get("direct_groups", 0),
                 lib=model.index_lib,
             )

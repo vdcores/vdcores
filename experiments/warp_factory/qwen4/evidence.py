@@ -1,6 +1,6 @@
 """Propose interacting edits from paired observations on the same instruction graph."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite, log2
 from statistics import median
 
@@ -83,16 +83,19 @@ class Edit:
     fields: dict
     replace: dict
     scope: frozenset
+    options: dict = field(default_factory=dict)
 
     def apply(self, plan):
         new = revise(plan["flow"], self.replace)
         for pc, delta in self.fields.items():
             new[pc] = revise(new[pc], delta)
-        return dict(plan, flow=new)
+        return dict(revise(plan, self.options), flow=new)
 
     def compatible(self, other):
         # Recutting an extent conflicts with any edit of its members.
         # Within unchanged ownership, independent fields may be combined.
+        if not self.options.keys().isdisjoint(other.options):
+            return False
         if self.scope.isdisjoint(other.scope):
             return True
         if self.replace or other.replace:
@@ -103,15 +106,22 @@ class Edit:
         )
 
 
-def edits(calls, current, source, trials, points):
+def edits(calls, plan, source, trials, points):
     """Close assignment changes on either side of a cut; smaller edits retain unrelated fields."""
+    current = plan["flow"]
     live = components(calls, current)
     if live.keys() != components(source, {}).keys():
         return
     for gain, before, after, better in pairs(trials, points):
-        # This operator changes local assignments only. Global launch switches
-        # remain candidates of the independent exchange/placement operators.
-        if changes(before, after).keys() - {"flow"}:
+        # A private ballot layout is independent of the global launch graph.
+        # Transfer isolated evidence only on live index edges. The combined
+        # candidate still has to win a replay in the destination region.
+        delta = changes(before, after)
+        if delta.keys() == {"mask_columns"} and plan.get("index_lanes"):
+            threshold = max(512, plan.get("direct_groups", 0))
+            if max(points) // 4 > threshold and plan.get("mask_columns", 0) == before.get("mask_columns", 0):
+                yield Edit(gain, {}, {}, frozenset(), delta)
+        if delta.keys() - {"flow"}:
             continue
         a, b = before["flow"], after["flow"]
         roots = changes(a, b)
@@ -187,7 +197,38 @@ def focus(calls, old, proposal, profile):
         return proposal
     groups.sort(key=lambda pair: -pair[0])
     chosen = {str(pc) for _, extent in groups[: len(groups) // 2] for pc in extent}
-    return dict(old, flow=revise(a, {k: b.get(k, ABSENT) for k in chosen}))
+    return dict(proposal, flow=revise(a, {k: b.get(k, ABSENT) for k in chosen}))
+
+
+def focus_loads(calls, old, proposal, profile):
+    """On restart, untie identical issuers that feed different physical load shapes."""
+    original, trial = old["flow"], proposal["flow"]
+    targets = {c.first: c for c in calls}
+    groups = {}
+    for pc, new in changes(original, trial).items():
+        prev = original.get(pc, {})
+        if new is ABSENT or prev.get("link") != "contract" or new.get("link") != "contract":
+            continue
+        hint = new.get("hint") or prev.get("hint")
+        if not hint or hint["pc"] not in targets:
+            continue
+        dst = targets[hint["pc"]]
+        if not dst.operands:
+            continue
+        target = str(dst.first)
+        signature = (tuple(dst.operands[0].shape), bool(original.get(target, {}).get("packet")))
+        groups.setdefault(signature, []).append((pc, target))
+    if len(groups) < 2:
+        return
+
+    def weight(sites):
+        return median(
+            sum(row["cost"].get(src, 0) + row["cost"].get(dst, 0) for src, dst in sites)
+            for row in profile["rows"].values()
+        )
+
+    for sites in sorted(groups.values(), key=weight, reverse=True):
+        yield dict(old, flow={**original, **{k: trial[k] for k, _ in sites}})
 
 
 def propose(calls, state, sources, points, budget):
@@ -197,7 +238,7 @@ def propose(calls, state, sources, points, budget):
     old = state["best"]
     unique = {}
     for source, trials in sources:
-        for move in edits(calls, old["flow"], source, trials, points):
+        for move in edits(calls, old, source, trials, points):
             key = digest(move.apply(old))[:16]
             if key not in unique or unique[key].weight < move.weight:
                 unique[key] = move
@@ -213,7 +254,13 @@ def propose(calls, state, sources, points, budget):
                 plan = candidate.apply(plan)
         moves = [("paired-join", plan), ("paired", start.apply(old))]
         if "isolate_from" in state:
-            moves.insert(0, ("paired-focus", focus(calls, old, plan, state["profiles"][-1])))
+            profile = state["profiles"][-1]
+            moves.insert(0, ("paired-focus", focus(calls, old, plan, profile)))
+            # Leave capacity for the full measured layout and other search operators.
+            for item in focus_loads(calls, old, plan, profile):
+                if digest(item)[:16] not in seen:
+                    moves.insert(0, ("paired-shape", item))
+                    break
         for kind, x in moves:
             key = digest(x)[:16]
             if key not in seen:

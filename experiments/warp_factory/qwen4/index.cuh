@@ -3,7 +3,9 @@
 // Keep the exact threshold and order of ties in the final pass.
 #include <cuda/atomic>
 
-D int coarse(U u) { return max(0, min(511, int(u >> 18) - 119 * 32)); }
+D int coarse(U u) {
+    return max(0, min(511, int(u >> 18) - 119 * 32));
+}
 D int inclusive(int x) {
 #pragma unroll
     for (int i = 1; i < 32; i *= 2) {
@@ -109,12 +111,19 @@ KERNEL(index32) {
         issue_scores<32>(a);
 }
 
-D int block_prefix(int v) {
+template <bool Redux = false> D int block_prefix(int v) {
     __shared__ int totals[16];
     int x = inclusive(v);
     if (lane == 31)
         totals[warp] = x;
     __syncthreads();
+    if constexpr (Redux) {
+        // Each warp needs just the sum of earlier warps, not the
+        // inclusive scan of every warp total.
+        int shift = __reduce_add_sync(~0u, lane < warp ? totals[lane] : 0);
+        __syncthreads();
+        return x + shift;
+    }
     int t = inclusive(lane < 16 ? totals[lane] : 0);
     int prior = __shfl_sync(~0u, t, max(0, warp - 1));
     __syncthreads();
@@ -250,7 +259,7 @@ template <int Items, int Batch> D void select_short(Args a, int n) {
 
 // Batch consecutive mask tiles per CTA. Keep the logical mask layout
 // unchanged for the last arrival, including a partially populated CTA.
-template <int Batch> D void select_tiles(Args a) {
+template <int Batch, bool Redux> D void select_masks(Args a) {
     constexpr int Tiles = Batch ? Batch : 1;
     int n = (*a.get<int>(1) + 1) / 4;
     int blocks = (n + 511) / 512;
@@ -270,6 +279,14 @@ template <int Batch> D void select_tiles(Args a) {
         }
         return;
     }
+    // Transpose a linear array of warp ballots. Use all 512 readers
+    // when the full grid is live, even across a region boundary.
+    int shift = Redux && blocks <= 32 * a.n ? __ffs(a.n) - 1 : 4;
+    int columns = 1 << shift;
+    auto slot = [=](int w, int block) {
+        int r = block * 16 + w;
+        return 1024 + 512 * (r & (columns - 1)) + (r >> shift);
+    };
     auto scratch = a.get<int>(3);
     auto score = a.get<U>(0);
     U cached[Tiles];
@@ -281,7 +298,7 @@ template <int Batch> D void select_tiles(Args a) {
         }
     }
     int c = scratch[511 - tid];
-    int s = block_prefix(c);
+    int s = block_prefix<Redux>(c);
     __shared__ int cut, missing;
     if (s >= 512 && s - c < 512) {
         cut = 511 - tid;
@@ -295,13 +312,13 @@ template <int Batch> D void select_tiles(Args a) {
             int block = cta * Tiles + j;
             U mask = __ballot_sync(~0u, block * 512 + tid < n && cached[j] >= limit);
             if (!lane && block < blocks)
-                scratch[1024 + warp * 512 + block] = mask;
+                scratch[slot(warp, block)] = mask;
         }
     } else {
         int i = cta * 512 + tid;
         U mask = __ballot_sync(~0u, i < n && coarse(score[i]) >= cut);
         if (!lane)
-            scratch[1024 + warp * 512 + cta] = mask;
+            scratch[slot(warp, cta)] = mask;
     }
     __shared__ int last;
     __syncthreads();
@@ -319,10 +336,10 @@ template <int Batch> D void select_tiles(Args a) {
     int hits = 0;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
-        masks[j] = tid < blocks ? U(scratch[1024 + j * 512 + tid]) : 0;
+        masks[j] = j < columns && tid * columns + j < blocks * 16 ? U(scratch[1024 + j * 512 + tid]) : 0;
         hits += __popc(masks[j]);
     }
-    int end = block_prefix(hits);
+    int end = block_prefix<Redux>(hits);
     __shared__ int len, position;
     __shared__ int ids[1024], chosen[512];
     __shared__ U keys[1024];
@@ -341,7 +358,7 @@ template <int Batch> D void select_tiles(Args a) {
         for (int j = 0; j < 16; ++j) {
             U bits = masks[j];
             while (bits) {
-                ids[dst++] = tid * 512 + 32 * j + __ffs(bits) - 1;
+                ids[dst++] = (tid * columns + j) * 32 + __ffs(bits) - 1;
                 bits &= bits - 1;
             }
         }
@@ -377,7 +394,7 @@ template <int Batch> D void select_tiles(Args a) {
                     atomicAdd(chosen + ((val[j] >> shift) & 511), 1);
             __syncthreads();
             int v = chosen[511 - tid];
-            int rank = block_prefix(v);
+            int rank = block_prefix<Redux>(v);
             bool pick = rank >= missing && rank - v < missing;
             __syncthreads();
             if (pick) {
@@ -390,7 +407,7 @@ template <int Batch> D void select_tiles(Args a) {
         __shared__ int count;
         for (int j = 0; j < 2; j++) {
             int v = val[j] > key ? 1 : val[j] == key ? 65536 : 0;
-            int rank = block_prefix(v);
+            int rank = block_prefix<Redux>(v);
             if (!j && tid == 511)
                 count = rank;
             __syncthreads();
@@ -411,12 +428,30 @@ template <int Batch> D void select_tiles(Args a) {
     a.get<int>(2)[tid] = ids[chosen[tid]];
 }
 
-KERNEL(select_live) { select_tiles<0>(a); }
-KERNEL(select_live1) { select_tiles<1>(a); }
-KERNEL(select_live2) { select_tiles<2>(a); }
-KERNEL(select_live4) { select_tiles<4>(a); }
-KERNEL(select_live8) { select_tiles<8>(a); }
-KERNEL(select_live16) { select_tiles<16>(a); }
+template <int Batch> D void select_tiles(Args a) {
+    if (a.n)
+        select_masks<Batch, true>(a);
+    else
+        select_masks<Batch, false>(a);
+}
+KERNEL(select_live) {
+    select_tiles<0>(a);
+}
+KERNEL(select_live1) {
+    select_tiles<1>(a);
+}
+KERNEL(select_live2) {
+    select_tiles<2>(a);
+}
+KERNEL(select_live4) {
+    select_tiles<4>(a);
+}
+KERNEL(select_live8) {
+    select_tiles<8>(a);
+}
+KERNEL(select_live16) {
+    select_tiles<16>(a);
+}
 
 KERNEL(histogram) {
     int n = (*a.get<int>(1) + 1) / 4;

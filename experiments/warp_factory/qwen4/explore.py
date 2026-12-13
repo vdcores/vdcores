@@ -13,7 +13,7 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import axes, replica, span, stripe
+from . import axes, replica, span, stripe, tiling
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -127,6 +127,10 @@ def choices(m, options, profile):
 
     sms = profile["sms"]
     yield from rebind(m, options, calls, costs, sms)
+    for layout in tiling.issuer_plans(m, calls, sms):
+        yield change("issue", layout)
+    for kind, changes, patch in tiling.proposals(m, calls, sms, max(map(int, profile["rows"]))):
+        yield change(kind, changes, patch)
     for kind, changes in axes.proposals(m, calls, existing, sms):
         yield change(kind, changes)
     # New assignments are built from the split ports even when the incumbent
@@ -480,6 +484,9 @@ def choices(m, options, profile):
         live = max(int(n) for n in profile["rows"]) // 4
         if live > 512 and options.get("index_lanes"):
             tiles = (live + 511) // 512
+            for n in DOMAIN["mask_columns"]:
+                if n != options.get("mask_columns", 0):
+                    yield field("scan-columns", dict(mask_columns=n), score)
             for batch in sorted(
                 DOMAIN["mask_tiles"], key=lambda n: abs(tiles / max(1, n) - sms) if n else float("inf")
             ):

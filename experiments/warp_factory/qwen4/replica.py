@@ -90,7 +90,7 @@ def layouts(kind, sms):
                 yield dict(link=kind, warps=w, fold=v, stage=stage)
 
 
-def emit(model, calls, conf):
+def emit(model, calls, conf, hint=""):
     w = conf["warps"]
     if type(w) is not int or not 1 <= w <= 32:
         raise ValueError("Invalid warp count")
@@ -114,7 +114,17 @@ def emit(model, calls, conf):
     v = conf["fold"]
     if len(calls) != 1 or not contract(model, calls[0]) or v not in (1, 2, 4) or w * v % 4 or 8192 % (w * v):
         raise ValueError("Incomplete lane teams")
-    body = f"squeeze<{w},{v},{int(conf['stage'])}>(a0);"
+    scope = conf.get("scope", 0)
+    transpose = int(bool(conf.get("transpose")))
+    if (
+        type(scope) is not int
+        or scope
+        and (scope < 1 or w % scope or scope * v % 4 or w // scope > 16 or v == 4)
+    ):
+        raise ValueError("A barrier group splits a fold or exhausts named barriers")
+    if transpose and v != 2:
+        raise ValueError("The two row axes must both have extent two")
+    body = hint + f"squeeze<{w},{v},{int(conf['stage'])},{scope},{transpose}>(a0);"
     return "__global__ void ENTRY(Args a0,unsigned*sync){" + body + "}", 32 * w, 8192 // (w * v)
 
 

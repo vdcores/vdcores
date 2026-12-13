@@ -13,7 +13,7 @@ template <int N, int W> D void branch_tail(Args a, B *sh) {
 // (one warp each), all eight contributors and J output tiles per CTA.
 // The two folds and their BF16 rounding points retain SSA order.
 template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0, bool Rebuild = false,
-          int Ahead = 0, bool Route = false>
+          int Ahead = 0, bool Route = false, int Encoding = 0, bool Gated = false>
 D void reduce_experts(Args a, Args out_args) {
     static_assert(8 * W * J <= 32);
     start(out_args);
@@ -25,7 +25,7 @@ D void reduce_experts(Args a, Args out_args) {
     __shared__ B sh[16];
     if constexpr (N < 16 && Moment == 0)
         branch_tail<N, W>(a, sh);
-    int expert = row_owner<Route>(a, e);
+    int expert = row_owner<Route, Encoding>(a, e);
     auto w = a.get<uint4>(0) + (expert * 128 + tile) * 512;
     auto scale = a.get<float>(1) + (expert * 16 + tile / 8) * 4;
     auto x = a.get<unsigned>(2) + e * 128;
@@ -80,7 +80,7 @@ D void reduce_experts(Args a, Args out_args) {
         if constexpr (Rebuild) {
             static_assert(Early == 2 && J == 1);
             float f;
-            U word = rebuild_group(a.get(8) + 1024 * e + 128 * g + 4 * lane, f);
+            U word = rebuild_group<Gated>(a.get(8) + 1024 * e + 128 * g + 4 * lane, f);
             WarpDot dot;
 #pragma unroll
             for (int r = 0; r < 4; r++) {
@@ -252,8 +252,8 @@ template <int W, bool Early, bool Advance, bool Reverse> D void conv_packets(Arg
         if constexpr (!Advance) {
 #pragma unroll
             for (int k = 0; k < 3; k++)
-                t[j] +=
-                    float(reinterpret_cast<B *>(&u[k])[j]) * float(reinterpret_cast<B *>(coeff)[j * 4 + k]);
+                t[j] += float(reinterpret_cast<B *>(&u[k])[j]) *
+                        float(reinterpret_cast<B *>(coeff)[j * 4 + k]);
         }
         t[j] += float(reinterpret_cast<B *>(&v)[j]) * float(reinterpret_cast<B *>(coeff)[j * 4 + 3]);
         y[j] = b(silu(b(t[j])));

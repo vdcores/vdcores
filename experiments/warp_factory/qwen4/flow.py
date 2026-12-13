@@ -267,6 +267,15 @@ def build(programs):
         _MODULES[src] = (module, get())
 
 
+def encoded(model, w, band):
+    if not hasattr(model, "packets"):
+        model.packets = {}
+    key = (w.data_ptr(), band)
+    if key not in model.packets:
+        model.packets[key] = packets.encode(w, band)
+    return model.packets[key]
+
+
 def lower(model, calls, conf, prepare, operand=None):
     link = conf.get("link", "none")
     phases = resolve(model, calls, conf)
@@ -278,7 +287,7 @@ def lower(model, calls, conf, prepare, operand=None):
         size = operand.numel() * operand.element_size()
         size = min(size, hp.get("bytes", size)) // 16 * 16
         w = hp.get("warp", 0)
-        if w >= phases[0].warps or len(calls[0].operands) > 11:
+        if w >= (conf["warps"] if link == "contract" else phases[0].warps) or len(calls[0].operands) > 11:
             raise ValueError("Missing issuer")
         hint = prefetch(
             "a0.get(11)",
@@ -318,11 +327,13 @@ def lower(model, calls, conf, prepare, operand=None):
         emit_layout = span.emit if link in ("local", "history", "interleave") else stripe.emit
         src, threads, shape_blocks = emit_layout(model, calls, conf, hint)
     elif link in ("replica", "contract", "ranges"):
-        if hint or any(p.quantum or p.fragment for p in phases):
+        if (hint and link != "contract") or any(p.quantum or p.fragment for p in phases):
             raise ValueError("Conflicting job ownership")
-        adapter = replica.ranges if link == "ranges" else replica.emit
-        src, threads, shape_blocks = adapter(model, calls, conf)
-    elif link in ("tree", "vector", "pair_rows"):
+        if link == "ranges":
+            src, threads, shape_blocks = replica.ranges(model, calls, conf)
+        else:
+            src, threads, shape_blocks = replica.emit(model, calls, conf, hint)
+    elif link in ("tree", "vector", "pair_rows", "joint"):
         from .axes import emit_axes
 
         if hint or any(p.quantum or p.fragment for p in phases):
@@ -451,15 +462,9 @@ def lower(model, calls, conf, prepare, operand=None):
         Args((C.c_void_p * 12)(*(t.data_ptr() for t in c.operands)), c.n, 0, c.s, c.flags) for c in calls
     ]
     if conf.get("packet") or (link == "ranges" and replica.ports(model, calls[0])[0] == "packet"):
-        if not hasattr(model, "packets"):
-            model.packets = {}
         for call, arg in zip(calls, args, strict=True):
-            w = call.operands[0]
-            band = conf.get("band", 108)
-            cache_key = (w.data_ptr(), band)
-            if cache_key not in model.packets:
-                model.packets[cache_key] = packets.encode(w, band)
-            arg.p[9], arg.p[10] = [v.data_ptr() for v in model.packets[cache_key]]
+            payload = encoded(model, call.operands[0], conf.get("band", 108))
+            arg.p[9], arg.p[10] = [v.data_ptr() for v in payload]
     if operand is not None:
         args[0].p[11] = operand.data_ptr()
     params = (C.c_void_p * (1 + len(calls)))(*(C.addressof(a) for a in [*args, counter]))
@@ -487,7 +492,7 @@ def early_inputs(c, conf=None):
         return (0, 1, 4)
     if c.name.startswith("window"):
         return (3, 7)
-    if c.name == "rms_stage" or (conf and conf.get("link") == "vector"):
+    if c.name == "rms_stage" or (conf and conf.get("link") in ("vector", "joint")):
         return (1,)
     return (0,)
 
@@ -548,6 +553,14 @@ def compose(model, options, flow, prepare=None):
                 if len(op["inputs"]) != 1 or op["inputs"][0] not in model.weights:
                     raise ValueError("A hint needs an immutable operand")
                 operand = model.weights[op["inputs"][0]]
+                consumer = flow.get(str(target), {})
+                if conf["hint"].get("physical") and consumer.get("packet"):
+                    # The consumer sees the encoded buffer. Bound the issue by
+                    # its physical size even before the allocation exists.
+                    if prepare is not None:
+                        operand = torch.empty((operand.numel() // 32, 12), device="meta", dtype=torch.int)
+                    else:
+                        operand = encoded(model, operand, consumer.get("band", 108))[0]
             if conf.get("link") == "ready":
                 from .ready import weave
 

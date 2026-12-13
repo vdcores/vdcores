@@ -188,6 +188,7 @@ def flow_version():
             "replica.cuh",
             "axes.cuh",
             "axes.py",
+            "tiling.py",
             "stripe.py",
             "stripe.cuh",
             "program.py",

@@ -7,14 +7,22 @@ from random import Random
 
 import torch
 from warp_qwen4_check import FACTORY, shapes
-from warp_qwen4_connections import ablations, coupled, interactions, paired
+from warp_qwen4_connections import (
+    ablations,
+    coupled,
+    factor_restart,
+    interactions,
+    issuer_controls,
+    paired,
+    tile_controls,
+)
 from warp_qwen4_connections import isolate as isolate_fields
 from warp_qwen4_exposure import costs as exposure_costs
 from warp_qwen4_signals import deltas
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest
-from qwen4 import axes, evidence, replica, span, stripe
+from qwen4 import axes, evidence, replica, span, stripe, tiling
 from qwen4.compare import compare
 from qwen4.converge import confirmed
 from qwen4.cuda import InfeasiblePlacement, Library, flow_version
@@ -149,6 +157,35 @@ def check_replication():
     m.uses[value].add(99999)
     assert not replica.private(m, [a, d])
     assert sum(replica.contract(m, c) for c in anon) == 81
+    sites = list(tiling.followers(m, anon))
+    assert len(sites) == 81
+    plan = tiling.issue(sites, 132)
+    where = next(i for i, c in enumerate(calls) if str(c.first) in plan)
+    cfg = plan[str(calls[where].first)]
+    assert cfg["hint"]["pc"] == calls[where + 1].first
+    assert cfg["hint"]["physical"]
+    changed = tiling.issue(sites, 132, route="even")
+    hot = next(pc for pc, target in sites if m.actions["instructions"][target]["inputs"][0] == "0.in")
+    profile = dict(rows={"16": dict(cost={hot: 10})})
+    options = list(evidence.focus_loads(calls, dict(flow=plan), dict(flow=changed), profile))
+    # Isolate the hot shape first, without moving its siblings.
+    assert len(options) > 1 and options[0]["flow"][hot]["hint"]["route"] == "even"
+    assert any(x["hint"]["route"] == "odd" for x in options[0]["flow"].values())
+    assert all(sum(opt["flow"][pc] != plan[pc] for opt in options) == 1 for pc, _ in sites)
+    # Distinguish two identical input shapes that use different codecs.
+    raw = dict(plan)
+    raw[str(plan[hot]["hint"]["pc"])] = dict(packet=True)
+    options = list(evidence.focus_loads(calls, dict(flow=raw), dict(flow={**raw, **changed}), profile))
+    assert set(evidence.changes(raw, options[0]["flow"])) == {hot}
+    for patch in (dict(scope=1), dict(scope=6), dict(scope=32), dict(fold=4), dict(scope=-1)):
+        try:
+            replica.emit(m, [calls[where]], dict(cfg, **patch))
+        except ValueError:
+            continue
+        raise AssertionError("Invalid team placement accepted")
+    weight = m.actions["instructions"][calls[where + 1].first]["inputs"][0]
+    m.weights.pop(weight)
+    assert (str(calls[where].first), calls[where + 1].first) not in tiling.followers(m, anon)
     assignments = list(replica.layouts("replica", 132))
     assert any(0 < p["offset"] < p["warps"] for p in assignments)
     for p in assignments:
@@ -176,6 +213,22 @@ def check_replication():
         except ValueError:
             continue
         raise AssertionError("Invalid pair or missing publication")
+    packet = dict(next(tiling.columns(132)), prefetch=0, encoding=0)
+    stripe.rank_partition(m, group, packet, set())
+    for patch in (
+        dict(columns=3),
+        dict(gated=True),
+        dict(columns=2, consecutive=True, gated=True),
+        dict(encoding=2),
+        dict(prefetch=4096),
+        dict(front=4),
+        dict(columns=0),
+    ):
+        try:
+            stripe.rank_partition(m, group, dict(packet, **patch), set())
+        except ValueError:
+            continue
+        raise AssertionError("Invalid packet or private slot accepted")
     m.readers[group[0].end - 1].add(99999)
     try:
         stripe.rank_partition(m, group, joint, set())
@@ -372,6 +425,18 @@ def check_fp8(lib, stream):
                     ahead=7 if publish else 5,
                 )
             )
+    m.weights = {m.actions["instructions"][a.extra[0][0]]["inputs"][0]: a.operands[6]}
+    packet = next(tiling.columns(132))
+    for edit in (
+        {},
+        dict(columns=2, gated=True),
+        dict(columns=4, consecutive=True, shuffle=False),
+        dict(rank=0, publish=True, ahead=7),
+        dict(rank=1, encoding=1, handoff=False),
+        dict(workers=137, lanes=8, prefix=1, chunk=2),
+        dict(encoding=0, distribution=2),
+    ):
+        configs.append(dict(packet, **edit))
     programs = set()
     for cfg in configs:
         stripe.rank_partition(m, group, cfg, programs)
@@ -399,7 +464,7 @@ def check_fp8(lib, stream):
 
 def check_axes(lib, stream):
     m, _ = span_cases()
-    calls = compile_graph(m, dict(fold_low=True, down_split=8))
+    calls = compile_graph(m, dict(fold_low=True, down_split=8, mix_local=True))
     m.lib = lib
     for kind in ("vector", "tree"):
         c = next(t for t in calls if axes.collective(m, t) == kind)
@@ -421,6 +486,67 @@ def check_axes(lib, stream):
                 continue
             op.invoke(stream)
             assert torch.equal(ports[-1], reference), cfg
+
+    # Keep a visible copy of the first result even for the private edge.
+    a, d = calls[1:3]
+    x, g, n, w, y = (
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        for shape in (8192, 8192, 8192, (d.n, 8192), d.n)
+    )
+    a = replace(a, operands=(x, g, n), flags=0)
+    d = replace(d, operands=(w, n, y), flags=0)
+    m.weights = {m.actions["instructions"][d.first]["inputs"][0]: w}
+    for c in (a, d):
+        lib.bind(c.name, c.grid, c.threads, *c.operands, n=c.n, s=c.s)(stream)
+    want = (n.clone(), y.clone())
+    seed = next(tiling.teams())
+    configs = [dict(seed, sync=sync, fold=fold) for sync in range(4) for fold in range(3)]
+    configs.extend(
+        dict(seed, **patch)
+        for patch in (
+            dict(parts=2),
+            dict(pack=4),
+            dict(pack=1),
+            dict(parts=2, pack=1, order=2),
+            dict(interleave=False, sync=1, advance=False),
+        )
+    )
+    programs = set()
+    for cfg in configs:
+        lower(m, [a, d], cfg, programs)
+    build(programs)
+    for cfg in configs:
+        n.fill_(torch.nan)
+        y.fill_(torch.nan)
+        try:
+            op = lower(m, [a, d], cfg, None)
+        except InfeasiblePlacement:
+            assert cfg["pack"] == 1
+            continue
+        op.invoke(stream)
+        assert torch.equal(n, want[0]) and torch.equal(y, want[1]), cfg
+
+    mix = next(c for c in calls if replica.contract(m, c))
+    ports = tuple(
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16) for shape in ((8192, 256), 260, 8192, 2048)
+    )
+    mix = replace(mix, operands=ports, flags=0)
+    lib.bind(mix.name, mix.grid, mix.threads, *ports, n=mix.n, s=mix.s)(stream)
+    reference = ports[-1].clone()
+    configs = [
+        dict(link="contract", warps=w, scope=t, fold=2, transpose=flip, stage=t != 0)
+        for w in (8, 16, 32)
+        for t in (0, 2, 4, 8)
+        for flip in (True, False)
+    ]
+    programs = set()
+    for cfg in configs:
+        lower(m, [mix], cfg, programs)
+    build(programs)
+    for cfg in configs:
+        ports[-1].fill_(torch.nan)
+        lower(m, [mix], cfg, None).invoke(stream)
+        assert torch.equal(ports[-1], reference), cfg
 
 
 def check_history(lib, stream):
@@ -573,6 +699,12 @@ def check_evidence(calls):
     state["seen"] = list(proposed)
     assert not set(proposed) & evidence.propose(calls, state, [(calls, trials)], [16], 4).keys()
     assert base["7"] == {"warps": 2, "late": 1}
+    indexed = dict(best=dict(flow=base, index_lanes=4, direct_groups=8192), seen=[])
+    layout = dict(trials, arms={k: dict(flow=base, mask_columns=2**i) for i, k in enumerate(arms)})
+    assert not evidence.propose(calls, indexed, [(calls, layout)], [16], 5)
+    layout["rows"] = {"131072": trials["rows"]["16"]}
+    proposals = evidence.propose(calls, indexed, [(calls, layout)], [131072], 5)
+    assert {p["mask_columns"] for _, p in proposals.values()} == {1, 2, 4}
     # Split a separately bound operand, leaving only the last action compatible.
     split = [Call("anon", None, 1, 32, i, i + 1) for i in range(8)]
     state = dict(best=dict(flow={"7": base["7"]}), seen=[])
@@ -588,6 +720,25 @@ def cpu():
 
     check_spans()
     check_replication()
+    m, _ = span_cases()
+    m.buf.default_factory = lambda: torch.empty(8192, dtype=torch.bfloat16)
+    for key in ("normed", "h", "0.attn.gamma"):
+        m.buf.pop(key, None)
+    a, d = compile_graph(m, dict(fold_low=True, down_split=8, mix_local=True))[1:3]
+    name = m.actions["instructions"][d.first]["inputs"][0]
+    m.weights = {name: d.operands[0]}
+    assert axes.joint(m, [replace(c, name="anon", grid=13, threads=32) for c in (a, d)])
+    assert axes.joint(m, [a, d])
+    assert not axes.joint(m, [a, replace(d, operands=(d.operands[0], torch.empty(8192), d.operands[2]))])
+    for cfg in tiling.teams():
+        _, threads, blocks = axes.emit_axes(m, [a, d], cfg)
+        assert threads * blocks == d.n * 256 * cfg["parts"]
+    for patch in (dict(interleave=False), dict(parts=2, order=1), dict(pack=4, parts=2)):
+        try:
+            axes.emit_axes(m, [a, d], dict(next(tiling.teams()), **patch))
+        except ValueError:
+            continue
+        raise AssertionError("Read across an unsynchronized team")
 
     # 111 registers per thread on the four-position shared projection
     # leave no slot at 21 warps. Keep every lane of a collective together.
@@ -707,10 +858,12 @@ def audit_archive():
     radix = read(path / "inst-qwen4-radix-h100.json.gz")
     replicas = read(path / "inst-qwen4-replicas-h100.json.gz")
     wave = read(path / "inst-qwen4-wave-h100.json.gz")
+    fuse = read(path / "inst-qwen4-fuse-h100.json.gz")
+    tiles = read(path / "inst-qwen4-tile-search-h100.json.gz")
     # Exercise the full generator from unassigned ports. A prior partition
     # must not be needed to rediscover a combination or its competitors.
     model = shapes(2052)
-    model.buf.default_factory = lambda: torch.empty(1)
+    model.buf.default_factory = lambda: torch.empty(8192, dtype=torch.bfloat16)
     model.regions_by_pc = {r.first: r for r in model.regions}
     model.weights = {r.reads[0]: model.buf[r.reads[0]] for r in model.regions if r.kind == "mv"}
     model.index_lib = model.lib
@@ -720,6 +873,7 @@ def audit_archive():
     families = {move.kind for move in choices(model, fresh, profile)}
     assert {"replica", "contract", "parallel", "rebuild", "ranks", "partition"} <= families
     assert {"ticket", "atomic", "grid", "pdl", "stripe-queue", "carry_signal"} <= families
+    assert {"joint", "columns", "tile-search", "issue"} <= families
     assert replicas["config"]["probe"] == "ranks"
     assert replicas["config"]["backend"] == wave["config"]["backend"]
     costs = read(path / "inst-qwen4-interactions-h100.json.gz")
@@ -732,27 +886,44 @@ def audit_archive():
     costs = read(path / "inst-qwen4-axes-h100.json.gz")
     arms, refs = ablations(model, costs["parent"], 264)
     assert costs["arms"] == arms and all(costs["paired"][k]["parent"] == ref for k, ref in refs.items())
-    assert search["config"]["trials"] == [digest(costs)]
-    assert search["config"]["probe"] == "axes"
+    assert fuse["config"]["trials"] == [digest(costs)]
+    assert fuse["config"]["probe"] == "axes"
     costs = read(path / "inst-qwen4-coupled-h100.json.gz")
     arms, refs = coupled(costs["parent"], 264)
     assert costs["arms"] == arms and all(costs["paired"][k]["parent"] == ref for k, ref in refs.items())
-    report = read(path / "inst-qwen4-exposure-h100.json.gz")
-    assert report["policy"] == digest(search["validation"]["policy"])
-    assert report["checkpoint"] == search["checkpoint"] and report["backend"] == flow_version()
-    for n, row in report["profiles"].items():
-        j = next(j for j, g in enumerate(search["config"]["groups"]) if int(n) in g)
-        for key, policy in [("parent", search["initial"][j]), ("chosen", search["states"][j]["best"])]:
-            assert row[key]["cost"] == exposure_costs(row[key]["samples"], policy)
+    costs = read(path / "inst-qwen4-tiles-h100.json.gz")
+    arms, refs = tile_controls(model, costs["parent"], 264)
+    assert costs["arms"] == arms and all(costs["paired"][k]["parent"] == ref for k, ref in refs.items())
+    assert tiles["config"]["trials"] == [digest(costs)]
+    assert tiles["config"]["probe"] == "tile-search"
+    costs = read(path / "inst-qwen4-issuers-h100.json.gz")
+    arms, refs = issuer_controls(model, costs["parent"], 264)
+    assert costs["arms"] == arms and all(costs["paired"][k]["parent"] == ref for k, ref in refs.items())
+    assert search["config"]["trials"] == [digest(costs)] and search["config"]["probe"] == "issue"
+    for label, run in (("fuse-", fuse), ("", search)):
+        report = read(path / f"inst-qwen4-{label}exposure-h100.json.gz")
+        assert report["policy"] == digest(run["validation"]["policy"])
+        assert report["checkpoint"] == run["checkpoint"] and report["backend"] == run["config"]["backend"]
+        for n, row in report["profiles"].items():
+            j = next(j for j, g in enumerate(run["config"]["groups"]) if int(n) in g)
+            for key, policy in [("parent", run["initial"][j]), ("chosen", run["states"][j]["best"])]:
+                assert row[key]["cost"] == exposure_costs(row[key]["samples"], policy)
     study = read(path / "inst-qwen4-isolate-h100.json.gz")
-    evidence.validate(study, flow_version(), search["checkpoint"])
-    assert study["parent"] == search["peers"][-1]
-    arms, refs = isolate_fields(study["parent"], search["states"][-1]["best"])
+    evidence.validate(study, fuse["config"]["backend"], fuse["checkpoint"])
+    assert study["parent"] == fuse["peers"][-1]
+    arms, refs = isolate_fields(study["parent"], fuse["states"][-1]["best"])
     assert study["arms"] == arms and len(arms) == 7
     for key, parent in refs.items():
         assert study["paired"][key] == dict(parent=parent, rows=paired(study["rows"], key, parent))
+    study = read(path / "inst-qwen4-site-costs-h100.json.gz")
+    evidence.validate(study, flow_version(), search["checkpoint"])
+    old, arms, refs = factor_restart(search, 0)
+    assert study["dense"] and study["parent"] == old and study["arms"] == arms
+    assert set(study["rows"]) == {"16", "256", "1024"} and len(arms) == 15
+    for k, ref in refs.items():
+        assert study["paired"][k] == dict(parent=ref, rows=paired(study["rows"], k, ref))
     layout = read(path / "inst-qwen4-columns-h100.json.gz")
-    assert layout["backend"] == flow_version() and layout["checkpoint"] == search["checkpoint"]
+    assert layout["backend"] == fuse["config"]["backend"] and layout["checkpoint"] == fuse["checkpoint"]
     assert layout["policy"] == digest(wave["validation"]["policy"])
     assert layout["rows"].keys() == wave["validation"]["rows"].keys()
     for v in layout["rows"].values():
@@ -782,15 +953,17 @@ def audit_archive():
         ("masks", 12, ownership, masks),
         ("replica-controls", 39, radix, replicas),
         ("interactions", 41, replicas, replicas),
-        ("axes", 37, wave, search),
-        ("coupled", 47, search, search),
+        ("axes", 37, wave, fuse),
+        ("coupled", 47, fuse, fuse),
+        ("tiles", 42, fuse, tiles),
+        ("issuers", 30, tiles, search),
     ):
         trials = read(path / f"inst-qwen4-{name}-h100.json.gz")
         assert (
             trials["checkpoint"] == search["checkpoint"]
             and trials["backend"] == emitter["config"]["backend"]
         )
-        if emitter is replicas or emitter is search:
+        if any(emitter is run for run in (replicas, fuse, tiles, search)):
             evidence.validate(trials, emitter["config"]["backend"], search["checkpoint"])
             trace = read(path / f"inst-qwen4-{name}-signals-h100.json.gz")
             assert trace["trials"] == digest(trials) and trace["uuid"] == trials["uuid"]
@@ -804,7 +977,7 @@ def audit_archive():
                         assert sample["pdl_us"] >= 0 and 0 <= sample["idle"] <= sample["span"]
         reference = (
             source["peers"][-1]
-            if name in ("interactions", "coupled")
+            if name in ("interactions", "coupled", "issuers")
             else source["validation"]["policy"][-1][1]
         )
         assert trials["parent"] == reference
@@ -827,7 +1000,9 @@ def audit_archive():
         (radix, masks),
         (replicas, radix),
         (wave, replicas),
-        (search, wave),
+        (fuse, wave),
+        (tiles, fuse),
+        (search, tiles),
     ):
         baseline = previous if run is exchange else source
         if run is lift or run is exchange:
@@ -872,7 +1047,10 @@ def audit_archive():
     layouts = read(path / "inst-qwen4-layout-h100.json.gz")
     assert layouts["backend"] == flow_version() and layouts["tile_widths"]
     assert layouts["policy"] == options_for_window(result["policy"])
-    sizing = layouts["widths"]["8"]["resized"]["incumbent"]
+    prior_layout = read(path / "inst-qwen4-fuse-layout-h100.json.gz")
+    assert prior_layout["backend"] == fuse["config"]["backend"]
+    assert prior_layout["policy"] == options_for_window(fuse["validation"]["policy"])
+    sizing = prior_layout["widths"]["8"]["resized"]["incumbent"]
     assert any(c["before"] == 21 and c["after"] < 21 and c["rows"] == 248320 for c in sizing)
     assert set(placements()) == {2, 3, 4, 6, 8}
     for item in layouts["widths"].values():
@@ -906,6 +1084,7 @@ def audit_archive():
             ("ownership", ownership),
             ("radix", radix),
             ("wave", wave),
+            ("fuse", fuse),
         ):
             prior = read(path / f"inst-qwen4-{label}-{name}-h100.json.gz")
             assert prior["warp"]["policy"] == source["validation"]["policy"]
@@ -1054,13 +1233,22 @@ def gpu():
             wanted = scores[:n].topk(512, sorted=False).indices
             for batch in (1, 2, 4, 8, 16):
                 for limit in {0, 8192} if n <= 8192 else (8192,):
-                    ids.fill_(-1)
-                    lib.bind("histogram", 64, 512, scores, pos, scratch, s=limit)(stream)
-                    lib.bind(f"select_live{batch}", 512 // batch, 512, scores, pos, ids, scratch, s=limit)(
-                        stream
-                    )
-                    assert torch.equal(ids, wanted), (n, level, batch, limit)
-                    assert not scratch[:513].any()
+                    for columns_ in (0, batch, 16):
+                        ids.fill_(-1)
+                        lib.bind("histogram", 64, 512, scores, pos, scratch, s=limit)(stream)
+                        lib.bind(
+                            f"select_live{batch}",
+                            512 // batch,
+                            512,
+                            scores,
+                            pos,
+                            ids,
+                            scratch,
+                            s=limit,
+                            n=columns_,
+                        )(stream)
+                        assert torch.equal(ids, wanted), (n, level, batch, limit, columns_)
+                        assert not scratch[:513].any()
     # Force an overflow bin with exact boundary ties in multiple blocks.
     for n in (1025, 1537, 262144):
         pos[0] = n * 4 - 1

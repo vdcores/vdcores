@@ -191,7 +191,13 @@ def rank_partition(model, group, conf, prepare):
         if conf["rows"] or not model.readers.get(p.end - 1, set()) <= set(r.instructions()):
             raise ValueError("Elided projection rows have other readers")
         convert = next(c for c in first if c.first == r.extra[0][0])
-        side = replace(r, flags=0, extra=())
+        # The consumer acquires this trigger before forwarding its own.
+        edge = 2 if conf.get("handoff") else 0
+        if edge:
+            p = replace(p, flags=p.flags | edge)
+        if conf.get("encoding") and (p.operands[2].nbytes < 2048 or p.operands[2].data_ptr() % 16):
+            raise ValueError("No aligned private slot for rank keys")
+        side = replace(r, flags=edge, extra=())
         head = lower(model, [p, convert, side], dict(conf, link="pair_rows"), prepare)
         head = replace(head, extra=r.extra + (((r.first, r.end),) if publish else ()))
         return [head, *partition(model, group[2:], conf, prepare, None if publish else side)]
@@ -216,18 +222,51 @@ def emit_grid(conf):
         raise ValueError("Invalid packet issue schedule")
     rank = conf.get("rank", 0)
     copy = int(bool(conf.get("repeat")))
+    columns = conf.get("columns", 0)
+    encoding = conf.get("encoding", 0)
+    gated = int(bool(conf.get("gated")))
+    dist = conf.get("distribution", 0)
+    consecutive = int(bool(conf.get("consecutive")))
+    shuffle = int(bool(conf.get("shuffle")))
+    hint = conf.get("prefetch", 0)
+    if columns:
+        if (
+            not conf.get("pair")
+            or not copy
+            or g != 16
+            or n
+            or columns not in (1, 2, 4)
+            or encoding not in range(3)
+            or dist not in range(3)
+            or hint not in (0, 4096, 8192, 16384)
+            or (gated and (columns != 2 or consecutive))
+        ):
+            raise ValueError("Incomplete column or rank layout")
+    elif encoding or gated or dist or consecutive or shuffle or hint or conf.get("handoff"):
+        raise ValueError("Missing column layout")
     args = "Args a0,Args a1,unsigned *sync"
     if conf["link"] == "stripe_back":
         tail = f"{int(conf.get('direct', True))},{n},{t},{copy},{conf.get('ahead', 0)},{int(bool(rank))}"
+        tail += f",{encoding},{gated}"
         return args, f"reduce_experts<{w},2,1,{tail}>(a0,a1);", 256 * w, 128
     count = 512 + 128 * n // g
     job = f"issue_stripe<{g},{n},{copy},{load},{cache},{order},{rank}>(a0,a1,sync,job);"
-    pre = "start(a1);"
+    pre = ""
+    if columns:
+        count = 512 // columns
+        job = f"column_tiles<{columns},{dist},{gated},{shuffle},{encoding},{consecutive},{rank}>(a0,job);"
+        if hint:
+            # Distribute L2 issues independently of ticket ownership.
+            blocks = 2097152 // hint
+            pre += f'if(!tid) for(int i=blockIdx.x;i<{blocks};i+=gridDim.x) asm volatile("cp.async.bulk.prefetch.L2.global [%0],{hint};"::"l"(a0.get(6)+i*{hint // 2}):"memory");'
+        if conf.get("handoff"):
+            pre += "wait_in(a0);"
+    pre += "start(a1);"
     if rank:
         args = "Args a0,Args a1,Args side,unsigned *sync"
         pre += "a0.p[9]=side.p[0];"
         job = f"""if(job<{count}){{{job}}}
-            else if(job=={count}){{if(!warp)run_ordered(side);}}"""
+            else if(job=={count}){{if(!warp)run_ordered<{int(bool(encoding))}>(side);}}"""
         count += 1
         if not conf.get("pair"):
             job += f"""else {{
@@ -272,7 +311,17 @@ def partition(model, calls, conf, prepare, route=None):
         raise ValueError("Incomplete rank assignment")
     check_reuse(model, calls, conf, route)
     ports = d.operands + a.operands[6:8] + (a.operands[5],)
-    early = [a, q]
+    if conf.get("prefetch"):
+        inputs = model.actions["instructions"][a.extra[0][0]]["inputs"]
+        if (
+            len(inputs) != 1
+            or inputs[0] not in model.weights
+            or model.weights[inputs[0]].data_ptr() != a.operands[6].data_ptr()
+            or a.operands[6].nbytes != 2097152
+            or a.operands[6].data_ptr() % 16
+        ):
+            raise ValueError("Cannot prefetch a mutable or incomplete side operand")
+    early = [replace(a, flags=a.flags | 1) if conf.get("handoff") else a, q]
     if route:
         ports += (route.operands[0],)
         early.append(route)

@@ -1,15 +1,17 @@
 // Each warp owns the complete 128-value scale group. Its thirty-two
 // FP8x4 words stay distributed across lanes until an MMA requests them.
 // The absmax is nonnegative. Its bit patterns have integer order.
-D unsigned rebuild_group(const B *ptr, float &sc) {
+template <bool Gated = false> D unsigned rebuild_group(const B *ptr, float &sc) {
     uint2 x = *reinterpret_cast<const uint2 *>(ptr);
-    uint2 y = *reinterpret_cast<const uint2 *>(ptr + 512);
+    uint2 y{};
+    if constexpr (!Gated)
+        y = *reinterpret_cast<const uint2 *>(ptr + 512);
     float v[4], mx = 1.e-10f;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         float a = float(reinterpret_cast<B *>(&x)[i]);
         float b0 = float(reinterpret_cast<B *>(&y)[i]);
-        v[i] = b(b(silu(a)) * b0);
+        v[i] = Gated ? a : b(b(silu(a)) * b0);
         mx = fmaxf(mx, fabsf(v[i]));
     }
     mx = __int_as_float(__reduce_max_sync(~0u, __float_as_int(mx)));
@@ -25,11 +27,23 @@ D unsigned rebuild_group(const B *ptr, float &sc) {
 
 // The requested rank alone is required to fetch a weight. A warp may
 // stop as soon as that rank is known. Later ranks have no side effects.
-D int select_rank(const B *scores, int rank) {
-    U keys[8];
+template <int Encoding = 0> D int select_rank(const B *scores, int rank) {
+    __align__(16) U keys[8];
+    if constexpr (Encoding == 2) {
+        auto src = reinterpret_cast<const uint4 *>(scores) + 64;
 #pragma unroll
-    for (int j = 0; j < 8; j++)
-        keys[j] = rank_key(scores, 32 * j + lane);
+        for (int i = 0; i < 2; i++)
+            reinterpret_cast<uint4 *>(keys)[i] = src[lane * 2 + i];
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int id = 32 * j + lane;
+            if constexpr (Encoding)
+                keys[j] = reinterpret_cast<const U *>(scores)[256 + id];
+            else
+                keys[j] = rank_key(scores, id);
+        }
+    }
 #pragma unroll
     for (int i = 0; i < 8; i++) {
         U val = 0;
@@ -46,11 +60,11 @@ D int select_rank(const B *scores, int rank) {
     }
     return -1;
 }
-template <int Route> D int row_owner(Args a, int e) {
+template <int Route, int Encoding = 0> D int row_owner(Args a, int e) {
     if constexpr (Route == 2) {
         __shared__ int result;
         if (!warp) {
-            int id = select_rank(a.get(9), e);
+            int id = select_rank<Encoding>(a.get(9), e);
             if (!lane)
                 result = id;
         }
@@ -58,7 +72,7 @@ template <int Route> D int row_owner(Args a, int e) {
         return result;
     }
     if constexpr (Route == 1)
-        return select_rank(a.get(9), e);
+        return select_rank<Encoding>(a.get(9), e);
     return a.get<int>(4)[e];
 }
 
@@ -230,10 +244,13 @@ template <int W, int N, bool Ahead, int Offset> D void restate(Args a, Args d) {
 
 // Collapse high bits of each logical reduction into local work and use
 // the freed lanes for other rows. Keep the original XOR tree and rounding.
-template <int W, int V, int Stage> D void squeeze(Args a) {
+template <int W, int V, int Stage, int Scope = 0, bool Transpose = false> D void squeeze(Args a) {
     start(a);
     constexpr int Group = 32 / V, Team = 4 / V;
-    int i = (blockIdx.x * W + warp) / Team, h = (warp % Team) * V + lane / Group;
+    constexpr int Span = Scope ? Scope : W;
+    static_assert(Span % Team == 0 && W % Span == 0 && W / Span <= 16);
+    int i = (blockIdx.x * W + warp) / Team;
+    int h = Transpose ? warp % Team + (lane / Group) * Team : (warp % Team) * V + lane / Group;
     int l = lane % Group;
     int row = i + 2048 * h;
     auto w = a.get(0) + row * 256 + l * 8;
@@ -273,13 +290,97 @@ template <int W, int V, int Stage> D void squeeze(Args a) {
     } else {
         if (!l)
             p[warp * V + lane / Group] = y;
-        __syncthreads();
-        if (tid < W / Team) {
+        // Each contiguous subgroup publishes its own ordered fold.
+        // No CTA-wide barrier occupies slot zero on this path.
+        if constexpr (Scope)
+            asm volatile("bar.sync %0, %1;" ::"r"(warp / Span), "n"(Span * 32) : "memory");
+        else
+            __syncthreads();
+        int local = tid % (Span * 32);
+        if (local < Span / Team) {
+            int row = (warp / Span) * (Span / Team) + local;
             float out = 0;
 #pragma unroll
-            for (int j = 0; j < 4; j++)
-                out += p[tid * 4 + j];
-            a.get(3)[blockIdx.x * (W / Team) + tid] = B(out * .25f);
+            for (int j = 0; j < 4; j++) {
+                int slot = Transpose ? (j % Team) * V + j / Team : j;
+                out += p[row * 4 + slot];
+            }
+            a.get(3)[blockIdx.x * (W / Team) + row] = B(out * .25f);
+        }
+    }
+}
+
+// One or several independent output tiles per 16-warp K reduction.
+// Activation lanes can issue alongside the rank reduction. Two separated
+// tiles place both inputs of the pointwise operation in one warp.
+template <int Count, int Dist, int Phase, int Lane, int Index, int Layout, int Route>
+D void column_tiles(Args a, int block) {
+    static_assert(Count == 1 || Count == 2 || Count == 4);
+    static_assert(!Phase || (Count == 2 && !Layout));
+    int tile = (Dist == 0 ? block / 8 : block % (64 / Count));
+    int e = Dist == 0 ? block % 8 : block / (64 / Count);
+    if (Dist == 2)
+        e = 7 - e;
+    __shared__ int id;
+    unsigned act[8];
+    float xs;
+    if (Route == 2 && !warp) {
+        int owner = select_rank<Index>(a.get(9), e);
+        if (!lane)
+            id = owner;
+    }
+    if constexpr (Lane == 1) {
+        act[0] = a.get<unsigned>(2)[32 * warp + lane];
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+            act[j] = a.get<unsigned>(2)[32 * warp + 4 * j + lane % 4];
+    }
+    xs = a.get<float>(3)[warp];
+    int target;
+    if constexpr (Route == 2) {
+        __syncthreads();
+        target = id;
+    } else
+        target = row_owner<Route, Index>(a, e);
+    uint4 w[Count][4];
+    float scales[Count];
+    __shared__ float acc[Count][16][16];
+#pragma unroll
+    for (int k = 0; k < Count; k++) {
+        int t = Layout == 0 ? tile + k * (64 / Count) : tile * Count + k;
+        auto W = a.get<uint4>(0) + (target * 64 + t) * 2048 + warp * 128 + lane;
+        scales[k] = a.get<float>(1)[(target * 8 + t / 8) * 16 + warp];
+#pragma unroll
+        for (int l = 0; l < 4; l++)
+            w[k][l] = W[l * 32];
+    }
+    WarpDot d[Count];
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        unsigned x = Lane == 1 ? __shfl_sync(~0u, act[0], 8 * i + lane % 4) : act[2 * i];
+        unsigned y = Lane == 1 ? __shfl_sync(~0u, act[0], 8 * i + 4 + lane % 4) : act[2 * i + 1];
+#pragma unroll
+        for (int k = 0; k < Count; k++)
+            d[k].step(w[k][i], x, y);
+    }
+#pragma unroll
+    for (int k = 0; k < Count; k++)
+        d[k].finish(xs * scales[k], acc[k][warp]);
+    __syncthreads();
+    if (tid < Count * 16) {
+        int k = tid / 16, b0 = tid % 16;
+        float y = 0;
+#pragma unroll
+        for (int j = 0; j < 16; j++)
+            y += acc[k][j][b0];
+        int t = Layout == 0 ? tile + k * (64 / Count) : tile * Count + k;
+        if (Phase == 0)
+            a.get(5)[(e * 64 + t) * 16 + b0] = B(y);
+        else {
+            float r = __shfl_xor_sync(~0u, b(y), 16);
+            if (k == 0)
+                a.get(5)[(e * 64 + t) * 16 + b0] = B(b(silu(b(y))) * r);
         }
     }
 }

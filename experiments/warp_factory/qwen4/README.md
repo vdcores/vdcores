@@ -30,6 +30,10 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 | Measured signal | Search action | Cost to check |
 |---|---|---|
+| A shared reduction feeds several independent dot products | Replicate the producer with each row tile, keep the local edge in shared memory and vary which subgroups can proceed independently | Repeated arithmetic and live weight registers versus launch and synchronization time |
+| Several tiles need the same rank key | Move key formation to the writer, distribute activation words across lanes and overlap them with rank selection | Local rank work versus global arrival cost, plus the tail from extra tiles |
+| A sparse gather leaves most readers idle | Transpose ballots to use more threads and reduce prior warp totals with an integer warp reduction | A full cache requires all mask columns. Time short and long inputs separately |
+| Prefetch traffic competes with demand reads | Change issuer warp, CTA order, request size, SM parity and encoded target | Cache pressure, missing stripes and redundant requests versus latency hidden |
 | Computation in one lane serializes several independent terms | Split the terms between warps and reconstruct the ordered FP32 fold. Change the distribution of contiguous terms and which values stay in registers. | More shared traffic, register pressure and incomplete rows at the CTA boundary. |
 | A pointwise consumer reads separated pairs of producer rows | Co-locate each pair and complete the gate in the producing CTA. Move the second branch ahead of the next dependency wait when it becomes independent. | Eliding a global output needs exclusive readers. Atomic arrivals and private rank calculations have different costs. |
 | A coalesced vector load needs several shuffle reductions | Change the physical output columns of the earlier stores and reduce the high bits in registers. | All readers and restored prefixes must agree on the representation. |
@@ -55,9 +59,60 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
 
-### Reproduce the reduction and connection search
+### Reproduce warp placement and cross-cut prefetch
 
-The latest experiment starts from the [previous full-decoder plateau](../results/inst-qwen4-wave-h100.json.gz). Use the environment above and the causal prefix bank from the next section. Prefix files retain canonical column order. A decoder reverses the five low column bits of completed index vectors during restore and at the output of pooling. This lets a scoring warp perform its first reductions within a register fragment. The raw four-key ring, RoPE inputs and attention KV keep their original layout. Choose the format once when constructing a decoder. Switching a live cache requires a conversion.
+Start with the [previous measured policy](../results/inst-qwen4-fuse-h100.json.gz) and the causal prefix bank described below. Use a fresh output directory. The first search moves shared intermediates, rank reductions and ballots. The second search prices the next weight load on the new schedule. Keep each set of controls and its traces on the same physical GPU. The archived tile and issuer runs used successive emitter revisions. Regenerate both sets of controls when running the pipeline on a new revision.
+
+```bash
+out="$PWD/.agentlog/qwen4-full"
+results="$PWD/experiments/warp_factory/results"
+parent="$results/inst-qwen4-fuse-h100.json.gz"
+common=(--model "$model" --prefix-bank "$out/bank")
+control=(python tests/script/warp_qwen4_connections.py "${common[@]}")
+trace=(python tests/script/warp_qwen4_signals.py "${common[@]}")
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" --epochs 16 --exchange)
+
+na run "${control[@]}" --parent "$parent" --tiles --seed 47093 --output "$out/tiles.json.gz"
+na run "${trace[@]}" --trials "$out/tiles.json.gz" --output "$out/tile-traces.json.gz" \
+    --arms joint cta load-group fold-group columns no-hint stream plain published warp-private \
+    cyclic queue-8-1 queue-1-0 combined mask-4 all
+tiles=("${search[@]}" --parent "$parent" --warm "$parent" --trials "$out/tiles.json.gz" \
+    --probe tile-search --seed 65033 --width 16 --output "$out/tile-search.json.gz")
+na run "${tiles[@]}"
+cp "$out/tile-search.json.gz" "$out/before-restart.json.gz"
+na run "${tiles[@]}" --resume --extend
+
+na run "${control[@]}" --parent "$out/before-restart.json.gz" --issuers --seed 85231 \
+    --output "$out/issuers.json.gz"
+na run "${trace[@]}" --trials "$out/issuers.json.gz" --output "$out/issue-traces.json.gz" \
+    --arms half-grid pair-sync lane-order odd even sm cta cta-8 odd-forward odd-last unpacked \
+    cta-sync group-4 narrow wide
+parent="$out/tile-search.json.gz"
+train=("${search[@]}" --parent "$parent" --warm "$parent" --trials "$out/issuers.json.gz" \
+    --probe issue --seed 38011 --width 12 --output "$out/flow.json.gz")
+na run "${train[@]}"
+na run "${train[@]}" --resume --extend
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" --policy "$out/flow.json.gz" \
+    --output "$out/exposure.json.gz"
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --seed 28297 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+python -m qwen4.flow_report --queues --timeline "$out/flow.json.gz" "$out/issuers.json.gz"
+```
+
+A restart can combine successful edits, reassign a subset of repetitions, and import layouts from other lengths. The optimizer can also transfer a change only to issuers that feed the same operand dimensions and physical representation. Keep `config.groups`, the seed, trial hashes and search width unchanged on resume. Inspect `states[].stop`. A budget stop is inconclusive. Three rounds without a confirmed improvement end a region. The final validation compares logits after every decode step across all 14 lengths.
+
+`tiling.teams` checks each reduction warp's read interval against its writer group before offering a smaller barrier. `axes.joint` keeps the externally visible BF16 output in CTA zero. Other CTAs retain a private tile. `stripe.rank_partition` checks exclusive ownership before allowing key bits in the dead part of the score array. `tiling.issue` can prefetch the immutable packet stream using a CTA index, the current SM ID, or either SM parity. An SM can receive several issuers or none. These hints carry no readiness information. Consumers still execute their dependency acquire and load the full payload.
+
+To price the first short-region promotion after restart, run the following command on a search with a compatible promotion. The archived run changed the placement for a subset of load shapes and changed two projection widths. With this length range the experiment omits inactive sparse selection. The global option changes serve as a control.
+
+```bash
+na run "${control[@]}" --parent "$out/flow.json.gz" --factor-restart 0 --points 16 256 1024 \
+    --seed 21193 --steps 16 --repeats 13 --output "$out/site-costs.json.gz"
+```
+
+### Earlier reduction and connection search
+
+The earlier experiment started from the [previous full-decoder plateau](../results/inst-qwen4-wave-h100.json.gz). Use the environment above and the causal prefix bank from the next section. Prefix files retain canonical column order. A decoder reverses the five low column bits of completed index vectors during restore and at the output of pooling. This lets a scoring warp perform its first reductions within a register fragment. The raw four-key ring, RoPE inputs and attention KV keep their original layout. Choose the format once when constructing a decoder. Switching a live cache requires a conversion.
 
 ```bash
 out="$PWD/.agentlog/qwen4-full"
