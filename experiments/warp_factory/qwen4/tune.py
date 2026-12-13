@@ -38,10 +38,10 @@ def screen(model, lengths, seed, prefix=None):
     return result
 
 
-def evaluate(model, arms, snapshots, steps, repeats, seed, check_all=False):
+def evaluate(model, arms, snapshots, steps, repeats, seed, check_all=False, *, control=None):
     graphs = {
         key: (model.install(p) if isinstance(p, list) else ((0, model.capture(p)),))
-        for key, p in {"incumbent": {}, **arms}.items()
+        for key, p in {"incumbent": control or {}, **arms}.items()
     }
     rng = random.Random(seed)
     events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
@@ -108,6 +108,16 @@ def ordered(p):
 
 
 def canonical(p):
+    if p.get("pv_window"):
+        p = dict(p, pack_values=True)
+    else:
+        p = dict(p, pv_pdl=False)
+    if p.get("early_dn"):
+        p = dict(p, preload_dn=False)
+    if not (p.get("stage_gamma") and p.get("fold_out")):
+        p = dict(p, gamma_from_out=False)
+    if not (p.get("stage_gamma") and p.get("fold_combine")):
+        p = dict(p, gamma_from_mix=False)
     if p.get("next_route", "off") != "off":
         p = dict(p, preload_next=False)
     if p.get("out_split", 1) != 2:
@@ -258,6 +268,15 @@ def signals(trace):
         score_ctas=("scan", "scores"),
         dense_values=("scan", "values", "pv_dense"),
         pack_values=("scan", "packed_values"),
+    )
+    labels.update(
+        pv_window=("packed_values", "window"),
+        pv_pdl=("softmax", "window"),
+        select_cta=("select", "compact"),
+        early_dn=("dn", "early_dn"),
+        early_gate=("gated_norm", "gate_stage"),
+        gamma_from_mix="combine",
+        gamma_from_out="mv4096",
     )
     return {key: sum(v for k, v in costs.items() if k.startswith(label)) for key, label in labels.items()}
 

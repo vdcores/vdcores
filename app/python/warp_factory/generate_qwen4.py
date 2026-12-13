@@ -15,7 +15,7 @@ sys.path.insert(0, str(FACTORY))
 from qwen4.runtime import Decoder
 from qwen4.weights import load
 
-DEFAULT = FACTORY / "results/inst-qwen4-fp8-h100.json.gz"
+DEFAULT = FACTORY / "results/inst-qwen4-converged-h100.json.gz"
 
 
 def read_policy(path, model):

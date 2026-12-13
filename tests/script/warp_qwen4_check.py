@@ -11,6 +11,8 @@ import torch
 FACTORY = Path(__file__).resolve().parents[2] / "experiments/warp_factory"
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import digest
+from qwen4.compare import compare
+from qwen4.converge import CASES, confirmed
 from qwen4.cuda import Library
 from qwen4.donors import manifest
 from qwen4.placement import widths
@@ -85,6 +87,18 @@ def audit(report):
     assert torch.equal(unpack(pack(x)).view(torch.uint8), x.view(torch.uint8))
     toy = {n: dict(median_ms=dict(incumbent=10, a=a, b=b)) for n, a, b in [(1, 2, 8), (9, 9, 2)]}
     assert select(toy, dict(a={"gu": 2}, b={"gu": 8})) == [[0, {"gu": 2}], [5, {"gu": 8}]]
+
+    def trial(times):
+        return dict(
+            median_ms=dict(incumbent=1, trial=sorted(times)[len(times) // 2]),
+            samples=dict(incumbent=[1] * len(times), trial=times),
+        )
+
+    clear = trial([0.97] * 7)
+    assert confirmed({"short": clear}, "trial", 0.004)
+    assert not confirmed({"short": trial([0.997] * 7)}, "trial", 0.004)
+    assert not confirmed({"short": trial([0.97] * 4 + [1.02] * 3)}, "trial", 0.004)
+    assert not confirmed({"short": clear, "long": trial([1.012] * 7)}, "trial", 0.004)
     if not report:
         return
     rows = read(report)
@@ -106,6 +120,65 @@ def audit(report):
         compile_graph(indexed, policy)
     fresh = propose(rows, 6, 919)
     assert fresh and not set(fresh).intersection(rows["arms"] | rows.get("rejected", {}))
+
+
+def converged(report, parent):
+    before = read(parent)
+    data = read(report)
+    assert data["baseline"] == digest(before["validation"]["policy"])
+    assert data["checkpoint"] == before["checkpoint"]
+    validation = data["validation"]
+    assert validation["seed"] != data["seed"]
+    for case, (capacity, _) in CASES.items():
+        model = shapes(capacity)
+        state = data["cases"][case]
+        assert state["ir"] == digest(model.actions)
+        assert state["library"] == validation["implementation"]
+        assert state["stop"]
+        if state["stale"] >= data["patience"]:
+            last = state["epochs"][-data["patience"] :]
+            assert all(e["winner"] is None for e in last)
+            assert sum(e["phase"] == "restart" for e in last) >= data["patience"] - 2
+        best = before["validation"]["policy"][0][1]
+        tried = {digest(best)[:12]}
+        for e in state["epochs"]:
+            assert e["before"] == best
+            for key in e["arms"]:
+                assert key not in tried and key == digest(state["seen"][key])[:12]
+                tried.add(key)
+                compile_graph(model, state["seen"][key])
+            if e["winner"]:
+                assert confirmed(e["confirmation"], e["winner"], data["threshold"])
+                best = state["seen"][e["winner"]]
+        assert best == state["best"] and tried == set(state["seen"])
+        for _, policy in validation["policy"]:
+            compile_graph(model, policy)
+    for table in (validation["measurements"], validation["indexed_short"]):
+        for row in table.values():
+            assert row["exact_logits"]["candidate"]
+            assert row["matching_tokens"]["candidate"] == validation["steps"]
+    assert confirmed(validation["indexed_short"], "candidate", data["threshold"])
+
+
+def comparisons(path, report):
+    data = read(path)
+    policy = read(report)
+    warp = data["warp"]
+    assert policy["validation"]["policy"] == warp["policy"]
+    assert policy["validation"]["implementation"] == warp["implementation"]
+    assert policy["checkpoint"] == warp["checkpoint"]
+    for k, summary in data["summary"].items():
+        assert compare(warp, data[k]) == summary
+    try:
+        compare(warp, dict(data["vllm"], uuid="other"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Different GPUs compared")
+    for capacity, kernel in ((2052, "compact2"), (8448, "compact8"), (32771, "compact16"), (32772, "select")):
+        m = shapes(capacity)
+        names = [c.name for c in compile_graph(m, {"select_cta": True})]
+        assert names.count(kernel) == 10
 
 
 def fp8(call):
@@ -132,6 +205,22 @@ def fp8(call):
             if previous is not None:
                 assert torch.equal(out, previous)
             previous = out.clone()
+
+
+def compaction(call):
+    torch.manual_seed(27)
+    for width in (2, 4, 8, 16):
+        for valid in (512, 513, 700, width * 512 - 1, width * 512):
+            pos = torch.tensor([valid * 4 - 1], device="cuda", dtype=torch.int32)
+            scores = torch.rand(512 * width, device="cuda")
+            for x in (scores, (scores * 10).floor(), torch.zeros_like(scores)):
+                x[valid:] = -torch.inf
+                out = torch.full((512,), -1, dtype=torch.int32, device="cuda")
+                call("compact" + str(width), 1, 512, x, pos, out)
+                if valid <= 512:
+                    assert (out == -1).all()
+                else:
+                    assert torch.equal(x.topk(512, sorted=False).indices, out)
 
 
 def sparse(call):
@@ -164,7 +253,7 @@ def sparse(call):
     assert b["group_scores"][513:].isneginf().all()
     for key in ["query", "3.kv", "raw"]:
         b[key].normal_()
-    for length in (1, 63, 64, 2048, 2051, 2052, 2055, 4096):
+    for length in (1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 2048, 2049, 2051, 2052, 2055, 4096):
         pos[0] = length - 1
         if length > 2051:
             b["selected"].copy_(torch.randperm(length // 4, device="cuda")[:512])
@@ -179,6 +268,12 @@ def sparse(call):
             call("softmax", 16, 256, *ports)
             call(pv, 128, 32, *ports)
             assert torch.equal(b["context"], expected), (pv, length)
+        for width in (32, 64, 128):
+            # Softmax overwrites QK scratch with the unnormalized exponential.
+            call("scores_pack", 256 + 4 * 257, 128, *ports, n=256)
+            call("softmax", 16, 256, *ports, s=width)
+            call("window" + str(width), 128, 32, *ports)
+            assert torch.equal(b["context"], expected), (width, length)
         ids = torch.arange(length, device="cuda")
         if length > 2051:
             groups = (b["selected"][:, None] * 4 + ids[:4]).flatten()
@@ -197,9 +292,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpu", action="store_true")
     parser.add_argument("--report", type=Path, default=FACTORY / "results/inst-qwen4-fp8-h100.json.gz")
+    parser.add_argument(
+        "--converged", type=Path, default=FACTORY / "results/inst-qwen4-converged-h100.json.gz"
+    )
+    parser.add_argument("--comparison", type=Path, default=FACTORY / "results/inst-qwen4-vllm-h100.json.gz")
     parser.add_argument("--no-report", action="store_true")
     args = parser.parse_args()
     audit(None if args.no_report else args.report)
+    if not args.no_report:
+        converged(args.converged, args.report)
+        comparisons(args.comparison, args.converged)
     if args.gpu:
         lib = Library()
 
@@ -207,5 +309,6 @@ if __name__ == "__main__":
             lib.bind(*args, **kw)(torch.cuda.current_stream().cuda_stream)
 
         fp8(run)
+        compaction(run)
         sparse(run)
     print("Qwen4 checks passed")

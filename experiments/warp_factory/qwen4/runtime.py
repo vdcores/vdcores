@@ -11,6 +11,13 @@ from .program import program, tile_dataflow
 
 # Candidate dimensions are independent. A missing field is the split control.
 DOMAIN = {
+    "pv_window": (0, 32, 64, 128),
+    "pv_pdl": (False, True),
+    "select_cta": (False, True),
+    "early_dn": (False, True),
+    "early_gate": (False, True),
+    "gamma_from_out": (False, True),
+    "gamma_from_mix": (False, True),
     "inject_rms": (False, True),
     "mix_local": (False, True),
     "down_warps": (4, 8, 16, 32),
@@ -123,10 +130,18 @@ def compile_graph(model, options):
 
     consumed = set()
 
+    def next_gamma(last):
+        return o.get("stage_gamma") and regions[last + 1].kind == "norm"
+
     def rms(ports, inject=0):
         preload = o.get("preload_low") and ports[2] == "normed"
         add(
-            "rms_stage" if o.get("stage_gamma") else "rms", 4, 256, ports, s=inject, flags=2 if preload else 0
+            "rms_stage" if o.get("stage_gamma") else "rms",
+            4,
+            256,
+            ports,
+            s=inject,
+            flags=(2 if preload else 0) | int(bool(result and result[-1].flags & 2)),
         )
 
     def trigger(mix):
@@ -201,7 +216,7 @@ def compile_graph(model, options):
                     x + y + (["h", "coeff"] if fused else []),
                     n=rows,
                     s=2 if fused else 0,
-                    flags=1,
+                    flags=3 if fused and o.get("gamma_from_out") and next_gamma(last) else 1,
                 )
             elif k == 4096 and o.get("fold_out") and nxt.kind == "inject" and nxt.reads[1] == y[0]:
                 last = i + 1
@@ -212,6 +227,7 @@ def compile_graph(model, options):
                     x + y + ["h", "coeff"],
                     n=rows,
                     s=2,
+                    flags=2 if o.get("gamma_from_out") and next_gamma(last) else 0,
                 )
             elif rows == 248320 and (o.get("preload_next") or o["next_route"] != "off"):
                 add(
@@ -256,9 +272,22 @@ def compile_graph(model, options):
         elif t == "conv":
             add(t, 17, 128, x[:4] + y[:2] + x[4:], flags=2 if o.get("preload_state") else 0)
         elif t == "delta":
-            add(t, 4096 // o["state"], 32 * o["state"], x + y[:1], flags=1 if o.get("preload_state") else 0)
+            add(
+                t,
+                4096 // o["state"],
+                32 * o["state"],
+                x + y[:1],
+                flags=int(bool(o.get("preload_state"))) | (2 if o.get("early_gate") else 0),
+            )
         elif t == "gated_norm":
-            add(t, 8, 128, x + y, flags=2 if o.get("stage_out") and o["out_split"] == 2 else 0)
+            add(
+                "gate_stage" if o.get("early_gate") else t,
+                8,
+                128,
+                x + y,
+                flags=int(bool(o.get("early_gate")))
+                | (2 if o.get("stage_out") and o["out_split"] == 2 else 0),
+            )
         elif t == "rope":
             add(t, 18, 256, x[:3] + y[:1] + x[3:])
         elif t == "pool":
@@ -266,6 +295,9 @@ def compile_graph(model, options):
         elif t == "group_scores":
             groups = b[y[0]].numel()
             add(t, ceil(groups / 4), 128, x + y, n=groups)
+        elif t == "select" and o.get("select_cta") and model.capacity // 4 <= 8192:
+            items = next(w for w in (2, 4, 8, 16) if w * 512 >= model.capacity // 4)
+            add(f"compact{items}", 1, 512, x + ["position"] + y)
         elif t == "select":
 
             def select(stream):
@@ -290,9 +322,13 @@ def compile_graph(model, options):
                         else "values"
                     )
                 result[-1].end = r.first + 2
-                add("softmax", 16, 256, operands)
+                window = o.get("pv_window", 0) if o.get("pack_values") else 0
+                pdl = bool(window and o.get("pv_pdl"))
+                if window:
+                    pv = f"window{window}"
+                add("softmax", 16, 256, operands, s=window, flags=2 if pdl else 0)
                 result[-1].first, result[-1].end = r.first + 2, r.first + 3
-                add(pv, 128, 32, operands)
+                add(pv, 128, 32, operands, flags=int(pdl))
                 result[-1].first = r.first + 3
             else:
                 add(t, count * 16, o["scan"], operands, s=count)
@@ -344,7 +380,7 @@ def compile_graph(model, options):
                 x + y,
                 n=32 if mid else 16,
                 s=int(mid),
-                flags=2 if mid and o.get("preload_dn") else 0,
+                flags=2 if mid and (o.get("preload_dn") or o.get("early_dn")) else 0,
             )
         elif t == "fp8":
             role = y[0] if y[0] == "gu" else "dn"
@@ -359,6 +395,8 @@ def compile_graph(model, options):
                 )
                 result[-1].extra = ((regions[v].first, regions[v].end),)
                 consumed.add(v)
+            elif role == "dn" and o.get("early_dn"):
+                add("early_dn" + str(w), 1024, 32 * w, x + y, flags=1)
             else:
                 add(
                     role + str(w),
@@ -372,7 +410,14 @@ def compile_graph(model, options):
         elif t == "combine":
             if o.get("fold_combine") and nxt.kind == "inject" and nxt.reads[1] == y[0]:
                 last = i + 1
-                add(t, 8, 256, x + y + ["h", "coeff"], s=1)
+                add(
+                    t,
+                    8,
+                    256,
+                    x + y + ["h", "coeff"],
+                    s=1,
+                    flags=2 if o.get("gamma_from_mix") and next_gamma(last) else 0,
+                )
             else:
                 add(t, 8, 256, x + y)
         elif t == "sample":

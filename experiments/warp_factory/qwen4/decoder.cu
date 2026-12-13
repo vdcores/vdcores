@@ -166,6 +166,7 @@ template <int K, int S> D void project(Args a) {
 // Each independent warp has 32 registers of immutable state available
 // before the dynamic input is ready. The two-warp form rejoins in SMEM.
 template <int S> D void early_projection(Args a) {
+    start(a);
     int row = (cta * (nt / 32) + warp) / S;
     uint4 data[8];
     int offset = (warp % S) * 2048 + lane * 8;
@@ -405,6 +406,27 @@ KERNEL(delta) {
     if (!lane)
         a.get(3)[i] = B(r);
 }
+KERNEL(gate_stage) {
+    start(a);
+    float r = 0, v[4], weight[4], gate[4];
+    int base = (cta * nt / 32 + warp) * 128;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        int l = lane + 32 * j;
+        weight[j] = float(a.get(1)[l]);
+        gate[j] = sig(float(a.get(2)[8192 + base + l]));
+    }
+    wait_in(a);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        v[j] = float(a.get(0)[base + lane + 32 * j]);
+        r += sq(v[j]);
+    }
+    r = rsqrtf(sum(r) / 128 + 1.e-6f);
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        a.get(3)[base + lane + 32 * j] = B(b(b(r * v[j]) * weight[j]) * gate[j]);
+}
 KERNEL(gated_norm) {
     start(a);
     float r = 0, v[4];
@@ -492,6 +514,107 @@ KERNEL(group_scores) {
     if (!lane)
         a.get<float>(3)[i] = score;
 }
+// One CTA selects the 512 completed groups. Scores are nonnegative, so
+// their unsigned FP32 bit patterns have the same rank. Select one byte
+// per pass, then compact strictly greater entries before boundary ties,
+// preserving physical order within each (same as unsorted CUDA topk).
+template <int Items> D void compact_groups(Args a) {
+    const int groups = (*a.get<int>(1) + 1) / 4;
+    if (groups <= 512)
+        return;
+    __shared__ int hist[256];
+    U values[Items];
+#pragma unroll
+    for (int j = 0; j < Items; j++) {
+        int i = j * 512 + tid;
+        values[j] = i < groups ? __float_as_uint(a.get<float>(0)[i]) : 0;
+    }
+    int rank = 512;
+    U prefix = 0, mask = 0;
+#pragma unroll
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256)
+            hist[tid] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < Items; j++) {
+            U v = values[j];
+            if (j * 512 + tid < groups && (v & mask) == prefix)
+                atomicAdd(hist + ((v >> shift) & 255), 1);
+        }
+        __syncthreads();
+        int local = 0, bins[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            bins[j] = hist[255 - lane * 8 - j];
+            local += bins[j];
+        }
+        __syncthreads();
+        int cumulative = local;
+#pragma unroll
+        for (int k = 1; k < 32; k *= 2) {
+            int up = __shfl_up_sync(~0u, cumulative, k);
+            if (lane >= k)
+                cumulative += up;
+        }
+        int remaining = rank - (cumulative - local);
+        int source = __ffs(__ballot_sync(~0u, remaining > 0 && rank <= cumulative)) - 1;
+        int offset = 0;
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (offset == j && remaining > bins[j]) {
+                remaining -= bins[j];
+                ++offset;
+            }
+        }
+        U byte = __shfl_sync(~0u, 255 - lane * 8 - offset, source);
+        rank = __shfl_sync(~0u, remaining, source);
+        prefix |= byte << shift;
+        mask |= 255u << shift;
+    }
+    int better = 0, equal = 512 - rank;
+#pragma unroll
+    for (int j = 0; j < Items; j++) {
+        int i = 512 * j + tid;
+        U high = __ballot_sync(~0u, i < groups && values[j] > prefix);
+        U tie = __ballot_sync(~0u, i < groups && values[j] == prefix);
+        // Two independent 16-warp exclusive scans in one packed word.
+        int count = __popc(high) + (__popc(tie) << 16);
+        if (!lane)
+            hist[warp] = count;
+        __syncthreads();
+        int scan = lane < 16 ? hist[lane] : 0;
+        __syncthreads();
+#pragma unroll
+        for (int k = 1; k < 16; k *= 2) {
+            int up = __shfl_up_sync(~0u, scan, k);
+            if (lane >= k)
+                scan += up;
+        }
+        int before = __shfl_sync(~0u, scan, warp) - count;
+        U earlier = (1u << lane) - 1;
+        int dst = values[j] > prefix ? better + (before & 65535) + __popc(high & earlier)
+                                     : equal + (before >> 16) + __popc(tie & earlier);
+        if (i < groups && values[j] >= prefix && dst < 512)
+            a.get<int>(2)[dst] = i;
+        int total = __shfl_sync(~0u, scan, 15);
+        better += total & 65535;
+        equal += total >> 16;
+    }
+}
+KERNEL(compact2) {
+    compact_groups<2>(a);
+}
+KERNEL(compact4) {
+    compact_groups<4>(a);
+}
+KERNEL(compact8) {
+    compact_groups<8>(a);
+}
+KERNEL(compact16) {
+    compact_groups<16>(a);
+}
+
 D int key_at(Args a, int i, int length) {
     if (length <= 2051)
         return i;
@@ -608,7 +731,46 @@ KERNEL(packed_values) {
         out += score[i] * float(reinterpret_cast<const B *>(values + i / 8 * 512)[i % 8]);
     a.get(4)[idx] = B(b(out) * b(sig(float(a.get(2)[h * 512 + 256 + j]))));
 }
+// The rounded softmax weights occupy a disjoint BF16 slice of partial.
+// Each lane owns one output channel. Vector loads expose independent
+// work without splitting the FP32 accumulator across threads.
+constexpr int stride = 2176;
+D B *probabilities(Args a, int h) {
+    return a.get<B>(5) + 2 * 16 * 2052 + h * stride;
+}
+template <int Width> D void value_window(Args a) {
+    int h = idx / 256, j = idx % 256, p = *a.get<int>(3) + 1, n = p <= 2051 ? p : 2048 + p % 4;
+    auto score = reinterpret_cast<const uint4 *>(probabilities(a, h));
+    auto values = a.get<uint4>(7) + h / 8 * 256 + j;
+    float out = 0;
+    for (int i = 0; i < n; i += Width) {
+        uint4 v[Width / 8], s[Width / 8];
+#pragma unroll
+        for (int k = 0; k < Width / 8; k++)
+            v[k] = (i + 8 * k < n) ? values[(i / 8 + k) * 512] : uint4{};
+        if (i == 0)
+            wait_in(a);
+#pragma unroll
+        for (int k = 0; k < Width / 8; k++)
+            s[k] = score[i / 8 + k];
+#pragma unroll
+        for (int k = 0; k < Width; k++)
+            out += float(reinterpret_cast<B *>(s)[k]) * float(reinterpret_cast<B *>(v)[k]);
+    }
+    a.get(4)[idx] = B(b(out) * b(sig(float(a.get(2)[h * 512 + 256 + j]))));
+}
+KERNEL(window32) {
+    value_window<32>(a);
+}
+KERNEL(window64) {
+    value_window<64>(a);
+}
+KERNEL(window128) {
+    value_window<128>(a);
+}
+
 KERNEL(softmax) {
+    start(a);
     int h = cta, p = *a.get<int>(3) + 1, n = p <= 2051 ? p : 2048 + p % 4;
     float *score = a.get<float>(5) + h * 2052;
     float mx = -INFINITY;
@@ -630,8 +792,14 @@ KERNEL(softmax) {
         l += x;
     }
     l = blocksum(l);
-    for (int i = tid; i < n; i += nt)
-        score[i] = b(score[i] / l);
+    if (a.s) {
+        int padded = ((n + a.s - 1) / a.s) * a.s;
+        for (int i = tid; i < padded; i += nt)
+            probabilities(a, h)[i] = i < n ? B(score[i] / l) : B(0.f);
+    } else {
+        for (int i = tid; i < n; i += nt)
+            score[i] = b(score[i] / l);
+    }
 }
 // Issue independent loads in groups. The sparse path obtains all group
 // IDs before the KV loads. Both leave the serial FP32 reduction intact.
@@ -727,7 +895,7 @@ KERNEL(quant) {
 }
 // One 16x128 weight block per warp. Rows are packed offline as uint4
 // operands in PTX m16n8k32 register order. The live column is replicated.
-template <int G, int S> D void routed(Args a) {
+template <int G, int S, bool Early = false> D void routed(Args a) {
     start(a);
     constexpr int R = G == 16 ? 1024 : 2048;
     // Independent BF16 and E4M3 tiles can be interleaved on a common grid.
@@ -757,13 +925,22 @@ template <int G, int S> D void routed(Args a) {
             asm volatile("cp.async.bulk.prefetch.L2.global [%0],%1;" ::"l"(weights), "n"(G * 2048)
                          : "memory");
     }
+    uint4 prefetched[G / S][4];
+    if constexpr (Early) {
+#pragma unroll
+        for (int g = warp; g < G; g += S) {
+#pragma unroll
+            for (int r = 0; r < 4; r++)
+                prefetched[g / S][r] = weights[(g * 4 + r) * 32 + lane];
+        }
+    }
     wait_in(a);
 #pragma unroll
     for (int g = warp; g < G; g += S) {
         float u = 0, v = 0, z = 0, t = 0;
 #pragma unroll
         for (int r = 0; r < 4; r++) {
-            uint4 w = weights[(g * 4 + r) * 32 + lane];
+            uint4 w = Early ? prefetched[g / S][r] : weights[(g * 4 + r) * 32 + lane];
             auto x = in + 32 * g + 8 * r + lane % 4;
             asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                          "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -796,6 +973,15 @@ KERNEL(gu8) {
 }
 KERNEL(gu16) {
     routed<16, 16>(a);
+}
+KERNEL(early_dn1) {
+    routed<4, 1, true>(a);
+}
+KERNEL(early_dn2) {
+    routed<4, 2, true>(a);
+}
+KERNEL(early_dn4) {
+    routed<4, 4, true>(a);
 }
 KERNEL(dn1) {
     routed<4, 1>(a);
@@ -864,6 +1050,7 @@ KERNEL(shared_act) {
     a.get(1)[idx] = B(b(silu(float(a.get(0)[idx + 257]))) * float(a.get(0)[idx + 257 + 512]));
 }
 KERNEL(combine) {
+    start(a);
     int i = idx;
     float s = 0;
 #pragma unroll

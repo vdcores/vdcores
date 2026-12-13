@@ -613,3 +613,24 @@ Median decode ms/token on one H100 80 GB, batch one, seed 81967, nine shuffled r
 | 8192 | 14.094 | 4.267 |
 
 All ten cases matched every split-graph logit and greedy ID in the untimed 160-step check. The faster experimental reduction matched 74 IDs. The independent PyTorch equations matched 13 of 16 teacher-forced top choices with minimum logit cosine 0.961. These checks cover different error sources. Wider numerical and task-quality validation remains open.
+
+### Converged policy and vLLM comparison
+
+The [new default](../../experiments/warp_factory/results/inst-qwen4-converged-h100.json.gz) retains the original parent and adds 109 measured dense and 107 indexed placements in 24 rounds. Each regime promoted three schedules, stopped after four misses, reopened for untried neighbors and stopped again after four misses. Cross-token CTA and SM prefetch hints failed the 0.4% promotion threshold. The last pass used the same winners as the first.
+
+Both winners load 128 packed values and BF16 probabilities at a time, keep a serial FP32 accumulator and overlap gate loads with recurrent updates. The dense schedule also uses PDL for PV and normalization weights. The indexed schedule uses a single-CTA radix selector through 8192 groups. At 8192 positions the CUPTI time attributed to PV fell from 527 to 192 µs and selection from 194 to 71 µs. Individual kernel times can overlap.
+
+In the final nine-round CUDA-event comparison against the previous winner, seed 20470, the geometric mean latency dropped 5.4% on small allocations and 11.8% at 2048, 4096 and 8192 positions on the 8448 allocation. The 13 checks include three shorter prefixes on that allocation. Every checked logit and greedy ID matched the parent over 208 steps.
+
+[Matched wall timings and continuations](../../experiments/warp_factory/results/inst-qwen4-vllm-h100.json.gz) use a single H100, batch one, 8448 positions and 64 timed greedy decode steps per request after the first output. These are seven-run medians in ms/token. The [procedure](../../experiments/warp_factory/qwen4/README.md#matched-vllm-run) describes timestamp boundaries and software versions.
+
+| Prompt tokens | WarpFactory | vLLM GPU n-gram | vLLM CPU n-gram |
+|---:|---:|---:|---:|
+| 16 | 3.244 | 3.552 | 3.775 |
+| 256 | 3.277 | 3.786 | 3.777 |
+| 1024 | 3.371 | 3.787 | 3.788 |
+| 2048 | 3.565 | 3.835 | 3.825 |
+| 4096 | 3.568 | 3.846 | 3.832 |
+| 8192 | 3.565 | 3.849 | 3.834 |
+
+Geometric mean latency was 9.2% lower than GPU-resident vLLM and 9.9% lower than CPU-offloaded vLLM. The GPU-resident runs shared 0–8 initial generated IDs across engines. No complete continuations matched. Repeated vLLM outputs varied at 4096 and 8192. These timings compare independent greedy runs with different possible expert routes. Quality parity remains unverified.
