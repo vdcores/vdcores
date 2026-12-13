@@ -107,6 +107,7 @@ def engine_warp(args, report):
     from qwen4.cuda import flow_version
     from qwen4.prefix import Rewind, restore
     from qwen4.runtime import Decoder
+    from qwen4.selection import install
     from qwen4.weights import load
 
     with gzip.open(args.policy, "rt") as f:
@@ -134,7 +135,7 @@ def engine_warp(args, report):
             windows=widths,
             window_options={k: v for k, v in options.items() if k != "flow"},
         )
-    model.install(policy)
+    report.update(install(model, r, full_logits=bool(args.ngram)))
     if r["validation"].get("implementation", model.lib.version) != model.lib.version:
         raise ValueError("Changed library since qualification")
     report.update(

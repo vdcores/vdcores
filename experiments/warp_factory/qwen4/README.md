@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [warp team search](#reproduce-the-warp-team-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [greedy output search](#reproduce-the-greedy-output-search).
 
 ## Reproduce
 
@@ -24,7 +24,7 @@ The demo takes raw text. It preallocates enough positions for this request or ac
 
 ## Full-window scheduling
 
-The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs one position at a time. A short request reserves at least 2052 physical rows for this policy so that its program counters refer to the same indexed SSA at every length. Application limits still apply. Cached positions below 2051 maintain the compressed keys needed after the transition. A graph whose entire interval is dense can omit selection.
+The underlying [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs one position at a time. A short request reserves at least 2052 physical rows for this policy so that its program counters refer to the same indexed SSA at every length. Application limits still apply. Cached positions below 2051 maintain the compressed keys needed after the transition. A graph whose entire interval is dense can omit selection.
 
 `--verify-window 8` enables a separate greedy decoder. It proposes continuations of suffixes up to eight tokens long from the latest 4096 IDs. A single-token match needs two previous occurrences. At low confidence the decoder calls the ordinary graph. A wider run computes exact model outputs for the proposed positions, including the known first input. It accepts matching drafts and one model prediction, then commits the recurrent state at that position. The emitter shares immutable weight packets among positions, versions recurrent writes and redistributes independent tiles across CTAs. An independent position can read the most recent writer of each convolution slot directly. True recurrent updates stay in order. The protected cache prefix remains unchanged. Later appends replace rejected tail rows before any read. Host proposal, verification, rejection and commit are in the decode time. Report this as time per **emitted** token. It depends on the data and can exceed ordinary latency.
 
@@ -65,6 +65,56 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the greedy output search
+
+The demo defaults to the [greedy schedule](../results/inst-qwen4-greedy-h100.json.gz). It publishes the next ID and cursor without materializing every logit. Use `--full-logits` to retain the complete BF16 projection. `--verify-window` uses that full projection for its single-position fallback. Passing a previous `--policy` without a selector also keeps the full projection. The ordinary `Decoder.install` API is unchanged. A caller using `selection.install` with a greedy report must consume IDs only. Its internal logit buffer is scratch and has no defined output.
+
+[greedy.py](greedy.py) recognizes a private 2048-wide BF16 projection feeding stable argmax and token publication. It replaces that subgraph after checking instruction ownership and the output contract. The scheduler reuses the prefix policy and can remove its final prefetch or redirect it to the new storage. [greedy.cuh](greedy.cuh) separates the following work.
+
+1. Prepare one or two signed byte digits per activation. A successor can issue immutable row reads before waiting on the activation through PDL.
+2. Score all rows with integer dot products. Vary the code width, memory access policy, rows per warp and warps per CTA. Each row also gets a conservative upper bound.
+3. Elect one representative per strided subset. Compute each representative with the original FP32 dot and BF16 rounding. An atomic maximum gives an attainable threshold. The high 32 bits order the score, the low 32 bits favor the smaller ID. Signed zeros tie.
+4. Recompute every row whose upper key can still win. Compare a static interval per warp, sharing masks in a CTA and global compaction into one to eight striped queues. The queues count every survivor via warp ballots and atomic reservations. A graph edge publishes the complete lists. Workers can process an initial number of entries by rank, then claim the remainder by atomic tickets. No capacity cutoff drops candidates.
+5. Combine the exact result with the threshold. Publish the ID and optionally advance the history in the same launch.
+
+#### Why the screen can skip a row
+
+For the actual BF16 operands `x,w`, let `x′,w′` be the integer encodings multiplied by their stored FP32 scales, with `E = ‖w − w′‖₂` and `N = ‖w‖₂`. The triangle and Cauchy–Schwarz inequalities give
+
+```text
+|x·w − x′·w′| ≤ ‖x‖₂ E + ‖x − x′‖₂ (N + E).
+```
+
+The fit only changes the tightness. The encoder measures the actual residual in FP64. Signed byte pairs reconstruct integer activations up to 16,000 exactly. Even twice the uncentered product sum is at most `2 × 2048 × 15 × 16000`, within signed 32-bit range. The DP4A estimate converts the centered integer once and applies the scales.
+
+For normal-range arithmetic the original dot has at most four FP32 fused multiply-adds, one pair sum, eight fragment adds and five shuffle adds along a path. Its absolute rounding error is bounded by `γ₁₈ ‖x‖₂ N`, with `γₖ = ku / (1 − ku)` and `u = 2⁻²⁴`. The device residual uses a fused subtraction with the same stored scale. Each nonnegative squared sum has at most eight local terms and two five-step trees. Including the square root, scale conversion, metadata cast, estimate and final additions, even a 128-rounding allowance is below `2⁻¹⁰`. The implementation adds `2⁻¹⁰ (‖x‖₂ + ‖x − x′‖₂) (N + E)` and an absolute `1e−10` for tiny terms before monotone BF16 rounding. The encoder rejects nonfinite weights and magnitudes above 1024. Nonfinite activations or magnitudes above 2³² force exhaustive refinement. These bounds apply to this reduction tree, storage and accumulator width. Recheck them when changing any of those.
+
+#### Search and validate
+
+Use the [causal prefix bank](#prefix-preparation-and-earlier-full-window-passes). The search replays 12 decoded steps three times per screen and 64 steps five times per confirmation. It checks activations and bounds against the full projection outside timing. Three rounds without a confirmed improvement stop a region. The explicit restart exchanges placements across regions and retains the measured history. To repeat just the matched controls, point `--controls` at the shipped greedy schedule.
+
+```bash
+export model
+export bank="$PWD/.agentlog/qwen4-full/bank"
+export out="$PWD/.agentlog/qwen4-greedy"
+mkdir -p "$out"
+python tests/script/warp_qwen4_greedy_check.py --archive
+na run bash -eu <<'RUN'
+python tests/script/warp_qwen4_greedy_check.py --gpu
+tune=(python tests/script/warp_qwen4_greedy.py --model "$model" --prefix-bank "$bank")
+"${tune[@]}" --output "$out/search.json.gz"
+"${tune[@]}" --output "$out/search.json.gz" --resume --extend
+"${tune[@]}" --controls "$out/search.json.gz" --output "$out/controls.json.gz"
+bench=(python tests/script/warp_qwen4_compare.py --engine warp --model "$model"
+    --capacity 1048576 --rounds 3 --steps 64 --policy "$out/search.json.gz")
+"${bench[@]}" --prefix-bank "$bank" --output "$out/warp.json" \
+    --lengths 16 256 1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 786432 1048511
+"${bench[@]}" --text-prompts experiments/warp_factory/qwen4/holdout.json --output "$out/text.json"
+RUN
+```
+
+Compare these with the ordinary `--ngram 0` vLLM runs from the full-window comparison below. `python -m qwen4.compare` validates the device UUID, checkpoint, prompt hashes, interval and sampling mode. For the measured effect of each connection and the actual number of ticket claims, see [greedy queue controls](RESULTS.md#greedy-queue-controls).
 
 ### Reproduce the warp team search
 

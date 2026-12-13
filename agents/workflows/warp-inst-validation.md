@@ -569,3 +569,9 @@ Follow the [full-window procedure](../../experiments/warp_factory/qwen4/README.m
 * Check `--interaction overlap tail joint` on each trial file. Compare the same queue against both its worker cap and the original direct grid. Inspect the raw samples before treating a change as useful. Replay the combined candidate through the full optimizer and its restart.
 * `warp_qwen4_flow_check.py --gpu` covers tied scores, slot reuse, different lookup widths and both barriers. After a new emitter, recheck ordinary and verified outputs and run `--archive` against the matched measurements.
 * After a plateau, use `--resume --extend --reprobe FAMILY` to include new proposals in the first screen while preserving measurements. To check a winner against the pre-exchange policy, use `--isolate-region REGION` with the same prefix bank. For two changed fields compare both individual edits and their combination with `flow_report --interaction`.
+
+### Check the Qwen4 greedy output contract
+
+* Use the [greedy search procedure](../../experiments/warp_factory/qwen4/README.md#reproduce-the-greedy-output-search) and the original full-projection report as parent. After a restart, check that each region has enough new rounds to plateau. Run the matched controls in a separate output file.
+* Run `python tests/script/warp_qwen4_greedy_check.py --archive` and, on Hopper, `na run python tests/script/warp_qwen4_greedy_check.py --gpu`. The archive check recomputes promotion decisions, checks queue counters against the static assignment and compares each complete continuation with the full-logit archive. The GPU check forces overflow of the offline wave, queue reuse, ties and nonfinite activations.
+* Measure synchronized wall time with the selected `--policy` and the same prompt bank and GPU UUID as vLLM. Keep prefill and the first generated ID outside timing. Use the full-logit decoder to validate bounds and exact IDs outside timed replays.

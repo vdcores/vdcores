@@ -1,12 +1,69 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-**The median latency of ordinary WarpFactory (WF) met the 40% reduction target at 7 of 14 measured lengths.** Its geometric mean latency was 39.1% lower than ordinary vLLM. With up to seven n-gram drafts on both engines, WF latency was 5.8% lower. At 16 prompt tokens the target is 2.278 ms. WF ran 0.129 ms below it. At 1,048,511 prompt tokens the target is 2.387 ms. WF ran 0.184 ms above it.
+**Greedy WarpFactory reduced latency by 43.13% against ordinary vLLM across the 14 measured lengths.** The 40% target was met at 12 lengths. At 786,432 and 1,048,511 prompt tokens, median latency was 1.6 and 30.1 µs above target. This comparison uses one position per step with speculation disabled in both engines.
 
 ## How to read the measurements
 
 Each time is **milliseconds per emitted decode token** at batch one. The token interval excludes prefill and the first generated ID. Each trial emits 65 IDs and times the last 64. Each row gives the median of three trials after warmup. The longest request reaches the checkpoint limit of 1,048,576 positions. Both engines used the same H100 80 GB HBM3 UUID, FP8 checkpoint index, tokenized prompts, BF16 KV and greedy decoding. No prefix cache was enabled. The vLLM samples are from the earlier benchmark on this same GPU. The vLLM build was `0.35.0rc1.dev887+g5d8fb5b03` with the learned n-gram table on device.
 
 WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. The last column changes both the engine and the decoding method. It measures the benefit over a deployment with speculation turned off in vLLM.
+
+### Single-position greedy decode
+
+The greedy schedule uses the ID as the live output of the last projection. The full column retains the previous schedule that computes all logits. Each reduction compares the new greedy path to ordinary on-device vLLM. The final column is the difference from 60% of vLLM latency in µs. Negative values meet the target.
+
+| Prompt tokens | Full WF | Greedy WF | vLLM | Reduction | Gap (µs) |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 2.149 | 2.003 | 3.796 | 47.25% | -275.1 |
+| 256 | 2.163 | 2.007 | 3.801 | 47.20% | -273.8 |
+| 1,024 | 2.203 | 2.048 | 3.806 | 46.19% | -235.7 |
+| 2,048 | 2.301 | 2.142 | 3.847 | 44.32% | -166.3 |
+| 4,096 | 2.304 | 2.147 | 3.859 | 44.37% | -168.8 |
+| 8,192 | 2.310 | 2.154 | 3.863 | 44.24% | -163.7 |
+| 16,384 | 2.325 | 2.168 | 3.887 | 44.22% | -164.0 |
+| 32,768 | 2.364 | 2.206 | 3.909 | 43.57% | -139.4 |
+| 65,536 | 2.349 | 2.189 | 3.703 | 40.88% | -32.6 |
+| 131,072 | 2.362 | 2.206 | 3.730 | 40.86% | -31.9 |
+| 262,144 | 2.393 | 2.237 | 3.762 | 40.53% | -19.9 |
+| 524,288 | 2.455 | 2.297 | 3.837 | 40.12% | -4.7 |
+| 786,432 | 2.514 | 2.356 | 3.923 | 39.96% | +1.6 |
+| 1,048,511 | 2.571 | 2.417 | 3.978 | 39.24% | +30.1 |
+| **Geometric mean** | 2.337 | 2.181 | 3.835 | 43.13% | |
+
+The [14-length archive](../results/inst-qwen4-greedy-full-window-h100.json.gz) retains warm synchronized trials and ordinary vLLM samples including the earlier separate offload control. On [five independent text prompts](../results/inst-qwen4-greedy-holdout-h100.json.gz) the geometric means were 1.993 ms for greedy WF and 3.801 ms for vLLM, a 47.56% reduction. All 57 measured continuations matched the full-projection WF archive token for token, including the first ID. Complete WF and vLLM outputs agreed in 2 of 42 trials across lengths and 3 of 15 text trials. These are independent greedy trajectories. A speed comparison does not establish equivalent outputs or model quality.
+
+The [search](../results/inst-qwen4-greedy-h100.json.gz) tested 296 placements in 33 rounds. It made 7 promotions, 3 after restarting. All four regions stopped twice after three successive rounds without a confirmed improvement. Final validation checked 222,494,720 row bounds and all 896 input activations and greedy IDs against the preceding full projection. There were no mismatches or violated bounds. [Method and rerun instructions](README.md#reproduce-the-greedy-output-search) describe the arithmetic and the output contract.
+
+### Greedy queue controls
+
+The projection has 248,320 rows. All selected placements read four-bit weight codes, split the activation into two signed digits, assign a row to a warp in four-warp CTAs and retarget an earlier prefetch. Each seed CTA nominates one row for exact evaluation. The first two regions use 768 four-warp CTAs, the third uses 256 eight-warp CTAs and the fourth uses 256 four-warp CTAs. A second pass compacts every row that can still win into one queue. The first 2,112 entries have predetermined workers in 528 CTAs. Atomic ticket claims cover any excess. The final reduction publishes the next token and advances history together.
+
+[Matched controls](../results/inst-qwen4-greedy-controls-h100.json.gz) report five shuffled 64-step blocks per length. Each cost is the median paired change in µs per decoded token relative to the chosen schedule. Positive numbers cost time. The count is the median number of rows actually enqueued per step. The spill column counts steps out of 64 that issued any dynamic claims. Counts come from a separate untimed replay.
+
+| Tokens | Rows | Spill | Warp intervals | CTA masks | All tickets | Eight queues | Eight, all tickets | PDL | No prefetch | Separate advance | Three bits |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1198 | 24 | +16.1 | +19.9 | -0.6 | -1.5 | +1.8 | -0.4 | -0.9 | +0.2 | +162.8 |
+| 256 | 278.5 | 5 | +16.3 | +16.8 | +0.7 | -0.6 | +2.0 | -1.4 | -0.8 | +1.1 | +55.1 |
+| 1024 | 193.5 | 1 | +15.7 | +13.6 | +0.3 | -1.0 | +1.7 | -1.0 | +0.2 | +0.5 | +16.8 |
+| 2048 | 161.5 | 0 | +14.5 | +11.8 | +0.7 | +0.0 | +1.8 | -1.8 | +0.5 | +0.4 | +19.0 |
+| 4096 | 227 | 1 | +15.7 | +13.1 | +1.5 | +0.0 | +2.3 | -1.2 | +0.2 | -0.1 | +19.3 |
+| 8192 | 178.5 | 0 | +15.2 | +11.5 | +0.6 | -0.2 | +1.3 | -1.8 | +1.6 | +0.2 | +13.3 |
+| 16384 | 205.5 | 0 | +14.9 | +11.5 | +0.8 | -0.4 | +1.4 | -2.3 | +0.7 | -0.6 | +13.8 |
+| 32768 | 180 | 0 | +14.1 | +10.9 | -0.8 | -1.5 | +0.7 | -3.2 | +0.6 | -1.1 | +6.1 |
+| 65536 | 199 | 0 | +16.2 | +12.3 | +2.2 | +0.8 | +2.1 | +0.4 | +1.6 | +2.3 | +12.6 |
+| 131072 | 110 | 0 | +13.0 | +9.0 | +1.8 | +1.1 | +1.5 | -0.4 | +1.0 | +2.6 | -5.9 |
+| 262144 | 80.5 | 0 | +11.7 | +7.4 | +0.4 | +0.1 | +1.1 | -1.3 | +0.4 | +1.4 | +4.9 |
+| 524288 | 87 | 0 | +11.5 | +6.5 | +0.6 | +0.4 | +1.4 | -1.1 | +0.8 | +0.4 | -2.0 |
+| 786432 | 147.5 | 0 | +13.2 | +7.9 | +0.2 | -0.8 | +1.1 | -1.8 | +0.5 | -0.4 | -1.2 |
+| 1048511 | 104 | 0 | +11.4 | +6.1 | +0.1 | -0.2 | +0.7 | -1.1 | -0.0 | -0.2 | -5.1 |
+
+At 16 tokens the queue ranged up to 41,397 rows. At the context limit it peaked at 745. Only 31 of the 896 steps needed dynamic claims. The producer still used atomic reservations to compact the rows on every step with survivors. Median savings across lengths were 14.7 µs over independent warp intervals and 11.5 µs over CTA mask sharing. The incremental cost of claiming every job by ticket was 0.6 µs at the median length. This explains how compaction can win even on traces with no dynamic claims.
+
+The last five controls change striping plus the static prefix, enable PDL between activation packing and scoring, remove the upstream code prefetch, restore a separate history update, or use three-bit codes. The last option reads less but its wider bounds can send many more rows to exact evaluation. PDL and three bits won at some longer lengths in these independent controls. Check their interaction over a full region before promotion. Results for atomic arrivals and queues on regular FP8 projection work appear [below](#sharing-rank-work-and-overlapping-the-final-reduction).
+
+## Earlier full-projection and speculative comparisons
+
+The following tables retain the full-projection baseline (39.1% ordinary latency reduction, 7 lengths at the target) and the previous opt-in verification path. They predate the greedy rewrite.
 
 ### Repeated records
 

@@ -14,12 +14,13 @@ FACTORY = Path(__file__).resolve().parents[3] / "experiments/warp_factory"
 sys.path.insert(0, str(FACTORY))
 from qwen4.cuda import flow_version
 from qwen4.runtime import MAX_CONTEXT, Decoder
+from qwen4.selection import install
 from qwen4.weights import load
 
-DEFAULT = FACTORY / "results/inst-qwen4-flow-h100.json.gz"
+DEFAULT = FACTORY / "results/inst-qwen4-greedy-h100.json.gz"
 
 
-def read_policy(path, model):
+def read_report(path, model):
     with (gzip.open if path.suffix == ".gz" else open)(path, "rt") as stream:
         report = json.load(stream)
     index = json.loads((model / "model.safetensors.index.json").read_text())
@@ -29,7 +30,11 @@ def read_policy(path, model):
     backend = report.get("config", {}).get("backend")
     if backend is not None and backend != flow_version():
         raise ValueError("Emitter changed since policy qualification")
-    return report["validation"]["policy"]
+    return report
+
+
+def read_policy(path, model):
+    return read_report(path, model)["validation"]["policy"]
 
 
 def generate(decoder, ids, count, stop, windows=None):
@@ -88,7 +93,8 @@ def main(args):
         or not len(ids) + args.max_new_tokens - 1 <= capacity <= MAX_CONTEXT
     ):
         raise ValueError("Provide text and a continuation within the cache limit")
-    policy = [[0, {}]] if args.split else read_policy(args.policy, args.model)
+    report = {"validation": {"policy": [[0, {}]]}} if args.split else read_report(args.policy, args.model)
+    policy = report["validation"]["policy"]
     weights = load(args.model)
     torch.cuda.empty_cache()
     # Full-flow policy PCs refer to the index-maintaining SSA graph.
@@ -105,7 +111,7 @@ def main(args):
             [w for w in (1, 2, 3, 4, 6, 8) if w <= args.verify_window],
             direct=True,
         )
-    model.install(policy)
+    install(model, report, full_logits=bool(args.verify_window or args.full_logits))
     stop = set() if args.ignore_eos else {248044, 248046}
     tokens, elapsed = generate(model, ids, args.max_new_tokens, stop, windows)
     print(tokenizer.decode(tokens, skip_special_tokens=True))
@@ -130,6 +136,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--capacity", type=int)
     parser.add_argument("--policy", type=Path, default=DEFAULT)
+    parser.add_argument("--full-logits", action="store_true", help="Materialize the complete logit vector")
     parser.add_argument("--split", action="store_true", help="Run the split control schedule")
     parser.add_argument("--ignore-eos", action="store_true", help="Avoid per-token host synchronization")
     main(parser.parse_args())
