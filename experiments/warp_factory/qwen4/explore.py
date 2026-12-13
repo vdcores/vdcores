@@ -127,6 +127,29 @@ def private_grids(sms, resident):
         yield dict(index_threads=threads, index_tiles=blocks, hist_tiles="cta")
 
 
+def rank_moves(options, lower, upper, sms):
+    """Retile the ordered scan and the preceding producers on the same score range."""
+    limit = options.get("direct_groups", 0)
+    # Local counting, including the identity of the final writer, is
+    # independent of the number of CTAs needed above the dispatch limit.
+    batches = [n for n in DOMAIN["mask_tiles"] if n]
+    if lower <= limit:
+        # At most two live stripes can be scanned by a single warp.
+        warps = (False, True) if lower <= 1024 else (False,)
+        grids = sorted(DOMAIN["index_tiles"], key=lambda n: abs(n - sms))
+        for prefix, warp in product((True, False), warps):
+            patch = dict(rank_prefix=prefix, rank_warp=warp)
+            yield patch
+            for batch in sorted(batches, key=lambda n: abs(512 / n - sms)):
+                yield dict(patch, mask_tiles=batch)
+                yield dict(patch, mask_tiles=batch, index_tiles=grids[0])
+    if upper > limit:
+        for reuse, vote in product((True, False), repeat=2):
+            yield dict(rank_reuse=reuse, mask_vote=vote)
+            for batch in sorted(batches, key=lambda n: abs(upper / (512 * n) - sms)):
+                yield dict(rank_reuse=reuse, mask_vote=vote, mask_tiles=batch)
+
+
 def choices(m, options, profile):
     """Generate moves over repeated operand shapes. Ranges can cross cuts."""
     calls = skeleton(m, options)
@@ -540,6 +563,10 @@ def choices(m, options, profile):
         live = max(int(n) for n in profile["rows"]) // 4
         if live > 512 and options.get("index_lanes"):
             tiles = (live + 511) // 512
+            low = max(513, min(map(int, profile["rows"])) // 4)
+            for edit in rank_moves(options, low, live, sms):
+                if any(options.get(k, False) != v for k, v in edit.items()):
+                    yield field("refine", edit, score)
             for read in DOMAIN["index_read"]:
                 if read != options.get("index_read", "default"):
                     yield field("read", dict(index_read=read), score)

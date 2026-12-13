@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [handoff search](#reproduce-the-handoff-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [cutoff refinement](#reproduce-cutoff-refinement).
 
 ## Reproduce
 
@@ -64,6 +64,80 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce cutoff refinement
+
+Start with the [causal prefix bank](#prefix-preparation-and-earlier-full-window-passes) and the environment above. Use a fresh output directory. The two sets of controls have different reference policies. The direct controls start in the second region and the publication controls start in the last. Use the same GPU for each pair of trials and traces.
+
+```bash
+export model
+export out="$PWD/.agentlog/qwen4-refine"
+export bank="$PWD/.agentlog/qwen4-full/bank"
+export parent="$PWD/experiments/warp_factory/results/inst-qwen4-trigger-h100.json.gz"
+mkdir -p "$out"
+na run bash -eu <<'RUN'
+common=(--model "$model" --prefix-bank "$bank")
+for mode in direct published; do
+    if [[ $mode == direct ]]; then
+        points=(2048 4096 8192 16384 32768)
+        arms=(prefix warp prefix-warp tiles-8 tiles-8-prefix tiles-8-both)
+    else
+        points=(65536 131072 524288 1048511)
+        arms=(reuse vote tiles-2 tiles-2-reuse tiles-2-both)
+    fi
+    python tests/script/warp_qwen4_connections.py "${common[@]}" --parent "$parent" \
+        --refine "$mode" --points "${points[@]}" --seed 628912 --output "$out/$mode.json.gz"
+    python tests/script/warp_qwen4_signals.py "${common[@]}" --trials "$out/$mode.json.gz" \
+        --output "$out/$mode-signals.json.gz" --arms "${arms[@]}" combined \
+        link-w264-q8-p1 link-static-264 link-w512-q1-p1 link-static-512
+done
+RUN
+common=(--model "$model" --prefix-bank "$bank")
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" \
+    --parent "$parent" --warm "$parent" --trials "$out/direct.json.gz" \
+    --trials "$out/published.json.gz" --exchange --probe refine --width 9 \
+    --epochs 28 --seed 148162 --output "$out/flow.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" --parent "$out/flow.json.gz" \
+    --seed 52819 --tile-widths --rounds 10 --output "$out/layout.json.gz"
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" --policy "$out/flow.json.gz" \
+    --output "$out/exposure.json.gz"
+python -m qwen4.flow_report --queues --timeline "$out/flow.json.gz" \
+    "$out/direct.json.gz" "$out/published.json.gz"
+```
+
+For a custom run, use `$bank` for the prefix bank in the [matched benchmark](#matched-full-window-and-ordinary-text-runs). The verifier reads `experiments/warp_factory/results/inst-qwen4-layout-h100.json.gz`. Use the matching layout there when evaluating a new policy. The stored verifier layout and policy already match for the checked-in run.
+
+#### Choosing the work per warp
+
+`rank_moves` in `explore.py` varies the number of entries per CTA, the grid issuing the scores and the warps resolving the threshold. `index.cuh::rank_digits` works on both the local tile and a list of candidates gathered by the last arriving CTA. Both keep the output order of all scores above the cutoff, followed by the first required ties.
+
+| Option | When available | Change and cost |
+|---|---|---|
+| `rank_prefix` | A local tile holds every live score | Count positive values in 512 coarse bins. An interior bin fixes the high bits, leaving two 9-bit passes. A cutoff in a saturated bin requires all four passes. If fewer than 512 positive scores exist, fill the rest with the earliest zeroes. |
+| `rank_warp` | Up to 1,024 scores in two stripes | Give all 32 ballot counts to one warp. Larger tiles keep the cooperating block. |
+| `rank_reuse` | A last arriving CTA has collected a global candidate list with an interior cutoff | Keep the previous rank and prefix in registers, then let each reader clear its own bin before publishing the next key. Extra live values can outweigh the saved barriers. |
+
+The optimizer only transfers timing evidence for an option when its dispatch path can run on the target inputs. Reprice global worker counts after changing the local layout. The [paired results](RESULTS.md#cutoff-selection-and-worker-costs) include the capped cyclic assignment and the incremental ticket cost.
+
+#### Measure one change on two schedules
+
+Use `--marginals REGION` to price each edit in a region's first promotion alone and as the last addition. It groups repeated changes by field and before/after values. Register coordinates are relative to their owner. The two plans must cover the same instruction ranges and the tested edits must be legal separately. The cost grows linearly with the number of edits. Use `--factor-first` for all combinations of up to six placement groups. These commands use the checked-in promotion history.
+
+```bash
+trial=(python tests/script/warp_qwen4_connections.py --model "$model" --prefix-bank "$bank" \
+    --parent experiments/warp_factory/results/inst-qwen4-flow-h100.json.gz)
+na run "${trial[@]}" --marginals 0 --points 16 256 1024 --steps 16 --repeats 13 \
+    --seed 41245 --output "$out/marginals-0.json.gz"
+na run "${trial[@]}" --marginals 2 --points 65536 131072 262144 \
+    --seed 318575 --output "$out/marginals-2.json.gz"
+na run "${trial[@]}" --marginals 3 --points 524288 786432 1048511 --steps 16 --repeats 13 \
+    --seed 41245 --output "$out/marginals-3.json.gz"
+python -m qwen4.flow_report "$out"/marginals-*.json.gz
+```
+
+`only-*` measures the change against the original plan. `omit-*` measures removal against the complete plan. Reverse that sign to report what the last addition cost. The [paired replays](RESULTS.md#recheck-the-promoted-combinations) show both values.
 
 ### Reproduce the handoff search
 

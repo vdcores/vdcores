@@ -511,6 +511,32 @@ def read_controls(base, sms):
     return arms, parents
 
 
+def rank_controls(base, sms, direct):
+    """Vary one histogram, scan or publication choice on a fixed input layout."""
+    arms, parents, add = controlled_edits(base)
+    if direct:
+        add("prefix", rank_prefix=True)
+        add("warp", rank_warp=True)
+        add("prefix-warp", "prefix", rank_prefix=True, rank_warp=True)
+        for batch in (2, 4, 8, 16):
+            name = f"tiles-{batch}"
+            add(name, mask_tiles=batch)
+            add(name + "-prefix", name, mask_tiles=batch, rank_prefix=True)
+            add(name + "-both", name + "-prefix", mask_tiles=batch, rank_prefix=True, rank_warp=True)
+        add("combined", "prefix-warp", mask_tiles=8, rank_prefix=True, rank_warp=True, index_tiles=sms)
+    else:
+        add("reuse", rank_reuse=True)
+        add("vote", mask_vote=True)
+        add("combined", "vote", rank_reuse=True, mask_vote=True)
+        for batch in (1, 2, 8, 16):
+            name = f"tiles-{batch}"
+            add(name, mask_tiles=batch)
+            add(name + "-reuse", name, mask_tiles=batch, rank_reuse=True)
+            add(name + "-both", name + "-reuse", mask_tiles=batch, rank_reuse=True, mask_vote=True)
+    reprice_links(arms, parents, "combined", sms, "link-")
+    return arms, parents
+
+
 def timing_controls(base, sms):
     """Reprice the same warp assignment under four different publication scopes."""
     arms, parents, add = controlled_edits(base)
@@ -808,6 +834,58 @@ def factor_promotion(base, rounds):
     return base, arms, dict.fromkeys(arms, "incumbent")
 
 
+def marginals(version, region):
+    """Price each edit alone and each omission in O(number of edits) replays."""
+    from qwen4.evidence import changes, revise
+
+    step = next((s for s in version["states"][region]["rounds"] if s.get("promotion")), None)
+    if step is None:
+        raise ValueError("Select a region with a promotion")
+    base = version["initial"][region]
+    target = step["candidates"][step["promotion"]][1]
+    if base["flow"].keys() != target["flow"].keys():
+        raise ValueError("Marginals require identical placement boundaries")
+    # Tie identical edits at repeated sites. Register keys are absolute
+    # instruction offsets, so compare those relative to the owning cut.
+    edits = {}
+    names = {}
+
+    def signature(pc, k, value):
+        if k == "registers" and isinstance(value, dict):
+            value = {int(addr) - int(pc): cap for addr, cap in value.items()}
+        return json.dumps(value, sort_keys=True)
+
+    for pc in sorted(base["flow"], key=int):
+        a, b = base["flow"][pc], target["flow"][pc]
+        if a.get("length", 1) != b.get("length", 1):
+            raise ValueError("Marginals require identical placement boundaries")
+        for k in sorted(changes(a, b)):
+            group = k, signature(pc, k, a.get(k)), signature(pc, k, b.get(k))
+            name = names.setdefault(group, f"{k}-{pc}")
+            edits.setdefault(name, []).append((pc, k))
+    for k in sorted(changes(base, target).keys() - {"flow"}):
+        edits[k] = [(None, k)]
+
+    def apply(src, dst, fields):
+        out = dict(src, flow=src["flow"].copy())
+        for pc, field in fields:
+            a, b = (src, dst) if pc is None else (src["flow"][pc], dst["flow"][pc])
+            patch = {field: changes(a, b)[field]}
+            if pc is None:
+                out = revise(out, patch)
+            else:
+                out["flow"][pc] = revise(out["flow"][pc], patch)
+        return out
+
+    arms, parents = {"full": target}, {"full": "incumbent"}
+    for name, fields in edits.items():
+        arms["only-" + name] = apply(base, target, fields)
+        arms["omit-" + name] = apply(target, base, fields)
+        parents["only-" + name] = "incumbent"
+        parents["omit-" + name] = "full"
+    return base, arms, parents
+
+
 def paired(rows, key, parent):
     result = {}
     for n, row in rows.items():
@@ -831,7 +909,7 @@ def run(args):
     # The same indexed parent covers the dense identity path and longest cache.
     # Disable early register issue for this matched comparison. Otherwise some
     # arms alone can fill their first register packet before dependency acquire.
-    factor = args.factor_restart is not None or args.factor_first is not None
+    factor = any(x is not None for x in (args.factor_restart, args.factor_first, args.marginals))
     if not factor:
         base = dict(version["validation"]["policy"][-1][1], stage_in=False)
     workers = 2 * torch.cuda.get_device_properties(0).multi_processor_count
@@ -845,6 +923,12 @@ def run(args):
     elif args.coupled:
         base = version["validation"]["policy"][-1][1]
         arms, parents = coupled(base, workers)
+    elif args.marginals is not None:
+        base, arms, parents = marginals(version, args.marginals)
+    elif args.refine:
+        direct = args.refine == "direct"
+        base = version["validation"]["policy"][1 if direct else -1][1]
+        arms, parents = rank_controls(base, workers // 2, direct)
     elif args.timing:
         base = version["validation"]["policy"][-1][1]
         info = registers.inspect(m, base)
@@ -961,6 +1045,12 @@ if __name__ == "__main__":
     )
     group.add_argument(
         "--isolate", action="store_true", help="Separate field changes in the last region after restart"
+    )
+    group.add_argument(
+        "--marginals", type=int, metavar="REGION", help="Test each edit alone and omitted from a promotion"
+    )
+    group.add_argument(
+        "--refine", choices=("direct", "published"), help="Compare cutoff selection on local and global tiles"
     )
     group.add_argument(
         "--timing", action="store_true", help="Compare issue points, CTA arrivals and cluster handoffs"

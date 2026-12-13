@@ -135,11 +135,22 @@ def edits(calls, plan, source, trials, points):
         # Keep the measured CTA width, grid and scratch scope together.
         delta = changes(before, after)
         if delta and plan.get("index_lanes"):
-            for keys, threshold in (
-                ({"mask_columns", "mask_pairs", "mask_tiles", "mask_vote"}, max(512, plan.get("direct_groups", 0))),
-                ({"index_lanes", "index_rows", "index_threads", "index_tiles", "hist_tiles", "index_read"}, 512),
+            limit = max(512, plan.get("direct_groups", 0))
+            local = {"rank_prefix", "rank_warp"}
+            counts = {"mask_columns", "mask_pairs", "mask_tiles", "mask_vote", "rank_reuse"}
+            layout = {"index_lanes", "index_rows", "index_threads", "index_tiles", "hist_tiles", "index_read"}
+            for keys, first, last in (
+                (counts, limit, None),
+                (layout, 512, None),
+                (local | {"mask_tiles", "index_tiles"}, 512, limit),
             ):
-                if delta.keys() <= keys and max(points) // 4 > threshold:
+                # A direct selection transfer needs live local work. Mere
+                # grid changes keep their original publication constraint.
+                if last is not None and not delta.keys() & local:
+                    continue
+                if delta.keys() <= keys and any(
+                    n // 4 > first and (last is None or n // 4 <= last) for n in points
+                ):
                     patch = {k: v for k, v in delta.items() if plan.get(k, ABSENT) != v}
                     if patch and all(plan.get(k, ABSENT) == before.get(k, ABSENT) for k in patch):
                         yield Edit(gain, {}, {}, frozenset(), patch)

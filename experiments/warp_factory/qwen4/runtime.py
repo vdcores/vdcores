@@ -21,6 +21,9 @@ DOMAIN = {
     "index_threads": tuple(range(64, 513, 64)),
     "mask_pairs": (False, True),
     "mask_vote": (False, True),
+    "rank_prefix": (False, True),
+    "rank_warp": (False, True),
+    "rank_reuse": (False, True),
     "mask_columns": (0, 1, 2, 4, 8, 16),
     "mask_tiles": (0, 1, 2, 4, 8, 16),
     "direct_groups": (0, 1024, 2048, 4096, 8192),
@@ -397,6 +400,9 @@ def compile_graph(model, options):
                 512,
                 x + ["position"] + y + ["index_work"],
                 n=o.get("mask_columns", 0),
+                flags=(4 if o.get("rank_prefix") else 0)
+                | (8 if o.get("rank_warp") else 0)
+                | (16 if o.get("rank_reuse") else 0),
                 s=o.get("direct_groups", 0),
                 lib=model.index_lib,
             )

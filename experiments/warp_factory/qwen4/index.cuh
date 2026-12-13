@@ -223,10 +223,37 @@ D void overflow_select(const U *score, int n, int *out) {
     }
 }
 
+// Both a local tile and a last-arrival CTA can resume from a known
+// prefix. Cache the previous key and rank before the shared prefix scan.
+// Its barriers let each reader clear its own bin before publication.
+template <bool Redux, int Items>
+D void rank_digits(const U (&value)[Items], int n, int first, U mask, U &key, int &needed, int *hist) {
+    for (int shift = first; shift >= 0; shift -= 9) {
+        U prefix = key;
+        int target = needed;
+#pragma unroll
+        for (int j = 0; j < Items; j++) {
+            U v = value[j];
+            if ((v & mask) == prefix && j * 512 + tid < n)
+                atomicAdd(hist + ((v >> shift) & 511), 1);
+        }
+        __syncthreads();
+        int count = hist[511 - tid];
+        int scan = block_prefix<Redux>(count);
+        hist[511 - tid] = 0;
+        if (scan >= target && scan - count < target) {
+            key = prefix | (U(511 - tid) << shift);
+            needed = target - scan + count;
+        }
+        __syncthreads();
+        mask = ~0u << shift;
+    }
+}
+
 // Each thread owns Items scores. All 16 warps publish their ballots
 // together and scan the counts once across both items and warps.
 // Histograms cover all bits, including zero and identical scores.
-template <int Items> D void compact_stripes(Args a, int n) {
+template <int Items, bool Refine = false> D void compact_stripes(Args a, int n) {
     U value[Items];
     __shared__ int hist[512], needed;
     __shared__ U key;
@@ -242,27 +269,33 @@ template <int Items> D void compact_stripes(Args a, int n) {
     }
     __syncthreads();
     U mask = 0;
+    if constexpr (Refine) {
+        // The rank can often be determined by a shorter prefix. The
+        // saturated end bins contain multiple prefixes, so retain the
+        // full pass for those bins.
 #pragma unroll
-    for (int shift = 27; shift >= 0; shift -= 9) {
-        U prefix = key;
-        int target = needed;
-#pragma unroll
-        for (int j = 0; j < Items; j++) {
-            U v = value[j];
-            if ((v & mask) == prefix && j * 512 + tid < n)
-                atomicAdd(hist + ((v >> shift) & 511), 1);
-        }
+        for (int j = 0; j < Items; ++j)
+            if (value[j])
+                atomicAdd(hist + coarse(value[j]), 1);
         __syncthreads();
-        int count = hist[511 - tid];
-        int scan = block_prefix(count);
-        hist[511 - tid] = 0;
-        if (scan >= target && scan - count < target) {
-            key = prefix | (U(511 - tid) << shift);
-            needed = target - scan + count;
+        int bin = 511 - tid;
+        int count = hist[bin];
+        int scan = block_prefix<true>(count);
+        hist[bin] = 0;
+        if (scan >= 512 && scan - count < 512 && bin > 0 && bin < 511) {
+            key = U(bin + 119 * 32) << 18;
+            needed = 512 - scan + count;
         }
+        // All positive entries and the first (512 - scan) zeroes win.
+        // A negative count marks a complete key of zero.
+        if (tid == 511 && scan < 512)
+            needed = scan - 512;
         __syncthreads();
-        mask = ~0u << shift;
+        if (key)
+            mask = ~0u << 18;
     }
+    int first = Refine && needed < 0 ? -1 : (mask ? 9 : 27);
+    rank_digits<Refine>(value, n, first, mask, key, needed, hist);
     // Strictly greater values precede the threshold ties. The low
     // and high halves each count at most 8192 entries.
     U high[Items], equal[Items];
@@ -274,15 +307,22 @@ template <int Items> D void compact_stripes(Args a, int n) {
             hist[j * 16 + warp] = __popc(high[j]) + (__popc(equal[j]) << 16);
     }
     __syncthreads();
-    int count = tid < Items * 16 ? hist[tid] : 0;
-    hist[tid] = block_prefix(count) - count;
+    if (Items == 2 && (a.flags & 8)) {
+        if (!warp) {
+            int count = hist[lane];
+            hist[lane] = inclusive(count) - count;
+        }
+    } else {
+        int count = tid < Items * 16 ? hist[tid] : 0;
+        hist[tid] = block_prefix<Refine>(count) - count;
+    }
     __syncthreads();
     U prior = (1u << lane) - 1;
 #pragma unroll
     for (int j = 0; j < Items; j++) {
         int start = hist[j * 16 + warp];
         int dst = value[j] > key ? (start & 65535) + __popc(high[j] & prior)
-                                 : 512 - needed + (start >> 16) + __popc(equal[j] & prior);
+                                 : 512 - abs(needed) + (start >> 16) + __popc(equal[j] & prior);
         int i = j * 512 + tid;
         if (dst < 512 && i < n && value[j] >= key)
             a.get<int>(2)[dst] = i;
@@ -290,7 +330,9 @@ template <int Items> D void compact_stripes(Args a, int n) {
 }
 
 template <int Items, int Batch> D void select_short(Args a, int n) {
-    if constexpr (Batch)
+    if (a.flags & 4)
+        compact_stripes<Items, true>(a, n);
+    else if constexpr (Batch)
         compact_stripes<Items>(a, n);
     else
         compact_groups<Items>(a);
@@ -532,22 +574,28 @@ template <int Batch, bool Redux, bool Pairs = false, bool Vote = false> D void s
             key = U(cut + 119 * 32) << 18;
         __syncthreads();
         U val[2] = {keys[tid], tid + 512 < len ? keys[tid + 512] : 0};
-        for (int shift = 9; shift >= 0; shift -= 9) {
+        if (a.flags & 16) {
             chosen[tid] = 0;
             __syncthreads();
-            for (int j = 0; j < 2; j++)
-                if ((val[j] >> (shift + 9)) == (key >> (shift + 9)))
-                    atomicAdd(chosen + ((val[j] >> shift) & 511), 1);
-            __syncthreads();
-            int v = chosen[511 - tid];
-            int rank = block_prefix<Redux>(v);
-            bool pick = rank >= missing && rank - v < missing;
-            __syncthreads();
-            if (pick) {
-                key |= U(511 - tid) << shift;
-                missing -= rank - v;
+            rank_digits<Redux>(val, len, 9, ~0u << 18, key, missing, chosen);
+        } else {
+            for (int shift = 9; shift >= 0; shift -= 9) {
+                chosen[tid] = 0;
+                __syncthreads();
+                for (int j = 0; j < 2; j++)
+                    if ((val[j] >> (shift + 9)) == (key >> (shift + 9)))
+                        atomicAdd(chosen + ((val[j] >> shift) & 511), 1);
+                __syncthreads();
+                int v = chosen[511 - tid];
+                int rank = block_prefix<Redux>(v);
+                bool pick = rank >= missing && rank - v < missing;
+                __syncthreads();
+                if (pick) {
+                    key |= U(511 - tid) << shift;
+                    missing -= rank - v;
+                }
+                __syncthreads();
             }
-            __syncthreads();
         }
         if constexpr (Vote) {
             write_ballots(a, val, key, missing, ids);
