@@ -550,3 +550,8 @@ Follow the [full-window procedure](../../experiments/warp_factory/qwen4/README.m
 * Run `python -m qwen4.flow_report --resources` on the paired wave archive. Compare occupancy, grid wave count and latency for the same entry points. Use `--incumbent` to compare directly with full dispatch. Medians of nested differences need not add.
 * Rebuild the verification layout after changing the emitter or the longest region's window options. Test the three load policies, ragged tiles, ties, and scratch drainage with `warp_qwen4_flow_check.py --gpu`. Run the archive check after the wall measurements, including exact continuation comparison with the preceding policy.
 * `--factor-first REGION` prices the first promotion before exchange. Use `--factor-restart REGION` for the first one after exchange. Compare each subset against both the initial assignment and the full promotion on paired replays. Check that all groups together exactly reconstruct the promoted placement.
+
+### Reprice a Qwen4 dependency
+
+* Follow the [handoff recipe](../../experiments/warp_factory/qwen4/README.md#reproduce-the-handoff-search) for `--timing`, matched traces and `--probe announce`. Use the same parent, target device and emitter for the controls and interval traces. Compare each CTA, arrival or cluster edge with the split arm of the same width. Compare each queue with its cyclic cap and with uncapped dispatch.
+* Run `warp_qwen4_flow_check.py --gpu` to check ragged key loads, round-trip counters, cluster storage lifetimes and logit equality. Check `--archive` after updating the engine comparison and verifier layouts. Use the digest of the final policy when publishing fresh exposure profiles.

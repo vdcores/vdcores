@@ -16,11 +16,12 @@ D int inclusive(int x) {
     return x;
 }
 
-template <int W, bool Stream = false> D void read_band(float (&dst)[W], const B *src) {
-    using V = typename std::conditional<
+template <int W> using Band = typename std::conditional<
         W == 1, unsigned short,
         typename std::conditional<W == 2, U,
                                   typename std::conditional<W == 4, uint2, uint4>::type>::type>::type;
+template <int W, bool Stream = false> D void read_band(float (&dst)[W], const B *src) {
+    using V = Band<W>;
     auto p = reinterpret_cast<const V *>(src);
     V packet = Stream ? __ldcs(p) : *p;
 #pragma unroll
@@ -41,6 +42,16 @@ D void issue_scores(Args a) {
     auto cache = a.get(1) + 512;
     int pos = (lane % Width) * W;
     U mask = unsigned(0xffffffffu >> (32 - Width)) << (lane / Width * Width);
+    // Hoist an invariant operand across trips of the assigned row stream.
+    // Keep it packed until use to bound the additional live registers.
+    Band<W> held[4][4];
+    if constexpr (Read & 4) {
+#pragma unroll
+        for (int h = 0; h < 4; h++)
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                held[h][j] = *reinterpret_cast<const Band<W> *>(q + 128 * h + j * 32 + pos);
+    }
     // Privatize the reduction independently of the number of score
     // fragments per lane. Idle warps must join both CTA barriers.
     __shared__ int bins[512];
@@ -61,10 +72,13 @@ D void issue_scores(Args a) {
         float key[Rows][4][W] = {};
 #pragma unroll
         for (int t = 0; t < Rows; t++)
-            if (!t || base + t < total) {
+            if ((Read & 4) || !t || base + t < total) {
+                // An inactive slot may repeat a live read. Its store and
+                // count update below must remain predicated.
+                int row = (Read & 4) && base + t >= total ? base : base + t;
 #pragma unroll
                 for (int j = 0; j < 4; j++)
-                    read_band<W, Read & 1>(key[t][j], cache + 128 * (base + t) + j * 32 + pos);
+                    read_band<W, Read & 1>(key[t][j], cache + 128 * row + j * 32 + pos);
             }
         float score[Rows] = {};
 #pragma unroll
@@ -73,7 +87,12 @@ D void issue_scores(Args a) {
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float query[W];
-                read_band<W>(query, q + 128 * h + j * 32 + pos);
+                if constexpr (Read & 4) {
+#pragma unroll
+                    for (int e = 0; e < W; e++)
+                        query[e] = float(reinterpret_cast<B *>(&held[h][j])[e]);
+                } else
+                    read_band<W>(query, q + 128 * h + j * 32 + pos);
 #pragma unroll
                 for (int e = 0; e < W; e++)
 #pragma unroll

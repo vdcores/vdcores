@@ -14,6 +14,8 @@ def annotate(src, threads, pc, limits):
         return src
     if type(cap) is not int or not 24 <= cap <= min(255, 65536 // threads):
         raise ValueError("Invalid register ceiling for CTA width")
+    if src.count("void __cluster_dims__(") == 1 and src.count(" ENTRY(") == 1:
+        return src.replace(" ENTRY(", f" __maxnreg__({cap}) ENTRY(")
     if src.count("void ENTRY(") != 1:
         raise ValueError("No launch to annotate")
     return src.replace("void ENTRY(", f"void __maxnreg__({cap}) ENTRY(")

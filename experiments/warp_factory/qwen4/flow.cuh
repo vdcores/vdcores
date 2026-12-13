@@ -4,6 +4,15 @@
 #include <cuda/atomic>
 using Counter = cuda::atomic_ref<unsigned, cuda::thread_scope_device>;
 
+// A PDL announcement permits the next grid to start its independent work.
+// Only the existing wait_in() makes a dependent input readable. Retiming
+// never moves a wait or advances the original announcement.
+template <int Slot, int Here> D void announce(Args a) {
+    static_assert(Slot >= 0 && Slot <= 4);
+    if constexpr (Slot == Here)
+        start(a);
+}
+
 D void rendezvous(unsigned *arrival) {
     __syncthreads();
     if (!threadIdx.x) {
@@ -157,7 +166,8 @@ template <int Read> D uint4 weight_packet(const uint4 *p) {
     return *p;
 }
 
-template <int Parts, unsigned Base, bool Early, int Stage = 0, int Span = 0, int Map = 0, int Read = 0>
+template <int Parts, unsigned Base, bool Early, int Stage = 0, int Span = 0, int Map = 0, int Read = 0,
+          int Send = 0>
 D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
     // Two streams are independent of the incoming activation. Limit
     // their register lifetimes separately, including across a launch.
@@ -188,6 +198,7 @@ D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
                 coeff[r] = a.get(4)[256 + r];
         }
     }
+    announce<Send, 1>(a);
     packed_packet::Quartet parts[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -198,6 +209,7 @@ D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
             parts[i] = {weight_packet<Read>(ptr), weight_packet<Read>(ptr + 32),
                         weight_packet<Read>(ptr + 64)};
         }
+    announce<Send, 2>(a);
     // The issue-to-consume dependency can be placed on either side of
     // unpacking. All escapes address immutable weight records.
     if constexpr (!Early)
@@ -208,12 +220,14 @@ D void packet_dot(Args a, int rank = blockIdx.x * (blockDim.x / 32) + warp) {
         w[i] = restore_fragment<Base>(parts[i % 2], a.get<uint4>(10), i / 2);
     if constexpr (Early)
         wait_in(a);
+    announce<Send, 3>(a);
     const B *input = a.get(1) + (rank % Parts) * 2048;
     float x = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         x += dot8(w[i], load(input + lane * 8 + i * 256));
     }
+    announce<Send, 4>(a);
     x = sum(x);
     if constexpr (Parts == 2) {
         __shared__ float partial[32];

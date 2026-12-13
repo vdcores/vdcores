@@ -5,7 +5,7 @@ from collections import defaultdict
 # The default keeps each import's existing load. The other values select
 # streaming eviction or a request to avoid allocating a line in L1.
 POLICIES = ("default", "stream", "no_allocate")
-INDEX = ("default", "stream", "ahead", "stream_ahead")
+INDEX = ("default", "stream", "ahead", "stream_ahead", "hold", "stream_hold")
 
 
 def operand(conf, field):

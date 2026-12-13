@@ -13,7 +13,17 @@ from warp_qwen4_prefixes import LENGTHS
 
 sys.path.insert(0, str(FACTORY))
 from inst_evolve import save
-from qwen4 import axes, movement, registers, replica, span, stripe, tiling, traffic
+from qwen4 import (
+    axes,
+    movement,
+    registers,
+    replica,
+    retime,
+    span,
+    stripe,
+    tiling,
+    traffic,
+)
 from qwen4.cuda import flow_version
 from qwen4.explore import prepare, skeleton
 from qwen4.prefix import shared_prefixes
@@ -493,11 +503,45 @@ def read_controls(base, sms):
             ref = f"t{threads}-b{blocks * sms}"
             prefix = ref + "-"
             add(ref, index_threads=threads, index_tiles=blocks * sms, hist_tiles="cta")
-        for mode in traffic.INDEX[1:]:
+        for mode in ("stream", "ahead", "stream_ahead"):
             add(prefix + mode, ref, index_read=mode)
     for mode in traffic.POLICIES[1:]:
         add("joint-" + mode, "all-" + mode, index_read="stream")
     reprice_links(arms, parents, "joint-no_allocate", sms, "link-")
+    return arms, parents
+
+
+def timing_controls(base, sms):
+    """Reprice the same warp assignment under four different publication scopes."""
+    arms, parents, add = controlled_edits(base)
+    flow = base["flow"]
+
+    def update(kind, **patch):
+        return {pc: dict(v, **patch) for pc, v in flow.items() if v.get("link") == kind}
+
+    for kind in ("ranks", "contract", "joint", "packet"):
+        for slot in (1, 2, 3, 4):
+            edits = update(kind, announce=slot)
+            if kind == "packet":
+                edits = {pc: dict(v, announce=slot) for pc, v in flow.items() if v.get("packet")}
+            add(f"{kind}-{slot}", edits=edits)
+    group = {pc: cfg for pc, cfg in flow.items() if cfg.get("link") == "replica"}
+    for groups in (1, 2, 4, 8):
+        # At fixed producer count, change the carrier for exactly one tile edge.
+        control = f"split-{groups}"
+        split = {pc: dict(cfg, warps=16, rows=8 // groups) for pc, cfg in group.items()}
+        add(control, edits=split)
+        for edge in (("cta",) if groups == 1 else ("arrival", "cluster")):
+            for eager in (False, True):
+                edits = {pc: retime.finish(cfg, 16, groups, edge, 15, eager) for pc, cfg in group.items()}
+                key = f"{edge}-{groups}"
+                add(key + ("-early" if eager else ""), key if eager else control, edits=edits)
+    add("carry-long", edits=update("carry", terms=128))
+    add("carry-long-atomic", "carry-long", edits=update("carry", terms=128, atomic=True))
+    add("hold", index_read="hold")
+    add("stream_hold", index_read="stream_hold")
+    add("combined", "ranks-1", edits=update("carry", terms=128), index_read="stream_hold")
+    reprice_links(arms, parents, "combined", sms, "link-")
     return arms, parents
 
 
@@ -801,6 +845,10 @@ def run(args):
     elif args.coupled:
         base = version["validation"]["policy"][-1][1]
         arms, parents = coupled(base, workers)
+    elif args.timing:
+        base = version["validation"]["policy"][-1][1]
+        info = registers.inspect(m, base)
+        arms, parents = timing_controls(base, workers // 2)
     elif args.reads:
         base = version["peers"][-1] if "peers" in version else version["validation"]["policy"][-1][1]
         arms, parents = read_controls(base, workers // 2)
@@ -888,7 +936,7 @@ def run(args):
                         **{key: registers.inspect(m, options) for key, options in arms.items()},
                     },
                 )
-                if args.registers or args.waves
+                if args.registers or args.waves or args.timing
                 else {}
             ),
             **({"dense": dense} if factor else {}),
@@ -913,6 +961,9 @@ if __name__ == "__main__":
     )
     group.add_argument(
         "--isolate", action="store_true", help="Separate field changes in the last region after restart"
+    )
+    group.add_argument(
+        "--timing", action="store_true", help="Compare issue points, CTA arrivals and cluster handoffs"
     )
     group.add_argument(
         "--reads", action="store_true", help="Measure cache policy at fixed placement and after retiling"

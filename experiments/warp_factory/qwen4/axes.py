@@ -105,7 +105,8 @@ def emit_axes(model, calls, conf):
         args = "Args a0,Args a1,unsigned *sync"
         w = 32 // pack
         gather, keep, advance = (int(bool(conf[k])) for k in ("gather", "keep", "advance"))
-        body = f"split_dot<{parts},{w},{gather},{order},{keep},{pack},{advance},{sync},{fold},{interleave}>(a1,a0);"
+        step = f",{conf['announce']}" if conf.get("announce") else ""
+        body = f"split_dot<{parts},{w},{gather},{order},{keep},{pack},{advance},{sync},{fold},{interleave}{step}>(a1,a0);"
         threads, blocks = 32 * w, calls[1].n // (4 // (pack * parts))
     elif len(calls) != 1 or link != collective(model, a):
         raise ValueError("Invalid reduction ports")

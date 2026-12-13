@@ -20,6 +20,7 @@ from warp_qwen4_connections import (
     read_controls,
     register_controls,
     tile_controls,
+    timing_controls,
     wave_controls,
 )
 from warp_qwen4_connections import isolate as isolate_fields
@@ -34,6 +35,7 @@ from qwen4 import (
     movement,
     registers,
     replica,
+    retime,
     span,
     stripe,
     tiling,
@@ -184,6 +186,36 @@ def check_replication():
     assert replica.disjoint([alias[:8]], [alias[8:]])
     spots = [i for i in range(len(anon)) if replica.private(m, anon[i : i + 2])]
     assert len(spots) == 30
+    x, y, gate = anon[spots[0] : spots[0] + 3]
+    src, dst = torch.empty(4096), torch.empty(4096)
+    weights, record = torch.empty(128), torch.empty(12352)
+    x = replace(x, operands=(record, *x.operands[1:]))
+    y = replace(y, operands=(*y.operands[:-1], src))
+    gate = replace(gate, operands=(src, weights, record, dst))
+    triple = [x, y, gate]
+    assert replica.continuation(m, triple)
+    plans = list(retime.continuations(m, triple, {}, 132))
+    assert {scope for scope, _ in plans} == {"cluster", "arrival", "cta"}
+    for edge, patch in plans:
+        v = patch[str(x.first)]
+        assert v["finish"] == edge
+        replica.emit(m, triple, v)
+
+    assert not replica.continuation(m, [x, y, replace(gate, operands=(src, weights, record, src))])
+    plan3 = dict(link="replica", warps=16, rows=2, offset=0, early=False,
+                 length=3, advance=True, finish="cluster", owner=15, eager=False)
+    program, threads, blocks = replica.emit(m, triple, plan3)
+    assert "__cluster_dims__(4,1,1)" in program and (threads, blocks) == (512, 128)
+    for bad in (dict(owner=16), dict(finish="cta"), dict(rows=8), dict(offset=13)):
+        try:
+            replica.emit(m, triple, dict(plan3, **bad))
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+    value = m.actions["instructions"][y.end - 1]["outputs"][0]
+    m.uses[value].add(-1)
+    assert not replica.continuation(m, triple)
+    m.uses[value].remove(-1)
     # Discover across an intervening launch from addresses alone, then rebind
     # to the emitted packet, with the cut inside the grouped producer.
     windows = list(movement.gaps(m, anon, {}))
@@ -560,6 +592,7 @@ def check_axes(lib, stream):
             dict(interleave=False, sync=1, advance=False),
         )
     )
+    configs.extend(dict(seed, announce=k) for k in range(1, 5))
     programs = set()
     for cfg in configs:
         lower(m, [a, d], cfg, programs)
@@ -620,7 +653,17 @@ def check_history(lib, stream):
         dict(link="replica", length=2, early=False, advance=advance, warps=w, rows=n, offset=k)
         for w, n, k, advance in [(4, 2, 0, False), (8, 2, 8, True), (16, 1, 14, False), (8, 4, 3, True)]
     ]
+    ctx = rand(4096)
+    gate = replace(calls[i + 2], operands=(dst, rand(128), a.operands[0], ctx))
+    joined = []
+    for finish, n in (("cta", 8), ("arrival", 2), ("cluster", 2), ("cluster", 4), ("cluster", 1)):
+        for eager in (False, True):
+            joined.append(dict(link="replica", length=3, early=False, advance=True, warps=16, rows=n,
+                               offset=4, finish=finish, owner=15 if eager else 0, eager=eager,
+                               registers={str(a.first): 80}))
     programs = set()
+    for cfg in joined:
+        lower(m, [a, d, gate], cfg, programs)
     for cfg in configs:
         lower(m, [a, d], cfg, programs)
     build(programs)
@@ -630,6 +673,20 @@ def check_history(lib, stream):
         for c in [a, d]:
             lib.bind(c.name, c.grid, c.threads, *c.operands)(stream)
         expected = ring.clone(), state.clone(), dst.clone()
+        lib.bind(gate.name, gate.grid, gate.threads, *gate.operands)(stream)
+        result = ctx.clone()
+        for cfg in joined:
+            ring.copy_(old_ring)
+            state.copy_(old_state)
+            for t in (qkv, ab, dst, ctx):
+                t.fill_(torch.nan)
+            lower(m, [a, d, gate], cfg, None).invoke(stream)
+            assert torch.equal(ctx, result) and torch.equal(state, expected[1]), cfg
+            assert torch.equal(ring, expected[0]) and not m.flow_workspace.any(), cfg
+            if cfg["finish"] == "arrival":
+                assert torch.equal(dst, expected[2])
+            else:
+                assert dst.isnan().all()
         for cfg in configs:
             ring.copy_(old_ring)
             state.copy_(old_state)
@@ -761,7 +818,34 @@ def check_evidence(calls):
     assert moves and all(set(plan["flow"]) == {"7"} for _, plan in moves.values())
 
 
+def check_retiming():
+    # The first two grids have the same owner. Only the outgoing trigger
+    # may move. Identical producers with different consumers remain separate.
+    flow = {"0": dict(link="ranks"), "4": dict(packet=True), "6": dict(link="joint")}
+    calls = [
+        Call("head", None, 10, 256, 0, 1, flags=2),
+        Call("tail", None, 40, 512, 1, 2, flags=3),
+        Call("next", None, 4, 32, 2, 3, flags=1),
+        Call("tail", None, 40, 512, 4, 5, flags=2),
+        Call("next", None, 8, 32, 5, 6, flags=1),
+        Call("unused", None, 2, 32, 6, 7, flags=2),
+        Call("next", None, 8, 32, 7, 8),
+    ]
+    groups = {
+        "head/256/10": dict(threads=256, registers=32, sites=[["0", "0"]]),
+        "tail/512/40": dict(threads=512, registers=64, sites=[["0", "1"], ["4", "4"]]),
+        "unused/32/2": dict(threads=32, registers=64, sites=[["6", "6"]]),
+    }
+    moves = list(retime.issues(flow, groups, calls, {"0": 2, "4": 3}))
+    assert [list(move) for move in moves] == [["4"]] * 4 + [["0"]] * 4
+    assert {m["4"]["announce"] for m in moves[:4]} == {1, 2, 3, 4}
+    assert "announce" not in flow["4"]
+    changed = {**flow, **moves[1]}
+    assert {"4": flow["4"]} in list(retime.issues(changed, groups, calls, {}))
+
+
 def check_limits():
+    check_retiming()
     entries = list(index_entries())
     assert len(set(entries)) == 4 * 3 * 2 * len(traffic.INDEX)
     source = code(2, [("index4x2stream", False, True, 1)])
@@ -958,6 +1042,7 @@ def audit_archive():
     path = FACTORY / "results"
     search = read(path / "inst-qwen4-flow-h100.json.gz")
     assert search["config"]["backend"] == flow_version()
+    memory = read(path / "inst-qwen4-memory-h100.json.gz")
     exchange = read(path / "inst-qwen4-exchange-h100.json.gz")
     ownership = read(path / "inst-qwen4-ownership-h100.json.gz")
     stripes = read(path / "inst-qwen4-stripes-h100.json.gz")
@@ -1045,7 +1130,12 @@ def audit_archive():
     assert grids["config"]["trials"] == [digest(waves)] and grids["config"]["probe"] == "privatize"
     reads = read(path / "inst-qwen4-reads-h100.json.gz")
     assert cache["config"]["trials"] == [digest(reads)] and cache["config"]["probe"] == "cache"
-    assert search["config"]["probe"] == "memory"
+    assert memory["config"]["probe"] == "memory"
+    timing = read(path / "inst-qwen4-timing-h100.json.gz")
+    assert search["config"]["probe"] == "announce"
+    assert search["config"]["trials"] == [digest(timing)]
+    timing_arms, refs = timing_controls(timing["parent"], timing["sms"])
+    assert timing["arms"] == timing_arms and all(timing["paired"][k]["parent"] == v for k, v in refs.items())
     probes, parents = read_controls(reads["parent"], grids["states"][-1]["profiles"][-1]["sms"])
     assert probes == reads["arms"] and all(reads["paired"][k]["parent"] == v for k, v in parents.items())
     for key, policy in arms.items():
@@ -1062,7 +1152,7 @@ def audit_archive():
     probe = dict(waves["parent"], flow={})
     families = {m.kind for m in choices(model, probe, search["states"][-1]["profiles"][0])}
     assert {"privatize", "vote", "publish-pairs", "reuse-query", "read"} <= families
-    for label, run in (("fuse-", fuse), ("prefetch-", prefetch), ("budget-", budget), ("", search)):
+    for label, run in (("fuse-", fuse), ("prefetch-", prefetch), ("budget-", budget), ("memory-", memory), ("", search)):
         report = read(path / f"inst-qwen4-{label}exposure-h100.json.gz")
         assert report["policy"] == digest(run["validation"]["policy"])
         assert report["checkpoint"] == run["checkpoint"] and report["backend"] == run["config"]["backend"]
@@ -1085,8 +1175,8 @@ def audit_archive():
     for k, ref in refs.items():
         assert study["paired"][k] == dict(parent=ref, rows=paired(study["rows"], k, ref))
     study = read(path / "inst-qwen4-joint-costs-h100.json.gz")
-    evidence.validate(study, search["config"]["backend"], search["checkpoint"])
-    old, arms, refs = factor_first(search, 3)
+    evidence.validate(study, memory["config"]["backend"], memory["checkpoint"])
+    old, arms, refs = factor_first(memory, 3)
     assert not study["dense"] and study["parent"] == old and study["arms"] == arms
     assert set(study["rows"]) == {"524288", "786432", "1048511"} and len(arms) == 63
     for k, ref in refs.items():
@@ -1096,7 +1186,7 @@ def audit_archive():
         n: {field: dict(row[field], incumbent=row[field][full]) for field in ("samples", "median_ms")}
         for n, row in study["rows"].items()
     }
-    assert not any(confirmed(versus_full, key, search["config"]["gain"]) for key in arms)
+    assert not any(confirmed(versus_full, key, memory["config"]["gain"]) for key in arms)
     layout = read(path / "inst-qwen4-columns-h100.json.gz")
     assert layout["backend"] == fuse["config"]["backend"] and layout["checkpoint"] == fuse["checkpoint"]
     assert layout["policy"] == digest(wave["validation"]["policy"])
@@ -1137,6 +1227,7 @@ def audit_archive():
         ("queue-costs", 42, budget, budget),
         ("waves", 96, budget, grids),
         ("reads", 47, grids, cache),
+        ("timing", 45, memory, search),
     ):
         trials = read(path / f"inst-qwen4-{name}-h100.json.gz")
         assert (
@@ -1194,7 +1285,8 @@ def audit_archive():
         (budget, transfers),
         (grids, budget),
         (cache, grids),
-        (search, cache),
+        (memory, cache),
+        (search, memory),
     ):
         baseline = previous if run is exchange else source
         if run is lift or run is exchange:
@@ -1206,11 +1298,12 @@ def audit_archive():
         assert [n for n, *_ in timeline(run)] == list(map(int, run["validation"]["rows"]))
         for region, (start, state) in enumerate(zip(run["initial"], run["states"], strict=True)):
             assert state["stop"] == "plateau" and state["stale"] >= 3
-            if run is search:
+            if run is memory or run is search:
                 first = state["rounds"][0]
                 tested = next(iter(first["screen"].values()))["median_ms"]
                 assert any(
-                    kind == "memory" and key in tested for key, (kind, _) in first["candidates"].items()
+                    kind == run["config"]["probe"] and key in tested
+                    for key, (kind, _) in first["candidates"].items()
                 )
             if run is masks:
                 first = state["rounds"][0]
@@ -1245,6 +1338,9 @@ def audit_archive():
     layouts = read(path / "inst-qwen4-layout-h100.json.gz")
     assert layouts["backend"] == flow_version() and layouts["tile_widths"]
     assert layouts["policy"] == options_for_window(result["policy"])
+    prior_layout = read(path / "inst-qwen4-memory-layout-h100.json.gz")
+    assert prior_layout["backend"] == memory["config"]["backend"]
+    assert prior_layout["policy"] == options_for_window(memory["validation"]["policy"])
     prior_layout = read(path / "inst-qwen4-budget-layout-h100.json.gz")
     assert prior_layout["backend"] == budget["config"]["backend"]
     assert prior_layout["policy"] == options_for_window(budget["validation"]["policy"])
@@ -1291,6 +1387,7 @@ def audit_archive():
             ("fuse", fuse),
             ("prefetch", prefetch),
             ("budget", budget),
+            ("memory", memory),
         ):
             prior = read(path / f"inst-qwen4-{label}-{name}-h100.json.gz")
             assert prior["warp"]["policy"] == source["validation"]["policy"]

@@ -13,10 +13,11 @@ template <int N, int W> D void branch_tail(Args a, B *sh) {
 // (one warp each), all eight contributors and J output tiles per CTA.
 // The two folds and their BF16 rounding points retain SSA order.
 template <int W, int Early, int J, bool Direct, int N = 16, int Moment = 0, bool Rebuild = false,
-          int Ahead = 0, bool Route = false, int Encoding = 0, bool Gated = false, int Read = 0>
+          int Ahead = 0, bool Route = false, int Encoding = 0, bool Gated = false, int Read = 0,
+          int Send = 0>
 D void reduce_experts(Args a, Args out_args) {
     static_assert(8 * W * J <= 32);
-    start(out_args);
+    announce<Send, 0>(out_args);
     constexpr int Groups = 4 / W;
     int e = warp / W % 8;
     int t = warp % W;
@@ -46,6 +47,7 @@ D void reduce_experts(Args a, Args out_args) {
     }
     if constexpr (N < 16 && Moment == 1)
         branch_tail<N, W>(a, sh);
+    announce<Send, 1>(out_args);
     // The use of each early operand is checked at the launch cut.
     B saved[4], coeff[4], prob[9];
     if constexpr (Ahead & 3) {
@@ -70,7 +72,9 @@ D void reduce_experts(Args a, Args out_args) {
         for (int i = 0; i < Groups; i++)
             scales[i] = scale[t + i * W];
     }
+    announce<Send, 2>(out_args);
     wait_in(a);
+    announce<Send, 3>(out_args);
     if constexpr (N < 16 && Moment == 2)
         branch_tail<N, W>(a, sh);
 
@@ -94,6 +98,7 @@ D void reduce_experts(Args a, Args out_args) {
         }
     }
     __syncthreads();
+    announce<Send, 4>(out_args);
     if constexpr (!Direct) {
         if (tid < J * 8 * 16) {
             int j = tid / 128, h = tid % 128 / 16, c = tid % 16;

@@ -250,7 +250,10 @@ def emit_grid(conf):
     if conf["link"] == "stripe_back":
         tail = f"{int(conf.get('direct', True))},{n},{t},{copy},{conf.get('ahead', 0)},{int(bool(rank))}"
         tail += f",{encoding},{gated}"
-        if read := traffic.operand(conf, "back_read"):
+        read = traffic.operand(conf, "back_read")
+        if conf.get("announce"):
+            tail += f",{read},{conf['announce']}"
+        elif read:
             tail += f",{read}"
         return args, f"reduce_experts<{w},2,1,{tail}>(a0,a1);", 256 * w, 128
     count = 512 + 128 * n // g

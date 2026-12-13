@@ -47,6 +47,25 @@ def private(model, group):
     return True
 
 
+def continuation(model, calls):
+    """Prove exclusive ownership of the 128-row reduction input."""
+    if len(calls) != 3 or not private(model, calls[:2]):
+        return False
+    a, d, g = calls
+    if len(g.operands) != 4 or not span.matches(model, g, "gated_norm"):
+        return False
+    source, weight, branch, dest = g.operands
+    return (
+        source.data_ptr() == d.operands[3].data_ptr()
+        and branch.data_ptr() == a.operands[0].data_ptr()
+        and (source.numel(), weight.numel(), dest.numel()) == (4096, 128, 4096)
+        and branch.numel() >= 12288
+        and model.uses.get(model.actions["instructions"][d.end - 1]["outputs"][0]) == {g.first}
+        and disjoint([dest], [*a.operands, *d.operands, weight])
+        and disjoint([weight], [a.operands[2], d.operands[0], source])
+    )
+
+
 def contract(model, c):
     return (
         len(c.operands) == 4
@@ -97,7 +116,8 @@ def emit(model, calls, conf, hint=""):
     if conf["link"] == "replica":
         n, offset = conf["rows"], conf["offset"]
         if (
-            not private(model, calls)
+            not private(model, calls[:2])
+            or type(n) is not int or type(offset) is not int
             or n not in range(1, 17)
             or 128 % (w * n)
             or not 0 <= offset <= min(w, 28)
@@ -105,7 +125,34 @@ def emit(model, calls, conf, hint=""):
             raise ValueError("Cannot rebuild a live or partial row group")
         if bool(calls[0].flags & 1) != bool(conf["early"]):
             raise ValueError("Unmatched replica acquire")
-        extra = ",move" if "at" in conf.get("hint", {}) else ""
+        move = "at" in conf.get("hint", {})
+        if "finish" in conf:
+            scope = conf["finish"]
+            count = 128 // (w * n)
+            owner = conf["owner"]
+            if (
+                not continuation(model, calls)
+                or offset + 4 > w
+                or type(owner) is not int
+                or not 0 <= owner < w
+                or scope not in ("cta", "arrival", "cluster")
+                or (scope == "cta") != (count == 1)
+                or scope == "cluster" and count not in (2, 4, 8)
+            ):
+                raise ValueError("Invalid continuation, writer group or reader warp")
+            mode = ("cta", "arrival", "cluster").index(scope) + 1
+            cluster = f"__cluster_dims__({count},1,1) " if scope == "cluster" else ""
+            args = f"{w},{n},{int(conf['advance'])},{offset},{mode},{owner},{int(bool(conf['eager']))}"
+            step = "move" if move else "NoMove{}"
+            body = f"restate<{args}>(a0,a1,{step},a2,sync);"
+            return (
+                f"__global__ void {cluster}ENTRY(Args a0,Args a1,Args a2,unsigned*sync){{{body}}}",
+                32 * w,
+                32 * count,
+            )
+        if len(calls) != 2:
+            raise ValueError("Missing continuation")
+        extra = ",move" if move else ""
         body = f"restate<{w},{n},{int(conf['advance'])},{offset}>(a0,a1{extra});"
         return (
             "__global__ void ENTRY(Args a0,Args a1,unsigned*sync){" + body + "}",
@@ -125,7 +172,8 @@ def emit(model, calls, conf, hint=""):
         raise ValueError("A barrier group splits a fold or exhausts named barriers")
     if transpose and v != 2:
         raise ValueError("The two row axes must both have extent two")
-    body = hint + f"squeeze<{w},{v},{int(conf['stage'])},{scope},{transpose}>(a0);"
+    step = f",{conf['announce']}" if conf.get("announce") else ""
+    body = hint + f"squeeze<{w},{v},{int(conf['stage'])},{scope},{transpose}{step}>(a0);"
     return "__global__ void ENTRY(Args a0,unsigned*sync){" + body + "}", 32 * w, 8192 // (w * v)
 
 

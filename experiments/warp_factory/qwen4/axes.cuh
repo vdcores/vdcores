@@ -96,9 +96,9 @@ D void rms_stripe(Args a, B *local = nullptr) {
 // Layout bit 0 interleaves the teams. Bit 1 interleaves the chunks.
 // The first contributor can keep its local terms in registers.
 template <int G, int W, bool Gather, int Layout, bool Keep, int Pack = 0, bool Advance = false,
-          int Sync = 0, int Fold = 0, bool Interleave = false>
+          int Sync = 0, int Fold = 0, bool Interleave = false, int Send = 0>
 D void split_dot(Args a, Args norm = {}) {
-    start(a);
+    announce<Send, 0>(a);
     constexpr int P = 4 / G, T = 8 * G, Rows = W / T;
     int j = Interleave ? warp % Rows : warp / T;
     int ix = Interleave ? warp / Rows : warp % T;
@@ -111,6 +111,7 @@ D void split_dot(Args a, Args norm = {}) {
         int k = (Layout & 2) ? i * G + split : split * P + i;
         data[i] = load(a.get(0) + 8192 * row + 1024 * part + 256 * k + 8 * lane);
     }
+    announce<Send, 1>(a);
     // Weight loads may cross the incoming acquire. Bind the local edge
     // to a subgroup only if every reader stays in its writer's team.
     const B *input = a.get(1);
@@ -126,6 +127,7 @@ D void split_dot(Args a, Args norm = {}) {
         input = local;
     } else
         wait_in(a);
+    announce<Send, 2>(a);
     uint4 x[P];
 #pragma unroll
     for (int i = 0; i < P; i++) {
@@ -157,12 +159,14 @@ D void split_dot(Args a, Args norm = {}) {
                             : buf[j][k][part][lane];
         }
     }
+    announce<Send, 3>(a);
     if (!split) {
         float y = sum(sum0);
         if (!lane)
             p[j][part] = y;
     }
     __syncthreads();
+    announce<Send, 4>(a);
     if (!Gather) {
         if (!ix && !lane) {
             float r = 0;

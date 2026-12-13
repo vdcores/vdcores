@@ -149,8 +149,11 @@ template <int G, int Way, int Mode, int K, int Route> D void issue_groups(Args a
 struct NoMove {
     D void operator()(int) const {}
 };
-template <int W, int N, bool Ahead, int Offset, class Move = NoMove>
-D void restate(Args a, Args d, Move move = {}) {
+// Finish may leave the edge global (0), keep it in this CTA (1),
+// elect the last writer of a tile (2), or gather using DSM (3).
+template <int W, int N, bool Ahead, int Offset, int Finish = 0, int Owner = 0, bool Early = false,
+          class Move = NoMove>
+D void restate(Args a, Args d, Move move = {}, Args next = {}, unsigned *slots = nullptr) {
     constexpr int Rows = W * N, groups = 128 / Rows;
     int h = blockIdx.x / groups;
     int i = blockIdx.x * Rows;
@@ -192,7 +195,22 @@ D void restate(Args a, Args d, Move move = {}) {
     }
     __shared__ __align__(16) float buf[386];
     wait_in(a);
-    start(d);
+    if constexpr (Finish)
+        start(next);
+    else
+        start(d);
+    float weights[4], gates[4];
+    auto prepare = [&]() {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int pos = lane + 32 * j;
+            weights[j] = float(next.get(1)[pos]);
+            gates[j] = sig(float(next.get(2)[8192 + h * 128 + pos]));
+        }
+    };
+    if constexpr (Finish && Early)
+        if (warp == Owner)
+            prepare();
     move(2);
     if (w >= 0 && w < 3) {
         uint2 z = *reinterpret_cast<uint2 *>(a.get(0) + b0);
@@ -226,6 +244,7 @@ D void restate(Args a, Args d, Move move = {}) {
     __syncthreads();
     if (warp >= W)
         return;
+    __shared__ float tile[Rows];
     auto q = reinterpret_cast<float4 *>(buf)[lane];
     auto k = reinterpret_cast<float4 *>(buf)[32 + lane];
     float g = buf[384], beta = buf[385];
@@ -244,15 +263,64 @@ D void restate(Args a, Args d, Move move = {}) {
         t.w += k.w * dv;
         d.get<float4>(0)[r0 * 32 + lane] = t;
         float value = sum(t.x * q.x + t.y * q.y + t.z * q.z + t.w * q.w);
-        if (!lane)
-            d.get(3)[r0] = B(value);
+        if (!lane) {
+            if constexpr (Finish == 1 || Finish == 3)
+                tile[j * W + warp] = b(value);
+            else
+                d.get(3)[r0] = B(value);
+        }
+    }
+    if constexpr (Finish) {
+        static_assert(Offset + 4 <= W && Owner < W);
+        static_assert(Finish != 1 || groups == 1);
+        bool owner = warp == Owner;
+        if constexpr (Finish == 2) {
+            // Only the last CTA continues. No peer waits for an unscheduled CTA.
+            if (!publish_tile(slots + h, groups))
+                return;
+        } else if constexpr (Finish == 3) {
+            cooperative_groups::this_cluster().sync();
+            owner &= blockIdx.x % groups == 0;
+        } else
+            __syncthreads();
+
+        float v[4];
+        if (owner) {
+            if constexpr (!Early)
+                prepare();
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int pos = lane + 32 * j;
+                if constexpr (Finish == 2)
+                    v[j] = float(next.get(0)[h * 128 + pos]);
+                else if constexpr (Finish == 3)
+                    v[j] = *cooperative_groups::this_cluster().map_shared_rank(tile + pos % Rows,
+                                                                              pos / Rows);
+                else
+                    v[j] = tile[pos];
+            }
+        }
+        // Every remote source must remain alive through the last DSM read.
+        if constexpr (Finish == 3)
+            cooperative_groups::this_cluster().sync();
+        if (!owner)
+            return;
+        float norm = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            norm += sq(v[j]);
+        float inv = rsqrtf(sum(norm) / 128 + 1.e-6f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            next.get(3)[h * 128 + lane + 32 * j] = B(b(b(inv * v[j]) * weights[j]) * gates[j]);
     }
 }
 
 // Collapse high bits of each logical reduction into local work and use
 // the freed lanes for other rows. Keep the original XOR tree and rounding.
-template <int W, int V, int Stage, int Scope = 0, bool Transpose = false> D void squeeze(Args a) {
-    start(a);
+template <int W, int V, int Stage, int Scope = 0, bool Transpose = false, int Send = 0>
+D void squeeze(Args a) {
+    announce<Send, 0>(a);
     constexpr int Group = 32 / V, Team = 4 / V;
     constexpr int Span = Scope ? Scope : W;
     static_assert(Span % Team == 0 && W % Span == 0 && W / Span <= 16);
@@ -266,8 +334,10 @@ template <int W, int V, int Stage, int Scope = 0, bool Transpose = false> D void
     for (int k = 0; k < V; k++) {
         data[k] = load(w + k * Group * 8);
     }
+    announce<Send, 1>(a);
     float b0;
     wait_in(a);
+    announce<Send, 2>(a);
     if constexpr (Stage)
         b0 = float(a.get(2)[row]);
     float x[V];
@@ -279,6 +349,7 @@ template <int W, int V, int Stage, int Scope = 0, bool Transpose = false> D void
 #pragma unroll
         for (int j = 0; j < d; j++)
             x[j] += x[j + d];
+    announce<Send, 3>(a);
     float r = x[0];
 #pragma unroll
     for (int d = Group / 2; d; d /= 2)
@@ -286,6 +357,7 @@ template <int W, int V, int Stage, int Scope = 0, bool Transpose = false> D void
     if constexpr (!Stage)
         b0 = float(a.get(2)[row]);
     float y = b(b0 * b(sig(b(r))));
+    announce<Send, 4>(a);
     __shared__ float p[128];
     if constexpr (Team == 1) {
         float t = 0;

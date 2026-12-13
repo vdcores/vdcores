@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [joint search](#reproduce-the-joint-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, follow the [handoff search](#reproduce-the-handoff-search).
 
 ## Reproduce
 
@@ -64,6 +64,61 @@ The default [full-window policy](../results/inst-qwen4-flow-h100.json.gz) runs o
 | Repeated suffixes are predictive | Verify several positions, vary packet sharing, and fall back to ordinary replay on weak evidence. | Wasted work on rejected suffixes and recurrent state storage |
 
 The adapters in `stripe.py`, `span.py`, `tiles.py` and `ready.py` supply read footprints and legal collectives. The range scheduler uses intersecting storage intervals, including overwrite hazards. `flow.py` checks early read hazards over an entire PDL chain and lowers mixed placements. Only bounded cooperative grids use spinning rendezvous. Per-tile continuations never spin. Dynamic queues distribute independent jobs within a phase. SM IDs are advisory for prefetch. Device primitives, supported layouts and host calls still constrain the set of possible cuts.
+
+### Reproduce the handoff search
+
+Use the setup above, the [causal prefix bank](#prefix-preparation-and-earlier-full-window-passes) and a new output directory. The first two measurements share a GPU allocation so the event samples and interval profiles come from the same device.
+
+```bash
+out="$PWD/.agentlog/qwen4-timing"
+mkdir -p "$out"
+results="$PWD/experiments/warp_factory/results"
+parent="$results/inst-qwen4-memory-h100.json.gz"
+common=(--model "$model" --prefix-bank "$PWD/.agentlog/qwen4-full/bank")
+measure_qwen4_connections() {
+python tests/script/warp_qwen4_connections.py "${common[@]}" \
+    --parent "$parent" --timing --seed 82914 --output "$out/timing.json.gz"
+python tests/script/warp_qwen4_signals.py "${common[@]}" \
+    --trials "$out/timing.json.gz" --output "$out/timing-signals.json.gz" \
+    --arms ranks-1 ranks-4 joint-3 contract-3 packet-1 split-4 arrival-4 \
+    cluster-4 cluster-4-early cta-1 carry-long carry-long-atomic stream_hold \
+    combined link-w264-q8-p1 link-static-264 link-w512-q1-p1 link-static-512
+}
+declare -f measure_qwen4_connections > "$out/measure.sh"
+declare -p common parent out >> "$out/measure.sh"
+echo measure_qwen4_connections >> "$out/measure.sh"
+na run bash -e "$out/measure.sh"
+search=(python tests/script/warp_qwen4_flow.py "${common[@]}" \
+    --parent "$parent" --warm "$parent" --trials "$out/timing.json.gz" \
+    --exchange --probe announce --width 12 --epochs 28 --seed 511521 \
+    --output "$out/flow.json.gz")
+na run "${search[@]}"
+na run "${search[@]}" --resume --extend
+na run python tests/script/warp_qwen4_layout.py "${common[@]}" \
+    --parent "$out/flow.json.gz" --seed 52819 --tile-widths --rounds 10 \
+    --output "$out/layout.json.gz"
+na run python tests/script/warp_qwen4_exposure.py "${common[@]}" \
+    --policy "$out/flow.json.gz" --output "$out/exposure.json.gz"
+python -m qwen4.flow_report --queues --timeline --resources \
+    "$out/flow.json.gz" "$out/timing.json.gz"
+```
+
+Use the two new policy files in the [matched runs](#matched-full-window-and-ordinary-text-runs). Paired trials bind to the exact emitter fingerprint. Recreate trials after a CUDA edit. An earlier policy can still seed the candidate generator.
+
+#### How the new choices work
+
+`retime.continuations` checks whether a result has a single reader, whether its storage aliases any live input and which warp groups cover a complete 128-row tile. The resulting placement can cross two input boundaries. A pure expression can repeat within the tile. Each recurrent row and history slot still has one writer. The compiler enumerates additional work per warp, the warp that reads the result and when to fetch its independent operands.
+
+| Scope | Who continues | Constraint or cost |
+|---|---|---|
+| Separate launch with PDL | The following grid can issue its own independent loads. | Wait for all writers before reading their outputs. |
+| CTA | One warp reads the complete tile from shared memory. | Putting all rows in one block limits the number of active SMs. |
+| Last arrival | One warp on the last arriving CTA reads published BF16 rows. | Each CTA does an acquire-release increment. The last CTA resets the counter. No spinning. |
+| Cluster | A warp in rank zero reads the other CTAs' shared rows. | Two cluster barriers protect publication and storage lifetime. This emitter supports two, four and eight CTAs per cluster. |
+
+`retime.issues` groups outgoing PDL edges by both emitted grids. It uses the measured producer cost and registers per CTA to order the first probes. Each template supplies four later uniform points in addition to the original trigger. These can follow operand issue, the existing acquire or local arithmetic. Moving the trigger never moves the data wait. A placement spanning several grids binds this choice to the outgoing grid. CUDA continues to choose physical SMs.
+
+The `hold` and `stream_hold` choices keep packed query fragments live across several keys on the same lanes. An incomplete subgroup repeats a valid input load and suppresses the extra store and counter update. Longer register lifetimes can reduce occupancy. Measure the full graph, including subsequent entries and queues.
 
 ### Reproduce the grid and register search
 
@@ -134,7 +189,7 @@ For the live key stream, `index_read` also varies issue distance. `ahead` hints 
 
 ### Reproduce the joint search
 
-Start with the [read search winners](../results/inst-qwen4-read-search-h100.json.gz) and the same variables as above. This is the build that shares `cuda.index_actions()` between standalone and cross-position emission. The previous two searches used earlier compiler versions. Their archives preserve their measured inputs and costs. Use newly captured controls when running the earlier procedures on the current version.
+Start with the [read search winners](../results/inst-qwen4-read-search-h100.json.gz) and the same variables as above. This build shares `cuda.index_actions()` between standalone and cross-position emission. The previous two searches used earlier compiler versions. Their archives preserve their measured inputs and costs. Use newly captured controls when running the earlier procedures on the current version.
 
 ```bash
 parent="$results/inst-qwen4-read-search-h100.json.gz"
@@ -150,7 +205,7 @@ na run python tests/script/warp_qwen4_layout.py "${common[@]}" \
     --output "$out/joint-layout.json.gz"
 python -m qwen4.flow_report --queues --timeline --placements "$out/joint-search.json.gz"
 na run python tests/script/warp_qwen4_connections.py "${common[@]}" \
-    --parent "$results/inst-qwen4-flow-h100.json.gz" --factor-first 3 \
+    --parent "$results/inst-qwen4-memory-h100.json.gz" --factor-first 3 \
     --points 524288 786432 1048511 --seed 320351 --output "$out/joint-costs.json.gz"
 ```
 

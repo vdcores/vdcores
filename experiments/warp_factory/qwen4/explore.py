@@ -13,7 +13,7 @@ from statistics import mean
 
 from inst_evolve import digest
 
-from . import axes, movement, registers, replica, span, stripe, tiling, traffic
+from . import axes, movement, registers, replica, retime, span, stripe, tiling, traffic
 from .flow import natives, packet
 from .packets import choose_band
 from .placement import widths
@@ -220,9 +220,13 @@ def choices(m, options, profile):
         if axis:
             starts[axis].append(i)
     active = {}
+    for edge, plan in retime.continuations(m, calls, existing, sms):
+        yield change("finish-" + edge, plan)
     if options.get("flow"):
         compiled = compile_graph(m, options)
         slots = registers.groups(m, calls, existing, compiled)
+        for edits in retime.issues(existing, slots, compiled, costs):
+            yield change("announce", edits)
         for layout in memory_moves(existing, slots, costs):
             yield change("memory", layout)
         for layout in registers.proposals(existing, slots, sms, costs):

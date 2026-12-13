@@ -294,6 +294,9 @@ def single_hint(hp, size, conf, link, phases, calls):
 def lower(model, calls, conf, prepare, operand=None):
     link = conf.get("link", "none")
     phases = resolve(model, calls, conf)
+    slot = conf.get("announce", 0)
+    if type(slot) is not int or slot not in range(5):
+        raise ValueError("Invalid PDL announcement point")
     if link == "last" and (phases[1].issue == 0 or phases[1].stripes > 1):
         raise ValueError("Last arrival changes worker ownership")
     hint = ""
@@ -341,13 +344,17 @@ def lower(model, calls, conf, prepare, operand=None):
             raise ValueError("Output handoff needs aligned two-warp rows")
         read = traffic.operand(conf, "weight_read")
         tail = f",{group},{order},{read}" if read else (f",{group},{order}" if group else "")
+        if slot:
+            tail = f",{group},{order},{read},{slot}"
+        trigger = "" if slot else "start(a0);"
         band = conf.get("band", 108)
         base = packets.constant(band)
         early = int(bool(conf.get("early")))
         src = (
             "__global__ void ENTRY(Args a0,unsigned *sync){"
             + hint
-            + f"start(a0);packet_dot<{parts},{base}u,{early},{stage}{tail}>(a0);}}"
+            + trigger
+            + f"packet_dot<{parts},{base}u,{early},{stage}{tail}>(a0);}}"
         )
     elif link in ("local", "history", "interleave", "retain", "reuse", "stripe_front", "stripe_back"):
         if any(p.quantum or p.fragment for p in phases):
