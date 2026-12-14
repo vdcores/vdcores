@@ -13,7 +13,8 @@ from tokenizers import Tokenizer
 FACTORY = Path(__file__).resolve().parents[3] / "experiments/warp_factory"
 sys.path.insert(0, str(FACTORY))
 from qwen4.cuda import flow_version
-from qwen4.runtime import MAX_CONTEXT, Decoder
+from qwen4.iteration import Decoder
+from qwen4.runtime import MAX_CONTEXT
 from qwen4.selection import install, resolve
 from qwen4.weights import load
 

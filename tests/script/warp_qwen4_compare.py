@@ -105,8 +105,8 @@ def engine_vllm(args, report):
 def engine_warp(args, report):
     sys.path.insert(0, str(FACTORY))
     from qwen4.cuda import flow_version
+    from qwen4.iteration import Decoder
     from qwen4.prefix import Rewind, restore
-    from qwen4.runtime import Decoder
     from qwen4.selection import install, resolve
     from qwen4.weights import load
 

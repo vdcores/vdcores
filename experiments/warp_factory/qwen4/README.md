@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the joint search](#replay-the-joint-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the instruction search](#replay-the-instruction-search).
 
 ## Reproduce
 
@@ -145,6 +145,45 @@ bench=(python tests/script/warp_qwen4_compare.py --engine warp --model "$model"
 "${bench[@]}" --text-prompts experiments/warp_factory/qwen4/holdout.json --output "$out/packet-text.json"
 RUN
 ```
+
+### Replay the instruction search
+
+The [qualified policy](../results/inst-qwen4-schedule-h100.json.gz) is available through `--policy experiments/warp_factory/results/inst-qwen4-schedule-h100.json.gz` on the demo and comparison script. The default stays on the joint policy. Their measured wall times were effectively tied.
+
+The [scheduler](../inst_schedule.py) consumes operand formats, dependencies and hardware costs. The [bindings](schedule.py) extract address and arithmetic expressions from the indexed SSA. [The emitter](streams.py) assigns each expression to a warp range and CTA, derives storage, and implements named barriers, cluster or grid communication, ordinary graph dependencies and PDL. It can keep an equal-view value in registers across a former boundary. A different consumer view needs a publication. Its independent loads can still issue early.
+
+The indexed graph has 3,504 logical instructions. There are 795 overlapping bindings covering 2,657 distinct instructions. The remaining 847 use existing implementations, including normalization, indexing, attention and the output contract. The optimizer can change their launch placement, grouping and registered variants. Fine-grained internal movement depends on which expressions the importer exposes.
+
+* [Calibration](../inst_telemetry.py) measures read bandwidth, cache and DRAM latency, clock and CTA exchange costs before model allocation. Displace cache lines before each cold pointer chase. CUPTI attributes the union of concurrent intervals once and records registers, local and shared storage, CTA dimensions and cluster size. Dependency stalls and functional unit demand are estimates.
+* [Proposals](frontier.py) include direct and persistent workers, SM snapshot ranks, epoch claims, striped queues, shared landing slots for asynchronous loads, and distributed or global tile storage. CUDA chooses the physical SM. A worker may use its sampled ID to order work. An optional 120 KiB reservation limits co-residency. This costs shared memory and a cooperative launch.
+* [Feedback](iteration.py) supports multi-step capture, PDL, and a fused prediction and next-embedding handoff. Replay divides requests at context cuts and executes the remainder with the one-step graph. The sampled ID and teacher-forced input can differ.
+* [Qualification](../../../tests/script/warp_qwen4_schedule.py) filters duplicate emitted programs including their bound packets, rotates two screening lengths and keeps distinct families in confirmation. Every finalist faces all lengths in its region. A candidate must win both geometric and paired median ratios by at least 0.06%, win at least five of seven blocks, and avoid a median paired regression of 1% at any length. The longest region also checks ten appended endings. Three stale rounds trigger controls. A qualifying control restarts exploration. A budget stop leaves an unqualified checkpoint.
+
+From the repository root with the [prefix bank](#prefix-preparation-and-earlier-full-window-passes) available, run the following. The four regional runs can use separate allocations. Resume a partial file with the same settings and GPU UUID using `--resume`. Raise `--rounds` for more search budget.
+
+```bash
+export CUDA_HOME="$CONDA_PREFIX"
+export PYTHONPATH="$PWD/experiments/warp_factory${PYTHONPATH:+:$PYTHONPATH}"
+model="$HOME/.cache/huggingface/Qwen4-FP8-ms"
+bank="$PWD/.agentlog/qwen4-full/bank"
+out="$PWD/.agentlog/qwen4-schedule"
+mkdir -p "$out"
+make pyext DAE_COMPUTE_OPS_FILE=experiments/warp_factory/inst-native.ops
+python tests/script/warp_qwen4_schedule_check.py
+na run python tests/script/warp_qwen4_stream_check.py
+for region in 0 1 2 3
+do
+    na run python tests/script/warp_qwen4_schedule.py --model "$model" --prefix-bank "$bank" \
+        --regions "$region" --output "$out/r$region.json.gz"
+done
+python tests/script/warp_qwen4_schedule.py --merge "$out"/r{0,1,2,3}.json.gz --output "$out/deploy.json.gz"
+python tests/script/warp_qwen4_schedule_check.py --archive "$out/deploy.json.gz"
+na run python tests/script/warp_qwen4_joint_replay.py --model "$model" --prefix-bank "$bank" \
+    --policy "$out/deploy.json.gz" --parent experiments/warp_factory/results/inst-qwen4-joint-h100.json.gz
+na run python tests/script/warp_qwen4_joint_replay.py --model "$model" --prefix-bank "$bank" --stress-links
+```
+
+For a new [matched comparison](#matched-full-window-and-ordinary-text-runs), run the parent and deployed policies with `--policy` on the same GPU as vLLM. Use `python -m qwen4.compare --warp NEW.json --parent-warp PARENT.json --vllm VLLM.json --output REPORT.json.gz` on each set of measurements. Check the archived results with `python tests/script/warp_qwen4_schedule_check.py --archive --wall`.
 
 ### Replay the joint search
 

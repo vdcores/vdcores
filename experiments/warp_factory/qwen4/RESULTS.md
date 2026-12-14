@@ -1,12 +1,52 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-The [joint schedule](../results/inst-qwen4-joint-h100.json.gz) reduced decode latency by **44.47%** geometrically against a fresh vLLM run over 14 lengths. At the longest prompt the reduction was **39.954%**. Joint latency was **0.064% lower** than the preceding WarpFactory policy on the same H100. This small difference between schedules is sensitive to trial variation.
+The new [instruction schedule](../results/inst-qwen4-schedule-h100.json.gz) took **2.16707 ms** per decode token geometrically over 14 lengths. The joint parent took **2.16716 ms** on the same H100. That 0.004% difference is within trial variation. The joint policy remains the default. The new schedule measured **44.26% lower latency** than vLLM on this run. See the [search and comparison](#resource-aware-instruction-search) for correctness checks and limitations.
 
 ## How to read the measurements
 
 Each time is **milliseconds per emitted decode token** at batch one. The token interval excludes prefill and the first generated ID. Each trial emits 65 IDs and times the last 64. Each row gives the median of three trials after warmup. The longest request reaches the checkpoint limit of 1,048,576 positions. Both engines used the same H100 80 GB HBM3 UUID, FP8 checkpoint index, tokenized prompts, BF16 KV and greedy decoding. No prefix cache was enabled. The joint comparison reran all three policies on the same GPU. Earlier tables reused vLLM samples from their respective benchmark GPU. The vLLM build was `0.35.0rc1.dev887+g5d8fb5b03` with the learned n-gram table on device.
 
 WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. In the earlier speculative comparison, the last column compares verified WF with ordinary vLLM and changes both the engine and the decoding method.
+
+### Resource-aware instruction search
+
+The [instruction search archive](../results/inst-qwen4-schedule-h100.json.gz) contains the hardware probes, 51 CUPTI traces summarized by logical owner, proposed offsets and warp assignments, compiled resource records, randomized timing samples, queue counters and decisions. Use the [reproduction procedure](README.md#replay-the-instruction-search) to verify it. Each region ran on one H100, with calibration on that GPU. Cold dependent loads took 689–692 cycles, warmed reads 286–287 cycles, and streaming reads reached 3.03–3.04 TB/s.
+
+| Cached positions in the timing set | Rounds | Alternatives measured | Qualified change |
+|---|---:|---:|---|
+| 16 to 1,024 | 4 | 85 | Retain the parent |
+| 2,048 to 32,768 | 4 | 87 | Retain the parent |
+| 65,536 to 262,144 | 5 | 116 | Move the 2 MiB prefetch to a later issue slot, using four warps on even SM IDs with reverse traversal and 8 KiB requests |
+| 524,288 to 1,048,511 | 4 | 94 | Retain the parent |
+
+The search excluded 22 infeasible assignments and seven duplicate executables. An earlier exploratory run had promoted a change to the cache setting for the head projection at PC 3496. Greedy lowering removes that projection. The rerun discarded that proposal after comparing the actual emitted launch sequence and argument packets with the incumbent. Only the rerun is included here.
+
+The 382 timed challengers include 46 changes to warp layout and staging, 35 changes to cuts, 48 changes to worker and CTA assignment, 48 iteration plans, 71 alternatives from existing implementations, 73 changes to movement and 61 controls. The changes have different scopes. The synthetic stream suite checks individual mechanisms in isolation. The decoder timings measure their net effect with the surrounding schedule. Neither clustered movement nor a different token handoff won promotion. On the longest region, forcing the transformed vocabulary screen saved 0.279% on the standard prefixes but lost 1.38% geometrically on the appended endings, including a 5.99% loss on one input.
+
+One hundred finalists underwent 22,464 activation checks and 5,578,260,480 comparisons of score upper bounds against the full BF16 projection, with zero errors. Each finalist also replayed a 64-step block from one rotating prefix with 95 state and output tensors checked. The screen checks IDs. The stronger tests run during confirmation and deployment replay. A plateau means the budgeted proposals and controls stopped improving, with no guarantee of global optimality.
+
+#### Same-device wall time
+
+The [length sweep](../results/inst-qwen4-schedule-full-window-h100.json.gz) and [short texts](../results/inst-qwen4-schedule-holdout-h100.json.gz) ran on H100 `e4e41214-ef43-a1c0-80ab-391fd7b067a5`. The prefetch change reduced paired confirmation time by 0.073% over its three lengths. In this independent sweep it saved 0.020% geometrically at those lengths, with one of the three getting slower. Across the full sweep the new schedule was faster at seven lengths and slower at seven. On the five short texts, geometric times were 1.98450 ms for the instruction schedule, 1.98256 ms for the joint parent and 3.79581 ms for vLLM.
+
+Both WarpFactory policies reproduced the earlier full-projection IDs on all 42 length-sweep and 15 short-text runs. The vLLM sequences matched WarpFactory for 1 of 42 and 3 of 15 complete trajectories. This comparison measures free-running decode on matched prompts. It does not show cross-engine numerical equivalence.
+
+| Prompt tokens | Joint parent | Instruction schedule | vLLM | Reduction vs vLLM |
+|---:|---:|---:|---:|---:|
+| 16 | 1.99102 | 1.99312 | 3.79895 | 47.535% |
+| 256 | 1.99840 | 1.99909 | 3.80184 | 47.418% |
+| 1,024 | 2.03567 | 2.03424 | 3.81894 | 46.733% |
+| 2,048 | 2.12992 | 2.12595 | 3.85159 | 44.803% |
+| 4,096 | 2.13463 | 2.13575 | 3.86093 | 44.683% |
+| 8,192 | 2.14228 | 2.14278 | 3.86341 | 44.537% |
+| 16,384 | 2.15429 | 2.15209 | 3.88833 | 44.653% |
+| 32,768 | 2.19521 | 2.19912 | 3.90815 | 43.730% |
+| 65,536 | 2.17904 | 2.17870 | 3.93770 | 44.671% |
+| 131,072 | 2.19366 | 2.19597 | 3.95729 | 44.508% |
+| 262,144 | 2.23164 | 2.22831 | 3.99336 | 44.200% |
+| 524,288 | 2.27549 | 2.27582 | 3.84186 | 40.763% |
+| 786,432 | 2.33218 | 2.33138 | 3.92691 | 40.631% |
+| 1,048,511 | 2.38650 | 2.38615 | 3.98779 | 40.163% |
 
 ### Joint schedule and fresh engine comparison
 

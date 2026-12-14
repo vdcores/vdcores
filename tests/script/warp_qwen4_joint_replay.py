@@ -11,14 +11,14 @@ import torch
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "experiments/warp_factory")
 )
-from qwen4.joint import Placement
+from qwen4.iteration import Decoder
 from qwen4.prefix import Rewind, columns, restore, slices
+from qwen4.schedule import Placement
 from qwen4.selection import install, resolve
 from warp_qwen4_greedy import (
     FACTORY,
     LENGTHS,
     MAX_CONTEXT,
-    Decoder,
     fingerprint,
     load,
     prompts,
@@ -112,7 +112,29 @@ def verify(args):
     torch.cuda.empty_cache()
     m = Decoder(w, MAX_CONTEXT)
     ref = m.install(parent["policy"])
-    install(m, report)
+    if args.stress_links:
+        from qwen4 import schedule
+
+        _, _, metadata = resolve(report)
+        plans = [
+            schedule.Placement(
+                **(
+                    v
+                    | dict(
+                        repeat=(3, 4, 2, 3)[i],
+                        join=("fold", "pdl", "pdl", "fold")[i],
+                        retire=i == 1,
+                        entry_warps=5,
+                        broadcast_rows=4,
+                        disjoint=i == 0,
+                    )
+                )
+            )
+            for i, v in enumerate(metadata["selection"])
+        ]
+        schedule.Compiler(m).install(report["policy"], plans)
+    else:
+        install(m, report)
     operands(m.greedy, parent)
     selected = m.schedule
     previous = 0
@@ -160,4 +182,9 @@ if __name__ == "__main__":
     )
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prefix-bank", type=Path, required=True)
+    parser.add_argument(
+        "--stress-links",
+        action="store_true",
+        help="Stress non-dividing PDL and fused iteration groups with the joint policy",
+    )
     verify(parser.parse_args())

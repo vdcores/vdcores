@@ -36,6 +36,16 @@ def pipeline_plans(report, *, plain=False):
             )
         ):
             raise ValueError("Changed joint placement or emitter")
+        if "schedule" in cfg:
+            from . import schedule
+
+            if cfg["schedule"] != schedule.version():
+                raise ValueError("Changed instruction schedule emitter")
+            return (
+                schedule,
+                plans,
+                dict(metadata, joint=joint.version(), schedule=schedule.version()),
+            )
         return joint, plans, dict(metadata, joint=joint.version())
     if "adaptive" in report:
         from . import adaptive
@@ -69,6 +79,8 @@ def resolve(report, *, plain=False):
     cfg = report.get("config", {})
     policy = report["validation"]["policy"]
     selector = cfg.get("selector")
+    if "schedule" in cfg and "joint" not in cfg:
+        raise ValueError("Missing joint backend")
     if "backend" in cfg and cfg["backend"] != flow_version():
         raise ValueError("Changed flow emitter")
     if plain and (not selector or "adaptive" not in report):

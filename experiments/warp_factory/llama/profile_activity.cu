@@ -33,10 +33,19 @@ void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t* buffer, size
         auto* k = reinterpret_cast<CUpti_ActivityKernel10*>(activity);
         if (!k->graphNodeId) continue;
         auto found = labels.find(uint32_t(k->graphNodeId));
+#ifdef WF_RESOURCE_TRACE
+        std::fprintf(output, "%llu\t%llu\t%s\t%u\t%u\t%u\t%u\t%u\t%u\t%s\n",
+                     (unsigned long long)k->start, (unsigned long long)k->end,
+                     found == labels.end() ? "framework" : found->second.c_str(),
+                     unsigned(k->gridX*k->gridY*k->gridZ), unsigned(k->blockX*k->blockY*k->blockZ),
+                     unsigned(k->registersPerThread), unsigned(k->staticSharedMemory+k->dynamicSharedMemory),
+                     unsigned(k->localMemoryPerThread), unsigned(k->clusterX*k->clusterY*k->clusterZ), k->name);
+#else
         std::fprintf(output, "%llu\t%llu\t%u\t%llu\t%u\t%s\t%s\n",
                      (unsigned long long)k->start, (unsigned long long)k->end, k->graphId,
                      (unsigned long long)k->graphNodeId, k->streamId,
                      found == labels.end() ? "framework" : found->second.c_str(), k->name);
+#endif
     }
     if (status != CUPTI_ERROR_MAX_LIMIT_REACHED) callback_error = status;
     size_t missing{};
