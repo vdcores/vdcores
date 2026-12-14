@@ -146,6 +146,23 @@ bench=(python tests/script/warp_qwen4_compare.py --engine warp --model "$model"
 RUN
 ```
 
+### Check the complete instruction graph
+
+[network.py](network.py) imports all 3,504 indexed actions. The numerical definitions are in [fragments.py](fragments.py) and [lane_ops.py](lane_ops.py). [The partitioner](../inst_network.py) sees lane values, storage hazards, tile extents and resource costs. It groups connected values to favor registers, packs independent ready work and permits cuts inside those groups. The two-step graph tracks conflicting reads and writes across iterations, including in-place recurrent state, the cursor, history and reused scratch. The compiler keeps a full-grid dependency when it cannot prove two views are identical.
+
+Run the following from the repository root with the prepared model and prefix bank. The last command writes a report that can be checked against the [H100 results](../results/inst-qwen4-network-check-h100.json).
+
+```bash
+python tests/script/warp_qwen4_network_check.py
+na run python tests/script/warp_qwen4_stream_check.py
+na run python tests/script/warp_qwen4_network_check.py --model "$model"
+na run python tests/script/warp_qwen4_network_check.py --model "$model" \
+    --prefix-bank "$bank" --output .agentlog/network-check.json
+cmp .agentlog/network-check.json experiments/warp_factory/results/inst-qwen4-network-check-h100.json
+```
+
+The H100 check used four decode steps per causal prefix. It compared all 248,320 BF16 logits after every single step and at each pair boundary for PDL. It compared history, cursor, final activation, recurrent state and appended cache rows after four steps. All 14 lengths passed. The small-cache test also compared 1,288 intermediate outputs for each of two warp layouts against the split decoder. This establishes numerical agreement on the tested inputs. The graph here is a full-logit control. Performance and agreement with vLLM require separate measurements.
+
 ### Replay the instruction search
 
 The [qualified policy](../results/inst-qwen4-schedule-h100.json.gz) is available through `--policy experiments/warp_factory/results/inst-qwen4-schedule-h100.json.gz` on the demo and comparison script. The default stays on the joint policy. Their measured wall times were effectively tied.

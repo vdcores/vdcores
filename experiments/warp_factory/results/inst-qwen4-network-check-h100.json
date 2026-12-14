@@ -1,0 +1,193 @@
+{
+  "programs": [
+    {
+      "steps": 1,
+      "edge": "cuda",
+      "logical": 3504,
+      "expressions": 42821,
+      "forwarded": 40,
+      "launches": 1023
+    },
+    {
+      "steps": 2,
+      "edge": "pdl",
+      "logical": 7008,
+      "expressions": 85642,
+      "forwarded": 80,
+      "launches": 2046
+    }
+  ],
+  "results": [
+    {
+      "prefix": 16,
+      "steps": 4,
+      "ids": [
+        13,
+        198,
+        760,
+        6511
+      ],
+      "logits": "a2ab265b25742e188e89b83b1b658a3704d05ba119f092c044bb11c35f37ff0a",
+      "state": "6cb239ec5cef8564ee00c1373be976c7ae6382283e6b20580b46377d356f8a49"
+    },
+    {
+      "prefix": 256,
+      "steps": 4,
+      "ids": [
+        6269,
+        220,
+        23,
+        15
+      ],
+      "logits": "7cf24c700eb70ad3c843e55ea9eb94ab90d6d21580a10de7c9053c181d792f19",
+      "state": "111410593b5704668c1d50e35ef431312ac81b5132924599a0f0a2cc73e1fe62"
+    },
+    {
+      "prefix": 1024,
+      "steps": 4,
+      "ids": [
+        6269,
+        220,
+        16,
+        19
+      ],
+      "logits": "fb8a8af54509f6bc0df08b46d79e2775d1a9535b436c21331e914a9b5a9dd5ef",
+      "state": "efa96289546ca52845394ceba143c77194bb586490cd11dc7c6aec11970fc554"
+    },
+    {
+      "prefix": 2048,
+      "steps": 4,
+      "ids": [
+        220,
+        19,
+        19,
+        15
+      ],
+      "logits": "e5594565fc8e8bad628970df6c8d87400852eda1d8f15c41a503c625874142a5",
+      "state": "fbe5f9a279db166c6f6f30da30ae878c14609e8a2fbe7e09f5f3b9cc3d5a52d3"
+    },
+    {
+      "prefix": 4096,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        15
+      ],
+      "logits": "59c7d21f68705454d0380dc74650f56f7f67b768158ee3b11170afe5b6539f91",
+      "state": "424205826c15cb7cb04205ebd67a686c8f60a4339cb9127e2eb0e2d9dee5d4a0"
+    },
+    {
+      "prefix": 8192,
+      "steps": 4,
+      "ids": [
+        220,
+        20,
+        15,
+        15
+      ],
+      "logits": "2b6e46bcd9a40840919cbeb6a8a03a5d0e09c311dd85ca85b1a861e17a45a71f",
+      "state": "7b687e130695cf46504373adf668db1f8544ef7b438526a1ae73d7af83d5ae9c"
+    },
+    {
+      "prefix": 16384,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        15
+      ],
+      "logits": "1ba03c518e360efc1dbe72a0a66bbac00381d9f481381c6b6b9b8cc574d299bf",
+      "state": "ea6a2fdf975263b9ff35b847c6086b1f30d1d412dba366a1ee984c55c4790aed"
+    },
+    {
+      "prefix": 32768,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        15
+      ],
+      "logits": "6ed9a86bf20edfe1695cb547b06fa5088b675f051a678665d540c716107ec539",
+      "state": "3760c8c3d2695055ce98b16fd319ae31ecd0d9ba97ea45203e08c96d2b2d35a4"
+    },
+    {
+      "prefix": 65536,
+      "steps": 4,
+      "ids": [
+        220,
+        19,
+        15,
+        15
+      ],
+      "logits": "2005cb37aed4c0a0c2b007ebd8e4db3b0bbba1d8f264e245c8d75a9475127910",
+      "state": "14b7320ce05b509e0ae764774bb9630d12effa9a0353f297152eed086ae73791"
+    },
+    {
+      "prefix": 131072,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        20
+      ],
+      "logits": "dffda0ca43ff8fba421be3be89d772657d0cc018f504f69ff10d7dbe32c4f157",
+      "state": "7ff568b94e8cdd25eb5788850e694345d2245fbc69ec0ea1dc7e541c6a6867bf"
+    },
+    {
+      "prefix": 262144,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        16
+      ],
+      "logits": "cd90dc9638767a46cd3f57c91ec6cfe78e83b4eaf69f4ec31bf992d5119f9ae1",
+      "state": "a6f8de57b4ca57e78c0962241b9c91ff886fd3b2211ff98b36db51de7eb24d51"
+    },
+    {
+      "prefix": 524288,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        24,
+        16
+      ],
+      "logits": "d45637b75f1d9b5e74b3d8f2901b5a69ea5194c30f78adf9a5c53d8d33df4cde",
+      "state": "f4287eaabc3be3cfcad3c77fe099ca24d4f85f17d5a7d0a9f18f3478cc46041b"
+    },
+    {
+      "prefix": 786432,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        15
+      ],
+      "logits": "796460a2528d546eba104c45e02528348e544be21a9cb4a68d546eb0cf84792a",
+      "state": "832bc9e5daa7d44aaa6d043e4c6bc8255637822c58dd5d28fdfc8c01e6b196cc"
+    },
+    {
+      "prefix": 1048511,
+      "steps": 4,
+      "ids": [
+        220,
+        16,
+        15,
+        20
+      ],
+      "logits": "15e50e8d0a8f33d8a7dd5c9db5c9f14f098656dee669a23bfcc41a397de09ac5",
+      "state": "e4e8b27da5cc071aeb9f6c5582f687bd75da23ec1b69a6bee0bbf07d0af54d55"
+    }
+  ],
+  "causal": true,
+  "device": "NVIDIA H100 80GB HBM3",
+  "checkpoint": "b6b2bbe52739523ae80f9195fbcb3bfafb6d38d4cb30de8eda443c3185023932"
+}

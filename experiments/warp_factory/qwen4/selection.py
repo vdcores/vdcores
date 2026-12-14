@@ -39,12 +39,26 @@ def pipeline_plans(report, *, plain=False):
         if "schedule" in cfg:
             from . import schedule
 
-            if cfg["schedule"] != schedule.version():
+            # The first archive selected zero expression overlays. It
+            # never executes the corrected async landing-buffer allocator.
+            # Keep that exact historical deployment readable, without
+            # accepting old layouts or resuming a search on changed code.
+            current = schedule.version()
+            unchanged = (
+                cfg["schedule"]
+                == "b3b49276b34054b0c68fed0d5b9b290a5cac30ea5f336ad8cee9f480f4ae8604"
+                and current
+                == "9b4e3e3fd6cdffd1d81e820f474c0845c1426a2d9c612974242fb548373479c8"
+                and validation["search"]
+                == "515d5be8f6f4d0eb0c4bc2a1237b66b5029836a919d9012ae19ab8c0a48e1cae"
+                and all(not p["maps"] for p in plans)
+            )
+            if cfg["schedule"] != current and not unchanged:
                 raise ValueError("Changed instruction schedule emitter")
             return (
                 schedule,
                 plans,
-                dict(metadata, joint=joint.version(), schedule=schedule.version()),
+                dict(metadata, joint=joint.version(), schedule=cfg["schedule"]),
             )
         return joint, plans, dict(metadata, joint=joint.version())
     if "adaptive" in report:

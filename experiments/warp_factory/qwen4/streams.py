@@ -359,6 +359,9 @@ def emit_grid(tile, schedule, m, copies, p):
     # Each issuing warp owns independent SMEM slots. Drain before
     # publishing to peers, consuming a pending value or reusing slots.
     pending = {}
+    # Guards decide which rows execute. They do not allocate separate
+    # landing buffers. Two different extents on one warp can both be live.
+    occupied = {}
 
     def drain():
         for guard, loads in pending.items():
@@ -373,6 +376,7 @@ def emit_grid(tile, schedule, m, copies, p):
                 lines.append("}")
             lines.append("}")
         pending.clear()
+        occupied.clear()
 
     for pos, (i, w) in enumerate(p["ops"]):
         if (
@@ -415,12 +419,15 @@ def emit_grid(tile, schedule, m, copies, p):
             lambda a, op=op, i=i, w=w: variable(op.inputs[int(a[1])], i, w),
             expression,
         )
-        if stages and e.address and len(pending.get(guard, ())) == stages:
+        issuer = (layout.get(i, 0), w)
+        if stages and e.address and occupied.get(issuer, 0) == stages:
             drain()
         lines.append(f"if({guard}){{[[maybe_unused]] int rank=tid%{lanes}-{32 * w};")
         if stages and e.address:
             active = pending.setdefault(guard, [])
-            slot = f"(replica*{len(producers)}+{producers.index(w)})*{32 * stages}+{32 * len(active)}+lane"
+            index = occupied.get(issuer, 0)
+            occupied[issuer] = index + 1
+            slot = f"(replica*{len(producers)}+{producers.index(w)})*{32 * stages}+{32 * index}+lane"
             lines.append(
                 f"unsigned addr=unsigned(__cvta_generic_to_shared(landing+({slot})));"
             )

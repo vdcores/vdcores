@@ -591,3 +591,7 @@ Follow the [full-window procedure](../../experiments/warp_factory/qwen4/README.m
 Follow the [instruction search procedure](../../experiments/warp_factory/qwen4/README.md#replay-the-instruction-search). Run the CPU checker and the H100 stream tests before a campaign. Verify cold-load latency after cache displacement. Keep a separate result per region, including exclusions for duplicate executable programs. Check the merged archive before using it in the demo. Run `warp_qwen4_joint_replay.py` on the deployment and separately with `--stress-links` to test grouped tails even if the winner uses one-step replay. Compare synchronized wall runs on one GPU and check full-projection IDs separately from vLLM agreement.
 
 The checked Qwen4 instruction report is `experiments/warp_factory/results/inst-qwen4-schedule-h100.json.gz`. Use `--policy` for this report. The demo retains the joint default because the fresh full-window measurements were effectively tied.
+
+### Check full-logit lane lowering
+
+Run `python tests/script/warp_qwen4_network_check.py` for coverage and storage hazards. On Hopper, run it under `na run` with `--model "$P"` for intermediate tensors, tie cases, synthetic cache boundaries and teacher forcing. Repeat with `--prefix-bank "$X/bank"` for causal prefixes through 1,048,511 positions. Use `--output` for token and digest records. This is a numerical check. Use the separate benchmark to time a deployment. Include `warp_qwen4_stream_check.py` when changing staging, especially its overlapping 32-row and 64-row guards.

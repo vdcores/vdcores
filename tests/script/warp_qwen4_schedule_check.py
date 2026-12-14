@@ -247,7 +247,8 @@ def archive(path, wall):
         cfg["groups"] == parent["config"]["groups"]
         and sum(cfg["groups"], []) == LENGTHS
     )
-    assert cfg["schedule"] == schedule.version()
+    if "validation" not in r:
+        assert cfg["schedule"] == schedule.version()
     assert cfg["strategy"] == digest(
         [
             (Path(__file__).with_name("warp_qwen4_schedule.py")).read_text(),
@@ -273,6 +274,7 @@ def archive(path, wall):
         assert not wall and len(r["states"]) < len(cfg["groups"])
         return
     backend, placements, meta = resolve(r)
+    assert meta["schedule"] == cfg["schedule"]
     assert backend == schedule and len(placements) == len(cfg["groups"])
     for field in ("schedule", "joint"):
         rejected(lambda field=field: resolve(dict(r, config=cfg | {field: "invalid"})))

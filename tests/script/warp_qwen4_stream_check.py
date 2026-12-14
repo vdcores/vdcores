@@ -1,6 +1,7 @@
 """Validate the anonymous scheduler and its CUDA transports against split arithmetic."""
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -208,6 +209,26 @@ def verify():
     check(t, (table[-128:].float() * 0.25).bfloat16().repeat(16), out)
     check(t, embedding.repeat(4), hidden)
     print("building", len(cases))
+    # One warp can issue loads for several different row extents. Both
+    # guards are true on the first 32 rows. Their buffers must not alias.
+    src = [torch.full((64, 128), i, device="cuda", dtype=torch.int) for i in (10, 666)]
+    dst = torch.zeros((2, 64, 128), device="cuda", dtype=torch.int)
+    expected = torch.stack(src)
+    expected[1, 32:].zero_()
+    t = streams.Tile(64, (*src, *dst), hw)
+    for i in range(2):
+        address = f"a.get<uint4>({i})+row*32+lane"
+        t.add(i, "uint4", f"RESULT=*({address});", address=address)
+    for i in range(2):
+        t.add(i, "", f"a.get<uint4>({2 + i})[row*32+lane]=@0;", (i,))
+    for i in (1, 3):
+        t.expressions[i] = replace(t.expressions[i], extent=32)
+    base = partition(t.graph, [[i, 0] for i in range(4)], [0] * 4)
+    for depth in (1, 2, 8):
+        plan = dict(base, stages=depth, copies=3)
+        cases.append(
+            ("mixed extents", t, plan, expected, dst, list(streams.emit(t, plan)))
+        )
     flow.build(k.source for *_, ks in cases for k in ks)
     for tag, t, _plan, expected, result, ks in cases:
         calls = streams.bind(m, t, ks, 3, 7)
