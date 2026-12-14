@@ -65,6 +65,13 @@ class Rewind:
 
     def resident(self, active):
         """Keep the trial's private copy close and park inactive copies on the host."""
+        if active and self.values and self.values[0][0].is_cuda:
+            # Full context plus experimental scratch can leave too little
+            # space for a second copy. Rewind from the host before timing.
+            free, _ = torch.cuda.mem_get_info(self.values[0][0].device)
+            required = sum(src.nbytes for _, src in self.values if not src.is_cuda)
+            if required and free < required + 64 * 1024**2:
+                return
         self.values = [(dst, src.to(dst.device if active else "cpu")) for dst, src in self.values]
 
     def rewind(self, model):

@@ -13,11 +13,12 @@ import torch
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "experiments/warp_factory")
 )
+from inst_demand import assess, demand
 from inst_evolve import save
 from inst_mapping import Instruction
 from inst_network import Access, Budget, Timeline, place, windows
 from inst_schedule import Machine
-from qwen4 import flow, lane_ops, network, runtime, streams
+from qwen4 import flow, lane_ops, network, runtime, search_graph, streams
 from qwen4.prefix import shared_prefixes, slices
 from qwen4.program import program, tile_dataflow
 from qwen4.schedule import capture_calls
@@ -49,7 +50,78 @@ def structural():
     assert [op.grid_after for op in t.graph] == [(), (0,), (), (0, 1), (3,)]
     assert list(windows(t, Budget())) == [(0, 2), (1,), (3,), (4,)]
     assert len(list(windows(t, Budget(cross=True)))) == 1
+    # Even distinct views of shared private storage must keep both
+    # endpoints of the owning edge in the same replacement.
+    actions = tile_dataflow(*program(True))
+    scores = torch.empty(8)
+    scratch = torch.empty(16)
+
+    def make_call(a, b, *operands):
+        return runtime.Call("test", None, 1, 32, a, b, operands=operands)
+
+    for i in (308, 654, 3422):
+        assert actions["instructions"][i]["op"] == "select.top512"
+        calls = [
+            make_call(0, i - 1),
+            make_call(i - 1, i, scores, scratch[:8]),
+            make_call(i, i + 1, scores, scratch[8:]),
+            make_call(i + 1, 3504),
+        ]
+        assert set(
+            search_graph.private_cuts(actions, {"group_scores": scores}, calls)
+        ) == {i}
+        calls[2] = make_call(i, i + 1, scores, scratch[8:].clone())
+        assert not list(
+            search_graph.private_cuts(actions, {"group_scores": scores}, calls)
+        )
+    resource_contract()
     print("Checked SSA coverage and aliased storage")
+
+
+def resource_contract():
+    hw = Machine()
+    t = streams.Tile(1024, (), hw)
+    # An asynchronous global-to-shared transfer consumes load/store
+    # bandwidth and staging space. No tensor memory accelerator is issued.
+    x = t.add(
+        0,
+        "uint4",
+        "RESULT=load(a.get(0));",
+        address="a.get(0)",
+        traffic=512,
+        lsu=1,
+        latency=hw.dram,
+    )
+    t.add(1, "", "(void)@0;", (x,), alu=1)
+    a = [
+        Access((0,), frozenset({0}), frozenset(), t.tiles, True),
+        Access((), frozenset(), frozenset(), t.tiles),
+    ]
+    pressure = demand(t.costs, a, hw, 2000)
+    assert pressure["dominant"] == "hbm" and pressure["pending"] > 0
+    plan = place(t.graph, t.costs, a, hw, copies=2, stages=3)
+    plan["groups"] = [[[0, 0], [1, 1]]]
+    stats = assess(t, plan, hw)
+    grid = stats["grids"][0]
+    assert grid["stage_bytes"] == 3072 and grid["async_bytes"] == 1024 * 512
+    assert grid["local_exchange"] == 1024 * 512 and "tma" not in grid["pipes"]
+    assert all(grid["issue_partitions"]) and stats["edges"] == {"shared": 1}
+    actual = assess(t, plan, hw, [dict(registers=96, shared=4096, active=4, local=128)])
+    assert actual["grids"][0]["spill"] == 128
+    net = Timeline()
+    net.extend(t.graph, t.costs, a)
+    model = SimpleNamespace(actions=dict(edges=[]), buf={})
+    stub = SimpleNamespace(
+        model=model, net=net, expressions=[(e, ()) for e in t.expressions]
+    )
+    index = search_graph.Windows(stub, 2)
+    assert index.points == [0, 2] and index[0, 2].ids == (0, 1)
+    try:
+        index[0, 1]
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Cut through an unmaterialized register")
 
 
 def ties(m):
@@ -99,6 +171,40 @@ def ties(m):
         sample(stream)
         assert int(buf["token"]) == int(logits.argmax())
     print("Checked", select_cases, "cutoffs and four argmax ties")
+
+    # The optimized producer exposes a second output to its native
+    # consumer. Demonstrate why replacing only the consumer is unsafe.
+    opts = {
+        "index_lanes": 8,
+        "index_rows": 2,
+        "index_threads": 256,
+        "index_tiles": 264,
+        "hist_tiles": "cta",
+        "score_ctas": 16,
+    }
+    calls = runtime.compile_graph(m, opts)
+    cuts = set(search_graph.private_cuts(m.actions, m.buf, calls))
+    selectors = [
+        i
+        for i, op in enumerate(m.actions["instructions"])
+        if op["op"] == "select.top512"
+    ]
+    assert len(selectors) == 10 and set(selectors) <= cuts
+    mapping = {i: c for c in calls for i in c.instructions()}
+    first = selectors[0]
+    score = mapping[first - 1]
+    score.operands[0].normal_()
+    score.operands[1][:1028].normal_()
+    buf["position"][0] = 4095
+    hist = buf["index_work"][:512]
+    score.invoke(stream)
+    assert int(hist.sum()) == 1024
+    select(stream)
+    chosen = buf["selected"].clone()
+    assert int(hist.sum()) == 1024
+    mapping[first].invoke(stream)
+    assert int(hist.sum()) == 0 and torch.equal(chosen, buf["selected"])
+    print("Checked private histogram publication and reset at all ten interfaces")
 
 
 def verify_intermediate(m):

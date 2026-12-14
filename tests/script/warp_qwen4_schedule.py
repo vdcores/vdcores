@@ -91,7 +91,8 @@ def candidates(c, state, cfg, seed, initial, obs, rng, audit):
                 replace(p, maps=p.maps[:i] + p.maps[i + 1 :]),
             )
         return result
-    for kind, b, info in expressions(c, p, obs, state, rng):
+    propose = getattr(c, "expressions", expressions)
+    for kind, b, info in propose(c, p, obs, state, rng):
         add(
             "lanes"
             if kind in ("parallel", "local", "staged")
@@ -199,7 +200,8 @@ def capture(c, trials, dense):
                 ]
                 if len(placed) != len(item["plan"]["groups"]):
                     raise ValueError("Incomplete physical resource record")
-                stats.append(assess(tile, item["plan"], c.hw, placed))
+                model_cost = getattr(c, "assess", assess)
+                stats.append(model_cost(tile, item["plan"], c.hw, placed))
             costs[k] = dict(owners=len(calls), compiled=stats)
             graphs[k] = ((0, c.capture(opt, p, dense)),)
             emitted[identity] = k
@@ -398,6 +400,14 @@ def run(args):
     )
     if [n for ns in cfg["groups"] for n in ns] != LENGTHS:
         raise ValueError("Changed lengths")
+    backend = schedule
+    if args.network:
+        from qwen4 import search_graph
+
+        backend = search_graph
+        cfg["network"] = search_graph.version()
+        if any(p.maps for p in initial) and not parent["config"].get("network"):
+            raise ValueError("Inherited maps use a different instruction numbering")
     policy = parent["policy"]
     if args.resume:
         out = read(args.output)
@@ -417,7 +427,7 @@ def run(args):
     model = Decoder(load(args.model), MAX_CONTEXT)
     torch.cuda.empty_cache()
     base = model.install(policy)
-    c = schedule.Compiler(model)
+    c = backend.Compiler(model)
     prompts_all = prompts(args.model, LENGTHS)
     for i in args.regions:
         seed = policy[i][1]
@@ -491,6 +501,9 @@ if __name__ == "__main__":
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--merge", nargs="+", type=Path)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument(
+        "--network", action="store_true", help="Search the complete lane timeline"
+    )
     ap.add_argument("--seed", type=int, default=94317)
     ap.add_argument("--rounds", type=int, default=24)
     ap.add_argument("--gain", type=float, default=0.0006)

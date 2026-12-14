@@ -1,12 +1,62 @@
 # Qwen4-35B-A3B-FP8 decode on one H100
 
-The new [instruction schedule](../results/inst-qwen4-schedule-h100.json.gz) took **2.16707 ms** per decode token geometrically over 14 lengths. The joint parent took **2.16716 ms** on the same H100. That 0.004% difference is within trial variation. The joint policy remains the default. The new schedule measured **44.26% lower latency** than vLLM on this run. See the [search and comparison](#resource-aware-instruction-search) for correctness checks and limitations.
+The [latest policy](../results/inst-qwen4-network-h100.json.gz) took **2.16743 ms per decode token** across 14 lengths, compared with **2.16835 ms** for its parent and **3.87159 ms** for vLLM on the same H100. That is 44.02% lower latency than vLLM. The WarpFactory policies were effectively tied and the joint policy remains the default. See the [correctness review](#correctness-review) for the fixes and the [wall measurements](#independent-wall-measurements) for differences in generated sequences.
 
 ## How to read the measurements
 
 Each time is **milliseconds per emitted decode token** at batch one. The token interval excludes prefill and the first generated ID. Each trial emits 65 IDs and times the last 64. Each row gives the median of three trials after warmup. The longest request reaches the checkpoint limit of 1,048,576 positions. Both engines used the same H100 80 GB HBM3 UUID, FP8 checkpoint index, tokenized prompts, BF16 KV and greedy decoding. No prefix cache was enabled. The joint comparison reran all three policies on the same GPU. Earlier tables reused vLLM samples from their respective benchmark GPU. The vLLM build was `0.35.0rc1.dev887+g5d8fb5b03` with the learned n-gram table on device.
 
 WF uses synchronized wall time through output transfer. The verified mode includes drafting, fallback and state commit. vLLM reports first-to-last token timestamps inside the engine. Reductions use `1 − WF / vLLM` at each length and a geometric mean of ratios. Negative reductions mean WF was slower. In the earlier speculative comparison, the last column compares verified WF with ordinary vLLM and changes both the engine and the decoding method.
+
+### Search from the full lane graph
+
+The [search archive](../results/inst-qwen4-network-h100.json.gz) starts from the instruction schedule below. The [replay procedure](README.md#replay-the-full-graph-search) covers compiler versions, the prefix bank, search, checks and deployment. The full-logit control imports all 3,504 indexed actions into 42,821 lane expressions per step. It runs with its own cuts. The timed greedy decoder uses that graph to replace spans in the incumbent. It retains specialized implementations, including the greedy projection and commit. External interfaces must preserve private operands. Within a span the scheduler can change the warp layout and add launch cuts.
+
+The campaign made 496 proposals in 20 rounds. It rejected 41 infeasible plans and eight duplicates, leaving 447 measured alternatives including 63 controls. Each round profiled the incumbent, then considered resource demand, overlap, launch gaps and exposure alongside timing. The resource bounds estimate contention from calibrated rates and compiled usage. They are not per-instruction counter measurements. After three rounds without a promotion the optimizer rechecked controls in each region. None of the final controls qualified. This is a stopping condition for a bounded search.
+
+| Cached positions | Rounds | Measured | Decision | Wall change vs parent |
+|---|---:|---:|---|---:|
+| 16 to 1,024 | 4 | 83 | Keep the parent | −0.022% |
+| 2,048 to 32,768 | 5 | 117 | Run the 42 expressions at PCs 98–100 in one warp per row, three copies per CTA, two workers | −0.036% |
+| 65,536 to 262,144 | 6 | 136 | Move the local prefetch to warps 14 and 15 on odd SM IDs, read 1 MiB in 16 KiB requests and announce the PDL successor earlier | +0.075% |
+| 524,288 to 1,048,511 | 5 | 111 | Advance the expert reduction's PDL announcement from slot 3 to slot 1 | −0.188% |
+
+The hybrid queue at PCs 98–100 has enough workers for all first-pass jobs. Its win gives no evidence that work stealing helped. SM IDs gate the prefetch after CUDA assigns a CTA. The placement does not pin blocks to SMs. The earlier PDL announcement precedes the independent operand loads and the producer's wait. The consumption point still waits for its inputs. The largest region improved at all three lengths. The prefetch and PDL combination in the preceding region lost time on two of three lengths in the independent sweep.
+
+#### Correctness review
+
+* Two different row guards on one warp could reuse a live asynchronous copy slot. An H100 regression reproduced 4,096 corrupted values. Allocation now follows the issuing CTA rank and warp. The overlapping 32-row and 64-row test passed with one, two and eight stages.
+* A pilot schedule replaced selection while retaining a native producer that accumulates private histogram counts. The replacement picked the same IDs but left 1,024 counts for the next layer. The compiler now closes cuts over private storage lifetimes. All four regions were searched again after the fix. The archive excludes the pilot runs.
+* Intermediate comparisons exposed a wrong value-plane offset in the new PLE lowering even while the first three greedy IDs matched. After correction, both warp layouts matched all 1,288 sampled intermediates. The [full-logit replay](../results/inst-qwen4-network-check-h100.json) matched 13,905,920 single-step and 6,952,960 pair-end logits plus the updated state at all 14 causal prefixes.
+* Across 111 finalists and the extra prompt checks there were zero activation mismatches in 25,408 checks and zero violations in 6,309,314,560 score bounds. Each round also compared 95 output and state tensors after a 64-step replay from one rotating prefix.
+* [Replay](../../../tests/script/warp_qwen4_joint_replay.py) started six positions before each region boundary and at 1,048,505. The deployed policy and a stress run using linked groups of 3, 4, 2 and 3 steps each matched all 280 full-projection IDs, all 69,529,600 bounds and the updated state. Both reproduced the stored causal prefixes.
+
+**Open numerical discrepancy.** The [shared-history check](../results/inst-qwen4-network-reference-h100.json) examined the five short prompts and the 16, 256 and 1,024 token sweep prompts. It replayed each from the beginning through the first difference between engines, or the last prediction for a matched sequence. The unfused [PyTorch equations](reference.py) chose vLLM's ID in six of the seven disagreements and WarpFactory's ID in one. These cases were selected for disagreement, so the ratio cannot estimate accuracy on arbitrary tokens.
+
+At 1,024 prompt tokens the difference occurred on the first prediction. The existing full projection scored IDs 198 and 6269 at 16.625 each. WarpFactory chose the lower ID. PyTorch scored them at 16.500 and 16.625 and chose 6269, as did vLLM. The discrepancy predates the new schedule and survives a fresh prefill without the prefix bank or the greedy screen. Its upstream cause remains unresolved. The evidence supports preservation of WarpFactory's existing arithmetic on the tested inputs. It cannot establish model quality parity with vLLM.
+
+#### Independent wall measurements
+
+The [length sweep](../results/inst-qwen4-network-full-window-h100.json.gz) and [five short texts](../results/inst-qwen4-network-holdout-h100.json.gz) reran vLLM, the parent and the new policy on H100 `e4e41214-ef43-a1c0-80ab-391fd7b067a5`. The median within-length range over three trials was 0.153% for the new policy and 0.086% for the parent. Even the unchanged region moved by 0.022%. The 0.042% overall reduction is too small to establish a new performance record. The short texts took 1.98275 ms for the new policy, 1.98402 ms for the parent and 3.79560 ms for vLLM.
+
+All 42 sweep sequences and 15 short-text sequences matched both the parent and the archived WarpFactory full projection, including the first generated ID. vLLM matched 2 of 42 and 3 of 15 complete sequences, respectively. Its outputs varied between trials at 10 of 14 sweep lengths. The comparison measures free-running decode on identical prompts. Output equivalence with vLLM remains unverified.
+
+| Cached positions | Schedule parent | New policy | vLLM | Change vs parent |
+|---:|---:|---:|---:|---:|
+| 16 | 1.99484 | 1.99352 | 3.80021 | -0.066% |
+| 256 | 1.99951 | 1.99902 | 3.80395 | -0.024% |
+| 1,024 | 2.03408 | 2.03461 | 3.81782 | +0.026% |
+| 2,048 | 2.13032 | 2.12721 | 3.85281 | -0.146% |
+| 4,096 | 2.13528 | 2.13527 | 3.86318 | -0.000% |
+| 8,192 | 2.14267 | 2.14203 | 3.86223 | -0.030% |
+| 16,384 | 2.15952 | 2.15465 | 3.88558 | -0.226% |
+| 32,768 | 2.19499 | 2.19983 | 3.90982 | +0.221% |
+| 65,536 | 2.18143 | 2.18188 | 3.93535 | +0.021% |
+| 131,072 | 2.19291 | 2.19926 | 3.96047 | +0.290% |
+| 262,144 | 2.23224 | 2.23031 | 3.76071 | -0.086% |
+| 524,288 | 2.27680 | 2.27299 | 3.84771 | -0.167% |
+| 786,432 | 2.33437 | 2.32920 | 3.92436 | -0.221% |
+| 1,048,511 | 2.38759 | 2.38337 | 3.98525 | -0.177% |
 
 ### Resource-aware instruction search
 

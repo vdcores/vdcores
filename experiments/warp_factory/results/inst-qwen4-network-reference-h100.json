@@ -1,0 +1,173 @@
+{
+  "checkpoint": "b6b2bbe52739523ae80f9195fbcb3bfafb6d38d4cb30de8eda443c3185023932",
+  "search": "225de8595ad4c792532c989508c14d790ab52ad82f87b4ef245e1b6a0b633686",
+  "torch": "2.14.1+cu130",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "cases": [
+    {
+      "prompt": 5,
+      "prefix": 12,
+      "history": "e6f013cddd901545aae0e33c765f55e5eaf1c30399a93086fed77a77c80160a1",
+      "warp": 11751,
+      "vllm": 279,
+      "pytorch": 279,
+      "cosine": 0.969268262386322,
+      "ids": [
+        279,
+        11751
+      ],
+      "warp_logits": [
+        20.625,
+        21.125
+      ],
+      "pytorch_logits": [
+        20.875,
+        20.625
+      ]
+    },
+    {
+      "prompt": 24,
+      "prefix": 1,
+      "history": "792d025d4db2390285c40360a6b9d48c4179f497ee43ce158c7033797b496df8",
+      "warp": 653,
+      "vllm": 1067,
+      "pytorch": 1067,
+      "cosine": 0.9687662124633789,
+      "ids": [
+        653,
+        1067
+      ],
+      "warp_logits": [
+        19.875,
+        19.75
+      ],
+      "pytorch_logits": [
+        19.125,
+        19.25
+      ]
+    },
+    {
+      "prompt": 30,
+      "prefix": 64,
+      "history": "65248ab7790b3e2a9920e15736aec3398d9c880b261760aa5ecd01406f8f49c6",
+      "warp": 21,
+      "vllm": 21,
+      "pytorch": 21,
+      "cosine": 0.9987898468971252,
+      "ids": [
+        21
+      ],
+      "warp_logits": [
+        24.0
+      ],
+      "pytorch_logits": [
+        24.25
+      ]
+    },
+    {
+      "prompt": 28,
+      "prefix": 19,
+      "history": "969138951cdead741e96a43a804d2da4a55485fa86cf2e6ea85ba084fc2036e7",
+      "warp": 37462,
+      "vllm": 1328,
+      "pytorch": 37462,
+      "cosine": 0.9923869371414185,
+      "ids": [
+        1328,
+        37462
+      ],
+      "warp_logits": [
+        19.125,
+        20.125
+      ],
+      "pytorch_logits": [
+        19.25,
+        19.875
+      ]
+    },
+    {
+      "prompt": 31,
+      "prefix": 1,
+      "history": "1939b9e42d3a037406d718250bd1c45ec34975bb0f9cd07f39c5b1ae12cc866c",
+      "warp": 101850,
+      "vllm": 104362,
+      "pytorch": 104362,
+      "cosine": 0.9863554239273071,
+      "ids": [
+        101850,
+        104362
+      ],
+      "warp_logits": [
+        17.75,
+        17.75
+      ],
+      "pytorch_logits": [
+        17.25,
+        17.75
+      ]
+    },
+    {
+      "prompt": 16,
+      "prefix": 8,
+      "history": "e2c54e01a04c1fcb1ef3bd5cba3cbdf4d210d608023306dff99544ed34a69690",
+      "warp": 53347,
+      "vllm": 11751,
+      "pytorch": 11751,
+      "cosine": 0.9882858991622925,
+      "ids": [
+        11751,
+        53347
+      ],
+      "warp_logits": [
+        15.25,
+        15.5
+      ],
+      "pytorch_logits": [
+        15.9375,
+        15.3125
+      ]
+    },
+    {
+      "prompt": 256,
+      "prefix": 3,
+      "history": "e79b29d99bee7ed3ecae22b0ec043253ff9515825918cbf1f361501e3cc34315",
+      "warp": 23,
+      "vllm": 16,
+      "pytorch": 16,
+      "cosine": 0.9692813754081726,
+      "ids": [
+        16,
+        23
+      ],
+      "warp_logits": [
+        22.5,
+        22.625
+      ],
+      "pytorch_logits": [
+        22.125,
+        22.125
+      ]
+    },
+    {
+      "prompt": 1024,
+      "prefix": 0,
+      "history": "d0377dd3060c9d0f0a36cea18a53b1c1021f203a2aae909c892ab4b1c025d5f7",
+      "warp": 198,
+      "vllm": 6269,
+      "pytorch": 6269,
+      "cosine": 0.9647857546806335,
+      "ids": [
+        198,
+        6269
+      ],
+      "warp_logits": [
+        16.625,
+        16.625
+      ],
+      "pytorch_logits": [
+        16.5,
+        16.625
+      ]
+    }
+  ]
+}

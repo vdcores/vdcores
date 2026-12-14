@@ -55,6 +55,21 @@ def pipeline_plans(report, *, plain=False):
             )
             if cfg["schedule"] != current and not unchanged:
                 raise ValueError("Changed instruction schedule emitter")
+            if "network" in cfg:
+                from . import search_graph
+
+                if cfg["network"] != search_graph.version():
+                    raise ValueError("Changed lane graph emitter")
+                return (
+                    search_graph,
+                    plans,
+                    dict(
+                        metadata,
+                        joint=joint.version(),
+                        schedule=current,
+                        network=cfg["network"],
+                    ),
+                )
             return (
                 schedule,
                 plans,
@@ -93,6 +108,8 @@ def resolve(report, *, plain=False):
     cfg = report.get("config", {})
     policy = report["validation"]["policy"]
     selector = cfg.get("selector")
+    if "network" in cfg and "schedule" not in cfg:
+        raise ValueError("Missing instruction schedule")
     if "schedule" in cfg and "joint" not in cfg:
         raise ValueError("Missing joint backend")
     if "backend" in cfg and cfg["backend"] != flow_version():

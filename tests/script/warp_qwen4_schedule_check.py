@@ -14,7 +14,7 @@ from inst_evolve import digest
 from inst_frontier import finalists
 from inst_schedule import Machine, analyze, arrange, partition
 from inst_telemetry import intervals, machine
-from qwen4 import schedule
+from qwen4 import schedule, search_graph
 from qwen4.compare import compare
 from qwen4.converge import confirmed, ratio
 from qwen4.cuda import Args
@@ -143,6 +143,9 @@ def region(cfg, s, seed, initial):
     stale = 0
     count = Counter()
     changes = []
+    if "network" in cfg:
+        ops = tile_dataflow(*program(True))["instructions"]
+        resets = {pc for pc, op in enumerate(ops) if op["op"] == "select.top512"}
     for j, t in enumerate(s["rounds"]):
         audit = stale >= cfg["patience"]
         assert t["phase"] == ("controls" if audit else "search")
@@ -168,6 +171,25 @@ def region(cfg, s, seed, initial):
         assert t["resources"].keys() == live.keys() | {"incumbent"}
         for k in live:
             assert len(t["resources"][k]["compiled"]) == len(live[k][1].maps)
+        if "network" in cfg:
+            for k, (_, proposal) in trials.items():
+                for item in proposal.maps:
+                    for a, b in item["pcs"]:
+                        # A hidden histogram crosses the edge entering
+                        # selection. Verify every proposed interface.
+                        assert a not in resets and b not in resets
+                info = plans[k].get("evidence") or {}
+                if "pressure" in info:
+                    pressure = info["pressure"]
+                    bounds = pressure["bounds_ns"]
+                    assert bounds[pressure["dominant"]] == max(bounds.values())
+                    assert info["feasible"] > 0 and info["alternatives"] > 0
+                if k in live:
+                    for compiled in t["resources"][k]["compiled"]:
+                        for grid in compiled["grids"]:
+                            assert len(grid["issue_partitions"]) == 4
+                            assert grid["resident"] and grid["registers"] > 0
+                            assert grid["async_bytes"] == 0 or grid["stage_bytes"] > 0
         screen = t["screen"]
         if audit:
             state = dict(
@@ -240,8 +262,12 @@ def region(cfg, s, seed, initial):
 
 
 def archive(path, wall):
-    r, parent = read(path), read(PARENT)
+    r = read(path)
     cfg = r["config"]
+    graph = "network" in cfg
+    parent = read(ROOT / "inst-qwen4-schedule-h100.json.gz" if graph else PARENT)
+    if graph:
+        assert cfg["network"] == search_graph.version()
     assert cfg["parent"] == digest(parent) and r["checkpoint"] == parent["checkpoint"]
     assert (
         cfg["groups"] == parent["config"]["groups"]
@@ -249,7 +275,13 @@ def archive(path, wall):
     )
     if "validation" not in r:
         assert cfg["schedule"] == schedule.version()
-    assert cfg["strategy"] == digest(
+    # The archived campaign predated the optional whole-network strategy.
+    # resolve() restricts that deployment to the exact validated history.
+    historical = (
+        r.get("validation", {}).get("search")
+        == "515d5be8f6f4d0eb0c4bc2a1237b66b5029836a919d9012ae19ab8c0a48e1cae"
+    )
+    assert historical or cfg["strategy"] == digest(
         [
             (Path(__file__).with_name("warp_qwen4_schedule.py")).read_text(),
             (FACTORY / "inst_frontier.py").read_text(),
@@ -275,12 +307,14 @@ def archive(path, wall):
         return
     backend, placements, meta = resolve(r)
     assert meta["schedule"] == cfg["schedule"]
-    assert backend == schedule and len(placements) == len(cfg["groups"])
-    for field in ("schedule", "joint"):
+    assert backend is (search_graph if graph else schedule)
+    assert len(placements) == len(cfg["groups"])
+    for field in (("network",) if graph else ()) + ("schedule", "joint"):
         rejected(lambda field=field: resolve(dict(r, config=cfg | {field: "invalid"})))
     if wall:
         for suffix in ("full-window", "holdout"):
-            data = read(ROOT / f"inst-qwen4-schedule-{suffix}-h100.json.gz")
+            name = "network" if graph else "schedule"
+            data = read(ROOT / f"inst-qwen4-{name}-{suffix}-h100.json.gz")
             baseline = read(ROOT / f"inst-qwen4-{suffix}-h100.json.gz")["warp"]
             wf, old = data["warp"], data["parent_warp"]
             assert all(wf[k] == v for k, v in meta.items())

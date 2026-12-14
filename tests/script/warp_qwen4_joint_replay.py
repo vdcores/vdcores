@@ -11,7 +11,8 @@ import torch
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "experiments/warp_factory")
 )
-from qwen4.iteration import Decoder
+from qwen4 import schedule
+from qwen4.iteration import Decoder, Group
 from qwen4.prefix import Rewind, columns, restore, slices
 from qwen4.schedule import Placement
 from qwen4.selection import install, resolve
@@ -113,11 +114,13 @@ def verify(args):
     m = Decoder(w, MAX_CONTEXT)
     ref = m.install(parent["policy"])
     if args.stress_links:
-        from qwen4 import schedule
-
-        _, _, metadata = resolve(report)
+        backend, _, metadata = resolve(report)
+        # Joint policies predate linked groups. Use the iteration compiler
+        # for those policies and preserve the graph compiler for lane maps.
+        if "schedule" not in report["config"]:
+            backend = schedule
         plans = [
-            schedule.Placement(
+            Placement(
                 **(
                     v
                     | dict(
@@ -132,7 +135,9 @@ def verify(args):
             )
             for i, v in enumerate(metadata["selection"])
         ]
-        schedule.Compiler(m).install(report["policy"], plans)
+        backend.Compiler(m).install(report["policy"], plans)
+        for (_, group), plan in zip(reversed(m.schedule), plans, strict=True):
+            assert isinstance(group, Group) and group.repeat == plan.repeat
     else:
         install(m, report)
     operands(m.greedy, parent)

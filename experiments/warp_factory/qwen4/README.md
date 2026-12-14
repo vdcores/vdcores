@@ -2,7 +2,7 @@
 
 This is a batch-one WarpFactory backend for [Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e). It runs the text decoder, including the learned n-gram table, on a single H100. Vision and the separate multi-token prediction head are outside this graph. The checkpoint uses E4M3 routed experts, an E4M3 n-gram table, BF16 dense projections and FP32 recurrent state.
 
-See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the instruction search](#replay-the-instruction-search).
+See the [measured decode timings and connection costs](RESULTS.md) for the comparison with vLLM. To continue from the latest measurements, [replay the full-graph search](#replay-the-full-graph-search).
 
 ## Reproduce
 
@@ -162,6 +162,43 @@ cmp .agentlog/network-check.json experiments/warp_factory/results/inst-qwen4-net
 ```
 
 The H100 check used four decode steps per causal prefix. It compared all 248,320 BF16 logits after every single step and at each pair boundary for PDL. It compared history, cursor, final activation, recurrent state and appended cache rows after four steps. All 14 lengths passed. The small-cache test also compared 1,288 intermediate outputs for each of two warp layouts against the split decoder. This establishes numerical agreement on the tested inputs. The graph here is a full-logit control. Performance and agreement with vLLM require separate measurements.
+
+### Replay the full-graph search
+
+The search uses the full lane graph to generate local alternatives inside the optimized greedy decoder. [search_graph.py](search_graph.py) derives external interfaces from the operand graph, including lifetimes of private scratch in the split ABI. Replacing a histogram consumer alone would leave counters for the next layer. The producer and consumer can be replaced together, with any legal internal cuts. The greedy projection and its commit are a separate output contract. The existing movement, iteration and registered implementation proposals compete in the same loop.
+
+[inst_demand.py](../inst_demand.py) estimates per-pipe demand, issue load by scheduler partition, traffic for CTA and cluster exchanges and shared landing space. These estimates use calibrated throughput and the proposed layout. They are distinct from hardware performance counters. CUPTI provides launch intervals and the CUDA runtime reports compiled resource usage. Screening rotates two lengths per region, retains alternatives from multiple families and revisits losing structures. Confirmation uses all lengths in the region. The longest region also tests extra prompt endings before a promotion.
+
+Run from the repository root after preparing the same weights and prefix bank used in the numerical check. The following creates a separate child report. A run interrupted during a round can restart from the last completed round by passing `--resume` on the same GPU. If device memory is tight, the benchmark restores snapshots from the host before recording the start event.
+
+```bash
+export CUDA_HOME="$CONDA_PREFIX"
+export PYTHONPATH="$PWD/experiments/warp_factory${PYTHONPATH:+:$PYTHONPATH}"
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+parent=experiments/warp_factory/results/inst-qwen4-schedule-h100.json.gz
+out=.agentlog/qwen4-network
+mkdir -p "$out"
+for region in 0 1 2 3
+do
+    na run python tests/script/warp_qwen4_schedule.py --network --seed 108933 \
+        --model "$model" --prefix-bank "$bank" --parent "$parent" \
+        --regions "$region" --output "$out/r$region.json.gz"
+done
+python tests/script/warp_qwen4_schedule.py --merge "$out"/r{0,1,2,3}.json.gz --output "$out/deploy.json.gz"
+python tests/script/warp_qwen4_schedule_check.py --archive "$out/deploy.json.gz"
+na run python tests/script/warp_qwen4_joint_replay.py --model "$model" --prefix-bank "$bank" \
+    --policy "$out/deploy.json.gz" --parent "$parent"
+na run python tests/script/warp_qwen4_joint_replay.py --model "$model" --prefix-bank "$bank" \
+    --policy "$out/deploy.json.gz" --parent "$parent" --stress-links
+```
+
+For wall time, use the ordinary `--ngram 0` runs in the [matched comparison](#matched-full-window-and-ordinary-text-runs) with both policies and vLLM on one device. Combine each set using `python -m qwen4.compare --warp NEW.json --parent-warp PARENT.json --vllm VLLM.json --output REPORT.json.gz`. Verify the [archived search](../results/inst-qwen4-network-h100.json.gz) and matching comparisons with `python tests/script/warp_qwen4_schedule_check.py --archive experiments/warp_factory/results/inst-qwen4-network-h100.json.gz --wall`.
+
+The [first-disagreement check](../../../tests/script/warp_qwen4_reference_check.py) uses the archived matched prompts. It rebuilds the five short texts and the first three sweep lengths from token zero. It feeds the common generated prefix to both the WarpFactory full projection and the unfused equations in [reference.py](reference.py). It checks that the full projection reproduces the recorded greedy ID. The PyTorch ID and both sets of logits are diagnostic measurements. For a completely matched sequence it inspects the last prediction.
+
+```bash
+na run python tests/script/warp_qwen4_reference_check.py --model "$model" --output .agentlog/network-reference.json
+```
 
 ### Replay the instruction search
 
